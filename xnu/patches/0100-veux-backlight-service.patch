@@ -1,0 +1,89 @@
+--- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
++++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+@@ -361,6 +361,65 @@ AppleCLCD::setProperties(OSObject *properties)
+ 	return kIOReturnSuccess;
+ }
+ 
++/*
++ * CoreBrightness (backboardd) only runs its brightness system when it finds a service with
++ * backlight-control = true; then it sets "brightness" in IODisplayParameters units (0..max)
++ * on it (DenialOfGravity/ios-redfin 0906, MIT; ios-sailfish 0168). Boot-arg veuxbl_svc=0: off.
++ */
++class AppleARMBacklight : public IOService {
++	OSDeclareDefaultStructors(AppleARMBacklight);
++
++public:
++	AppleCLCD *fFB;
++	void publish(uint32_t level);
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
++
++void
++AppleARMBacklight::publish(uint32_t level)
++{
++	OSDictionary *b = OSDictionary::withCapacity(3);
++	OSDictionary *p = OSDictionary::withCapacity(1);
++	if (b != NULL && p != NULL) {
++		OSNumber *n;
++		n = OSNumber::withNumber(0ULL, 32); b->setObject("min", n); OSSafeReleaseNULL(n);
++		n = OSNumber::withNumber(VEUX_BL_MAX, 32); b->setObject("max", n); OSSafeReleaseNULL(n);
++		n = OSNumber::withNumber(level, 32); b->setObject("value", n); OSSafeReleaseNULL(n);
++		p->setObject("brightness", b);
++		setProperty("IODisplayParameters", p);
++	}
++	OSSafeReleaseNULL(b);
++	OSSafeReleaseNULL(p);
++}
++
++IOReturn
++AppleARMBacklight::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	OSNumber *b = d ? OSDynamicCast(OSNumber, d->getObject("brightness")) : NULL;
++	static uint32_t logs;
++	if (b == NULL) {
++		if (d && logs++ < 16) {
++			char name[32];
++			proc_selfname(name, sizeof(name));
++			IOLog("VEUX BL: %s sets backlight properties without brightness (%u keys)\n", name, d->getCount());
++		}
++		return d ? kIOReturnSuccess : kIOReturnBadArgument;
++	}
++	int32_t v = (int32_t)b->unsigned32BitValue();
++	uint32_t level = v < 0 ? 0 : (uint32_t)v > VEUX_BL_MAX ? VEUX_BL_MAX : (uint32_t)v;
++	if (logs++ < 16) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("VEUX BL: %s sets backlight brightness %u\n", name, level);
++	}
++	fFB->blSet(level);
++	publish(level);
++	return kIOReturnSuccess;
++}
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -412,7 +471,19 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
+-	(void)blStart();
++	if (blStart()) {
++		uint32_t svc = 1;
++		PE_parse_boot_argn("veuxbl_svc", &svc, sizeof(svc));
++		AppleARMBacklight *bl = svc ? OSTypeAlloc(AppleARMBacklight) : NULL;
++		if (bl != NULL && bl->init() && bl->attach(this)) {
++			bl->fFB = this;
++			bl->setProperty("backlight-control", true);
++			bl->publish(VEUX_BL_MAX / 2);
++			bl->registerService();
++			IOLog("VEUX BL: AppleARMBacklight published\n");
++		}
++		OSSafeReleaseNULL(bl);
++	}
+ 	registerService();
+ 	IOLog("VEUX FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
