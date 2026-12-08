@@ -1,0 +1,21 @@
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -87,14 +87,14 @@ gpu_cx_on(vm_offset_t gcc, vm_offset_t gcc79, vm_offset_t gpucc)
+ 	if (!ok) {
+ 		return;
+ 	}
++	/* On the phone: enabled before the CX GDSC, both GCC GPU bus branches stayed off; after
++	 * it they came on. gpucc cx_snoc_dvm is fed by gcc snoc_dvm_gfx, so these go first. */
++	gpu_branch_on(gcc, 0x00c, "gcc memnoc_gfx");
++	gpu_branch_on(gcc, 0x018, "gcc snoc_dvm_gfx");
+ 	gpu_branch_on(gpucc, 0x1078, "gpucc ahb");
+ 	gpu_branch_on(gpucc, 0x109c, "gpucc cxo");
+ 	gpu_branch_on(gpucc, 0x108c, "gpucc cx_snoc_dvm");
+ 	gpu_branch_on(gpucc, 0x1098, "gpucc cx_gmu");
+-	/* Step 2 on the phone: enabled before the CX GDSC, both GCC GPU bus branches stayed off.
+-	 * Enable them with the GPU's CX domain up, as Linux does (GDSC, then clocks). */
+-	gpu_branch_on(gcc, 0x00c, "gcc memnoc_gfx");
+-	gpu_branch_on(gcc, 0x018, "gcc snoc_dvm_gfx");
+ 	printf("VEUX GPU: CX side powered; GX side and GPU registers not touched\n");
+ }
+ 
