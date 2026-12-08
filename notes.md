@@ -4,16 +4,18 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
-## 08/12/2026 (evening): Volume up read, but SpringBoard crashes
+## 08/12/2026 (evening): Volume up works; a setting can crash SpringBoard
 
-The Volume up driver used to read PMIC peripheral 0x89 (PMR735A gpio2, the display reset) instead of 0x88 (gpio1,
-the button), saw an output pin and gave up on it. A patch that reads gpio1 made the kernel see the button: the log
-shows `mode=0` (an input) and `VEUX KEYS: key=1 down=1` / `down=0` when it is pressed.
+**Volume up.** The driver used to read PMIC peripheral 0x89 (PMR735A gpio2, the display reset) instead of 0x88
+(gpio1, the button), saw an output pin and gave up on it. Patch 0096 reads gpio1: the log shows `mode=0` (an input)
+and `VEUX KEYS: key=1 down=1` / `down=0` when the button is pressed.
 
-With that kernel the phone no longer reached the Home Screen: SpringBoard crashed with a null call inside
-`CI::GLContext::init` (Core Image setting up its OpenGL ES renderer, from `+[CUIShapeEffectStack sharedCIContext]`),
-restarted and crashed again in a loop. Whether the patch causes it is not known yet: the next test is the same kernel
-without it. The patch is kept out of `xnu/patches/` until then.
+**SpringBoard crash loop.** After a setting was changed in iOS's Settings, SpringBoard restarted and then crashed on
+every start: a null call inside `CI::GLContext::init`, reached from `-[UIImage _imageWithStylePresets:...]` →
+`-[CUICatalog imageByStylingImage:...]` → `+[CUIShapeEffectStack sharedCIContext]`. Core Image tries to set up its
+OpenGL ES renderer, which does not exist without a GPU driver. A kernel without patch 0096 crashed the same way, so the
+patch is not the cause. The saved setting is: flashing the root again (`ios16-root.simg` to `userdata`) fixes it.
+Until there is a GPU, avoid changing appearance settings.
 
 ## 08/12/2026: touch works
 

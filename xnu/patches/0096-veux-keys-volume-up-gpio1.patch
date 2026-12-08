@@ -1,0 +1,43 @@
+--- a/bsd/dev/veux_keys.c
++++ b/bsd/dev/veux_keys.c
+@@ -21,7 +21,12 @@
+ #define KEYS_OBS_PA      0x03e00000u	/* spmi obsrvr */
+ #define KEYS_CNFG_PA     0x01c0a000u	/* spmi cnfg */
+ #define KEYS_PON_RT      0x0810u	/* PM6125 PON periph 0x08 (SID 0) */
+-#define KEYS_GPIO_RT     0x8910u	/* PMR735A gpio1 status (SID 4, base 0x8800) */
++/*
++ * PMR735A GPIO n is the peripheral at 0x8800 + 0x100 * (n - 1) (pinctrl@8800,
++ * Linux pinctrl-spmi-gpio). Volume up is gpio1 = 0x88; 0x89 is gpio2, the
++ * display reset output, which this driver used to read by mistake.
++ */
++#define KEYS_GPIO_RT     0x8810u	/* PMR735A gpio1 RT_STS (SID 4, base 0x8800) */
+ #define KEYS_NO_APID     0xffffu
+ 
+ static vm_offset_t keys_core, keys_obs, keys_cnfg;
+@@ -113,7 +118,7 @@
+ 		for (int k = 0; k < 3; ++k) {
+ 			if ((k == 1 ? gok : pok) && now[k] != state[k]) {
+ 				state[k] = now[k];
+-				printf("VEUX KEYS: key=%d down=%d pon=%#x gpio1:8910=%#x\n",
++				printf("VEUX KEYS: key=%d down=%d pon=%#x gpio1:8810=%#x\n",
+ 				    k, state[k], pon, gpio);
+ 				veux_hid_key(k, state[k]);
+ 			}
+@@ -152,13 +157,13 @@
+ 		return;
+ 	}
+ 	keys_pon_apid = keys_find_apid(0x008, count);	/* SID 0, PON 0x08 */
+-	keys_gpio_apid = keys_find_apid(0x489, count);	/* SID 4, PMR735A gpio1 */
++	keys_gpio_apid = keys_find_apid(0x488, count);	/* SID 4, PMR735A gpio1 */
+ 	uint8_t pon = 0, gpio = 0, mode = 0, en = 0, subtype = 0;
+ 	bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
+ 	bool gok = keys_read(keys_gpio_apid, KEYS_GPIO_RT, &gpio);
+-	bool mok = keys_read(keys_gpio_apid, 0x8940, &mode);
+-	bool eok = keys_read(keys_gpio_apid, 0x8946, &en);
+-	bool sok = keys_read(keys_gpio_apid, 0x8905, &subtype);
++	bool mok = keys_read(keys_gpio_apid, 0x8840, &mode);
++	bool eok = keys_read(keys_gpio_apid, 0x8846, &en);
++	bool sok = keys_read(keys_gpio_apid, 0x8805, &subtype);
+ 	printf("VEUX KEYS: arb=%#x apids=%u pon-apid=%u gpio1-apid=%u pon=%#x/%d gpio=%#x/%d mode=%#x/%d en=%#x/%d subtype=%#x/%d\n",
+ 	    keys_version, count, keys_pon_apid, keys_gpio_apid,
+ 	    pon, pok, gpio, gok, mode, mok, en, eok, subtype, sok);

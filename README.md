@@ -20,9 +20,9 @@ Seen on the phone on 2026-12-08, and in its kernel log.
 | --- | --- |
 | Boot to the lock screen and the Home Screen | works; the **first** boot of a new root takes ~20–25 min |
 | Touch (Goodix GT9896) | works |
-| Power, Volume down | work |
-| Volume up | not yet: the button works in recovery; a fix is being tested (see notes.md) |
+| Buttons (Power, Volume up, Volume down) | work |
 | Apps (Settings, keyboard, ...) | open, but slowly, because the CPU draws the UI |
+| Changing appearance settings | can make SpringBoard crash on every start (no GPU yet); flash the root again to recover |
 | Date and time | wrong |
 | GPU (Adreno 619), Wi-Fi, Bluetooth, sound, camera, modem, battery level | not working |
 
