@@ -1,11 +1,11 @@
 # iOS 16 on the Redmi Note 11 Pro 5G (`veux`)
 
-iOS 16.7.16 (iPhone X build 20H392) on the Xiaomi Redmi Note 11 Pro 5G (`veux`, 2201116SG / 2201116SR,
-Snapdragon 695 / SM6375). It has three parts:
+iOS 16.7.16 (iPhone X build 20H392) on the Xiaomi Redmi Note 11 Pro 5G (`veux`, 2201116SG / 2201116SR, Snapdragon 695 / SM6375).
 
-- a small boot shim, flashed in place of Android's boot image;
-- an XNU kernel patched for this phone and built by GitHub Actions;
-- an iOS root filesystem, written to the `userdata` partition.
+## How does it work
+- A small boot shim, flashed in place of Android's boot image;
+- A XNU kernel patched for this phone and built by GitHub Actions;
+- An iOS root filesystem, written to the `userdata` partition.
 
 Based on [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux), which is built on ios-sweet: this repository
 holds the parts of it that boot this phone, plus our fixes (touch, Volume up, the Linux root builder).
@@ -13,25 +13,22 @@ holds the parts of it that boot this phone, plus our fixes (touch, Volume up, th
 Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [notes.md](notes.md)
 
 ## What works
-
-Seen on the phone on 2026-12-08, and in its kernel log.
-
 | What | State |
 | --- | --- |
-| Boot to the lock screen and the Home Screen | works; the **first** boot of a new root takes ~20–25 min |
+| Boot to the lock screen and the Home Screen | Works; the first boot of a new root takes ~15 min |
 | Touch (Goodix GT9896) | works |
-| Buttons (Power, Volume up, Volume down) | work |
-| Apps (Settings, keyboard, ...) | open, but slowly, because the CPU draws the UI |
-| Changing appearance settings | can make SpringBoard crash on every start (no GPU yet); flash the root again to recover |
-| Date and time | wrong |
-| GPU (Adreno 619), Wi-Fi, Bluetooth, sound, camera, modem, battery level | not working |
+| Buttons (Power, Volume up, Volume down) | Work |
+| GPU (Adreno 619) | not working |
+| Wi-Fi, Bluetooth, Modem | Not working |
+| Camera, Other sensors | Not working |
+| Battery level, Charging | Not working |
 
 ## What is in this repository
 
 | Path | What |
 | --- | --- |
-| `xnu/patches/` | the XNU patches for veux (shim console, UFS root, keys, touch, ...) |
 | `.github/workflows/xnu.yml` | builds the kernel on GitHub's macOS runners |
+| `xnu/patches/` | the XNU patches for veux (shim console, UFS root, keys, touch, ...) |
 | `shim/` | the boot shim that loads XNU from Android's boot image format |
 | `tools/` | the Apple device tree and payload tools, the root builder (`build-ios-root.sh`), the log reader (`veux-log-pull.sh`) |
 | [notes.md](notes.md) | what worked, day by day |
@@ -43,10 +40,10 @@ no IPSWs, DMGs, device trees, boot images, or logs from the phone.
 
 You need:
 
-- a veux with an **unlocked bootloader** (Xiaomi's unlock erases the phone once);
-- a Linux PC (tested: Fedora 45, x86_64) with ~45 GB free, a USB cable and sudo;
-- a GitHub account (the kernel builds on GitHub's free macOS runners);
-- about 2 hours, most of it waiting.
+- A veux with an **unlocked bootloader** (Xiaomi's unlock erases the phone once);
+- A Linux PC (tested: Fedora 45, x86_64) with ~45 GB free, a USB cable and sudo;
+- A GitHub account (the kernel builds on GitHub's free macOS runners);
+- About 2 hours, most of it waiting.
 
 > **This erases Android.** Step 6 overwrites `userdata` (all your data) and slot b's `boot`. To go back, flash a ROM
 > again (see "Back to Android"). Nothing here touches the modem, `persist` or the bootloader.
@@ -106,14 +103,15 @@ the one in progress.
 ### 4. The boot image
 
 ```sh
-cd ~/veux/IOS-veux
 # Linux device tree of veux (Mu-Silicium's copy)
 mkdir -p dtb/boot_unpacked
 curl -L -o dtb/boot_unpacked/dtb https://github.com/Project-Silicium/Mu-Silicium/raw/e51cd877/Resources/DTBs/veux.dtb
+
 # Apple device tree, from the iPhone X one
 mkdir -p research/ipsw-x
 ipsw img4 im4p extract ~/veux/ipsw/DeviceTree.d22ap.im4p -o research/ipsw-x/d22ap.adt
 python3 tools/mkadt.py shim/out/veux.adt --highmem
+
 # kernel + device tree + boot-args -> shim boot image
 python3 tools/mkpayload.py ci/veux-kernel/kernel.development.veux.unstripped shim/out/veux.adt shim/out/payload.bin \
     --cmdline 'debug=0xc serial=3 cpus=6 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 veuxfb_noconsole=1 veuxfb_hz=30 veuxtouchrawx=8640 veuxtouchrawy=19200'
@@ -174,8 +172,8 @@ Kernel text scrolls, then the Apple logo appears.
 
 ### 7. Reading the kernel log
 
-The kernel keeps its log at the end of the `userdata` partition. To read it, boot the phone into any **recovery that
-gives adb a root shell**, then run:
+The kernel keeps its log at the end of the `userdata` partition. To read it, boot the phone into any recovery that
+gives adb a root shell, then run:
 
 ```sh
 cd ~/veux/IOS-veux && tools/veux-log-pull.sh logs/boot.txt      # read-only
@@ -186,26 +184,23 @@ cd ~/veux/IOS-veux && tools/veux-log-pull.sh logs/boot.txt      # read-only
 | Symptom | Fix |
 | --- | --- |
 | `fastboot boot` answers "unknown command" | normal on veux: flash to `boot_b` instead |
-| fastboot hangs after flashing `userdata` | Power + Volume down, then continue |
+| Fastboot hangs after flashing `userdata` | Power + Volume down, then continue |
 | Apple logo for 10–25 min on the first boot | wait |
 | Apple logo forever, on later boots too | the root has empty files: rebuild it with the new apfs-fuse (step 1) |
 | Touch lands in the wrong place | the boot-args `veuxtouchrawx=8640 veuxtouchrawy=19200` are missing |
-| Unmounting the image fails with "busy" | GNOME's indexer is reading it: the script mounts under `/run`, so do not move the mount to `$HOME` |
 
 ### Back to Android
 
-Flash a complete ROM again, for example Evolution X, as its install guide says:
+Flash a complete ROM again, as its install guide says:
 
-1. flash its `boot`, `vendor_boot` and `dtbo` to both slots with fastboot;
-2. run `fastboot -w`;
-3. sideload the ROM zip from its recovery.
+2. Run `fastboot -w`;
+3. Sideload the ROM zip with a recovery.
 
 ## Credits
 
 - abujcec, for ios-port-veux (the shim, the XNU patches, the root tools), built on dipa-studio's ios-sweet;
 - ilikewindows-lol (ios-moonstone), for the software-I2C touch approach on SM6375;
 - sgan81 for apfs-fuse, and blacktop for ipsw;
-- the Evolution X veux maintainers;
 - Project-Silicium, for Mu-Silicium and the veux DTB.
 
 iOS belongs to Apple and is not distributed here.
