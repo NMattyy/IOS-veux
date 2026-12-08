@@ -4,6 +4,31 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 08/12/2026 (late night): brightness, power off, GPU first steps
+
+**Brightness works.** Patch 0098 now holds the whole brightness work, merged from four test steps. The panel takes
+its level as DCS 0x51 (0x4–0x7ff, from the vendor device tree), sent through the DSI0 command DMA. iOS only runs its
+brightness system when it finds a service with `backlight-control`. Without one, the slider changed nothing, and
+backboardd logged a search for `backlight-control` that found nothing. The kernel now publishes `AppleARMBacklight`,
+and backboardd sets its `brightness`: `VEUX BL: backboardd sets backlight brightness 803`. At boot, backboardd also
+sent 0 nits to the framebuffer, which put the panel at its minimum while the slider showed a third. That value is
+now ignored, and the panel starts at the slider's level. A curve (`veuxbl_curve`, default 60) makes the upper half
+of the slider visible. On the phone: the slider works, the start level matches, the curve looks right.
+
+**Power off works** (patch 0099, PSCI). With the charger connected, the phone starts again at once. With it
+unplugged, it stays off.
+
+**Battery, full on the charger.** At 100% with the charger in, the gauge reported discharging with 0 mA
+(`external=0 charging=0 full=1`). Patch 0104, which counts "plugged in and full" as charging, therefore has no
+effect. The charger's own VBUS status (bq2589x) is needed for that.
+
+**GPU (Adreno 619), steps 1 and 2.** The step 1 probe (patch 0101, read-only) showed everything off after the
+bootloader. The GCC branches for the GPU's memory bus were off, as were all GPUCC branches; the CX and GX GDSCs were
+collapsed (0x222001). Step 2 (patch 0105) powered the CX GDSC (`hw_ctrl 0x80001fe0 ok`) and the GPUCC ahb, cxo,
+cx_snoc_dvm and cx_gmu branches, and iOS booted normally. The two GCC bus branches stayed off when enabled before
+the GDSC; patch 0106 enables them after it. The GX side has its own rail (RPM resource `rwgx`). On this SoC it is
+raised by a request to the RPM processor over SMD/GLINK, which the kernel does not have yet.
+
 ## 08/12/2026 (night): battery level and charging
 
 The battery gauge on veux is a TI bq27z561 at I2C 0x55 on QUP SE0 (GPIO0/1), not a PMIC block. Patch 0097 reads it
