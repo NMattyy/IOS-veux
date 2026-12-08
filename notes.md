@@ -22,11 +22,11 @@ unplugged, it stays off.
 (`external=0 charging=0 full=1`). A patch that counted "plugged in and full" as charging had no effect and was
 removed. The charger's own VBUS status (bq2589x) is needed for that.
 
-**GPU (Adreno 619), steps 1 and 2.** The step 1 probe (patch 0101, read-only) showed everything off after the
+**GPU (Adreno 619), steps 1 and 2.** The step 1 probe (patch 0100, read-only) showed everything off after the
 bootloader. The GCC branches for the GPU's memory bus were off, as were all GPUCC branches; the CX and GX GDSCs were
-collapsed (0x222001). Step 2 (patch 0105) powered the CX GDSC (`hw_ctrl 0x80001fe0 ok`) and the GPUCC ahb, cxo,
+collapsed (0x222001). Step 2 (patch 0101) powered the CX GDSC (`hw_ctrl 0x80001fe0 ok`) and the GPUCC ahb, cxo,
 cx_snoc_dvm and cx_gmu branches, and iOS booted normally. The two GCC bus branches stayed off when enabled before
-the GDSC; patch 0106 enables them after it. The GX side has its own rail (RPM resource `rwgx`). On this SoC it is
+the GDSC; patch 0102 enables them after it. The GX side has its own rail (RPM resource `rwgx`). On this SoC it is
 raised by a request to the RPM processor over SMD/GLINK, which the kernel does not have yet.
 
 ## 08/12/2026 (night): battery level and charging
