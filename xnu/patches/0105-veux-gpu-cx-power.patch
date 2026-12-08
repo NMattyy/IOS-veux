@@ -1,0 +1,117 @@
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -8,13 +8,19 @@
+  * bit 31 CLK_OFF, bit 0 CLK_ENABLE. GDSCR: bit 31 PWR_ON, bit 0 SW_COLLAPSE.
+  * GPUCC registers are read only when GCC's gpu_cfg_ahb clock (the GPUCC's
+  * access clock) is already running, so an unclocked block is never touched.
+- * Boot-arg veuxgpu=0 skips the probe.
++ *
++ * Step 2 (veuxgpu=2, the default): power the GPU's CX side, which runs on the
++ * CX rail that is always on: GCC gpu memnoc/snoc_dvm branches and GPLL0 vote,
++ * the CX GDSC (status in its GDS hardware controller, GPUCC 0x1540), then the
++ * GPUCC CX branches. The GX side (shader core, its own RPM rail "rwgx") and the
++ * GPU register block are not touched. veuxgpu=1: probe only; 0: nothing.
+  */
+ #if defined(ARM64_BOARD_CONFIG_VEUX)
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <kern/clock.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void veux_gpu_init(void);
+@@ -30,6 +36,66 @@ gpu_rd(vm_offset_t base, uint32_t off)
+ 	return v;
+ }
+ 
++static void
++gpu_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++/* Poll until (reg & mask) == want, up to max_us; returns the last value read. */
++static uint32_t
++gpu_wait(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want, unsigned max_us, bool *ok)
++{
++	uint32_t v = gpu_rd(base, off);
++	for (unsigned us = 0; (v & mask) != want && us < max_us; ++us) {
++		delay(1);
++		v = gpu_rd(base, off);
++	}
++	*ok = (v & mask) == want;
++	return v;
++}
++
++/* Set a branch's CLK_ENABLE and wait for CLK_OFF to clear. */
++static void
++gpu_branch_on(vm_offset_t base, uint32_t off, const char *name)
++{
++	bool ok;
++	gpu_wr(base, off, gpu_rd(base, off) | 1u);
++	uint32_t v = gpu_wait(base, off, 0x80000000u, 0, 200, &ok);
++	printf("VEUX GPU: %s on: %#x %s\n", name, v, ok ? "ok" : "STILL OFF");
++}
++
++static void
++gpu_cx_on(vm_offset_t gcc, vm_offset_t gcc79, vm_offset_t gpucc)
++{
++	bool ok;
++	gpu_wr(gcc79, 0x004, gpu_rd(gcc79, 0x004) | (1u << 15));	/* GPLL0 GPU vote */
++	delay(10);
++	gpu_branch_on(gcc, 0x00c, "gcc memnoc_gfx");
++	gpu_branch_on(gcc, 0x018, "gcc snoc_dvm_gfx");
++	/* CX GDSC: hardware sequencing, wait times as Linux (en_rest 2, en_few 8, clk_dis 8), then
++	 * clear SW_COLLAPSE and wait for PWR_ON in the GDS hardware controller. */
++	uint32_t g = gpu_rd(gpucc, 0x106c);
++	g &= ~(0x6u | (0xfu << 20) | (0xfu << 16) | (0xfu << 12));
++	g |= (2u << 20) | (8u << 16) | (8u << 12);
++	gpu_wr(gpucc, 0x106c, g);
++	gpu_wr(gpucc, 0x106c, g & ~1u);
++	delay(1);
++	uint32_t hw = gpu_wait(gpucc, 0x1540, 0x80000000u, 0x80000000u, 500, &ok);
++	printf("VEUX GPU: cx gdsc on: gdscr %#x hw_ctrl %#x %s\n", gpu_rd(gpucc, 0x106c), hw,
++	    ok ? "ok" : "TIMEOUT");
++	if (!ok) {
++		return;
++	}
++	gpu_branch_on(gpucc, 0x1078, "gpucc ahb");
++	gpu_branch_on(gpucc, 0x109c, "gpucc cxo");
++	gpu_branch_on(gpucc, 0x108c, "gpucc cx_snoc_dvm");
++	gpu_branch_on(gpucc, 0x1098, "gpucc cx_gmu");
++	printf("VEUX GPU: CX side powered; GX side and GPU registers not touched\n");
++}
++
+ static const char *
+ cbcr_state(uint32_t v)
+ {
+@@ -39,10 +105,10 @@ cbcr_state(uint32_t v)
+ void
+ veux_gpu_init(void)
+ {
+-	int on = 1;
++	int on = 2;
+ 	(void)PE_parse_boot_argn("veuxgpu", &on, sizeof(on));
+ 	if (!on) {
+-		printf("VEUX GPU: probe disabled (veuxgpu=0)\n");
++		printf("VEUX GPU: disabled (veuxgpu=0)\n");
+ 		return;
+ 	}
+ 	vm_offset_t gcc = ml_io_map(GPU_GCC_PA + 0x36000u, 0x1000);
+@@ -79,7 +145,11 @@ veux_gpu_init(void)
+ 		printf("VEUX GPU: gpucc %s=%#x(%s)\n", br[i].name, v, cbcr_state(v));
+ 	}
+ 	uint32_t cx = gpu_rd(gpucc, 0x106c), gx = gpu_rd(gpucc, 0x100c);
+-	printf("VEUX GPU: gdsc cx=%#x(%s) gx=%#x(%s)\n", cx,
+-	    (cx & 0x80000000u) ? "on" : "off", gx, (gx & 0x80000000u) ? "on" : "off");
++	printf("VEUX GPU: gdsc cx=%#x(%s) gx=%#x(%s) cx_hw_ctrl=%#x\n", cx,
++	    (cx & 0x80000000u) ? "on" : "off", gx, (gx & 0x80000000u) ? "on" : "off",
++	    gpu_rd(gpucc, 0x1540));
++	if (on >= 2) {
++		gpu_cx_on(gcc, gcc79, gpucc);
++	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_VEUX */
