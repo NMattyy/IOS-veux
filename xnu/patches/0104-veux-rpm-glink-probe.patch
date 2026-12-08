@@ -1,0 +1,96 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -114,3 +114,4 @@
+ bsd/dev/veux_gauge.c			standard
+ bsd/dev/veux_gpu.c			standard
++bsd/dev/veux_rpm.c			standard
+ bsd/dev/mem.c				standard
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -24,6 +24,7 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void veux_gpu_init(void);
++void veux_rpm_probe(void);
+ 
+ #define GPU_GCC_PA      0x01400000u
+ #define GPU_GPUCC_PA    0x05990000u
+@@ -109,6 +110,7 @@ veux_gpu_init(void)
+ {
+ 	int on = 2;
+ 	(void)PE_parse_boot_argn("veuxgpu", &on, sizeof(on));
++	veux_rpm_probe();	/* the GX rail will be requested from the RPM */
+ 	if (!on) {
+ 		printf("VEUX GPU: disabled (veuxgpu=0)\n");
+ 		return;
+--- /dev/null
++++ b/bsd/dev/veux_rpm.c
+@@ -0,0 +1,68 @@
++/*
++ * veux RPM link, step 1: READ-ONLY look at the GLINK table of contents in the
++ * RPM message RAM. On holi (SM6375) the AP talks to the RPM processor over
++ * GLINK in RPM message RAM (0x045f0000, 0x7000 bytes; IPCC 0x00208000 rings
++ * the RPM), and requests rails such as the GPU's GX rail ("rwgx") on the
++ * "rpm_requests" channel (vendor DT: qcom,glink-rpm, qcom,rpm-smd).
++ * Layout as Linux drivers/rpmsg/qcom_glink_rpm.c: a 256-byte TOC at the end of
++ * the RAM (magic "grt0", count, {id, offset, size} entries); each FIFO starts
++ * with its tail and head words. FIFO ids: "ap2r" (AP to RPM), "r2ap".
++ * Nothing is written. Boot-arg veuxrpm=0 skips it.
++ */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++void veux_rpm_probe(void);
++
++#define RPM_MSG_RAM_PA    0x045f0000u
++#define RPM_MSG_RAM_SIZE  0x7000u
++#define RPM_TOC_SIZE      256u
++#define RPM_TOC_MAGIC     0x67727430u   /* grt0 */
++#define RPM_TX_FIFO_ID    0x61703272u   /* ap2r */
++#define RPM_RX_FIFO_ID    0x72326170u   /* r2ap */
++
++static uint32_t
++rpm_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++void
++veux_rpm_probe(void)
++{
++	int on = 1;
++	(void)PE_parse_boot_argn("veuxrpm", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	vm_offset_t ram = ml_io_map(RPM_MSG_RAM_PA, RPM_MSG_RAM_SIZE);
++	if (!ram) {
++		printf("VEUX RPM: message RAM mapping failed\n");
++		return;
++	}
++	const uint32_t toc = RPM_MSG_RAM_SIZE - RPM_TOC_SIZE;
++	uint32_t magic = rpm_rd(ram, toc), count = rpm_rd(ram, toc + 4);
++	printf("VEUX RPM: msg ram toc magic %#x (%s) count %u\n", magic,
++	    magic == RPM_TOC_MAGIC ? "grt0 ok" : "BAD", count);
++	if (magic != RPM_TOC_MAGIC || count > (RPM_TOC_SIZE - 8u) / 12u) {
++		return;
++	}
++	for (uint32_t i = 0; i < count; ++i) {
++		uint32_t e = toc + 8u + i * 12u;
++		uint32_t id = rpm_rd(ram, e), off = rpm_rd(ram, e + 4), size = rpm_rd(ram, e + 8);
++		const char *name = id == RPM_TX_FIFO_ID ? "ap2r" : id == RPM_RX_FIFO_ID ? "r2ap" : "?";
++		if (off < RPM_MSG_RAM_SIZE && size <= RPM_MSG_RAM_SIZE - off && size >= 8u) {
++			printf("VEUX RPM: fifo %s id %#x offset %#x size %#x tail %#x head %#x\n",
++			    name, id, off, size, rpm_rd(ram, off), rpm_rd(ram, off + 4));
++		} else {
++			printf("VEUX RPM: fifo %s id %#x offset %#x size %#x out of range\n", name, id, off, size);
++		}
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */
