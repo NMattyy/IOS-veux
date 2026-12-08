@@ -19,8 +19,8 @@ of the slider visible. On the phone: the slider works, the start level matches, 
 unplugged, it stays off.
 
 **Battery, full on the charger.** At 100% with the charger in, the gauge reported discharging with 0 mA
-(`external=0 charging=0 full=1`). Patch 0104, which counts "plugged in and full" as charging, therefore has no
-effect. The charger's own VBUS status (bq2589x) is needed for that.
+(`external=0 charging=0 full=1`). A patch that counted "plugged in and full" as charging had no effect and was
+removed. The charger's own VBUS status (bq2589x) is needed for that.
 
 **GPU (Adreno 619), steps 1 and 2.** The step 1 probe (patch 0101, read-only) showed everything off after the
 bootloader. The GCC branches for the GPU's memory bus were off, as were all GPUCC branches; the CX and GX GDSCs were
