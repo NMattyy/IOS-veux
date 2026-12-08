@@ -1,0 +1,88 @@
+--- a/bsd/dev/veux_rpm.c
++++ b/bsd/dev/veux_rpm.c
+@@ -8,15 +8,32 @@
+  * the RAM (magic "grt0", count, {id, offset, size} entries); each FIFO starts
+  * with its tail and head words. FIFO ids: "ap2r" (AP to RPM), "r2ap".
+  * Nothing is written. Boot-arg veuxrpm=0 skips it.
++ *
++ * On the phone the first version (all reads at boot) froze the phone before the
++ * boot log reached the disk. It now runs in its own thread 60 s after boot, logs
++ * each address before reading it and waits 12 s after each line (the log is
++ * flushed every 10 s), so the log shows the last address that was safe.
++ * veuxrpm=2 (default 1) reads only offset 0.
+  */
+ #if defined(ARM64_BOARD_CONFIG_VEUX)
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <sys/proc.h>
++#include <kern/thread.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern int hz;
+ void veux_rpm_probe(void);
++static int veux_rpm_chan;
++
++static void
++rpm_pause(int secs)
++{
++	(void)tsleep(&veux_rpm_chan, PZERO, "veuxrpm", hz * secs);
++}
+ 
+ #define RPM_MSG_RAM_PA    0x045f0000u
+ #define RPM_MSG_RAM_SIZE  0x7000u
+@@ -33,19 +50,29 @@ rpm_rd(vm_offset_t base, uint32_t off)
+ 	return v;
+ }
+ 
+-void
+-veux_rpm_probe(void)
++static void
++veux_rpm_thread(void *arg, wait_result_t wr)
+ {
+-	int on = 1;
+-	(void)PE_parse_boot_argn("veuxrpm", &on, sizeof(on));
+-	if (!on) {
+-		return;
+-	}
++	(void)wr;
++	int mode = (int)(uintptr_t)arg;
++	rpm_pause(60);
++	printf("VEUX RPM: mapping message RAM %#x size %#x\n", RPM_MSG_RAM_PA, RPM_MSG_RAM_SIZE);
++	rpm_pause(12);
+ 	vm_offset_t ram = ml_io_map(RPM_MSG_RAM_PA, RPM_MSG_RAM_SIZE);
+ 	if (!ram) {
+ 		printf("VEUX RPM: message RAM mapping failed\n");
+ 		return;
+ 	}
++	for (uint32_t off = 0; off < RPM_MSG_RAM_SIZE; off += 0x1000u) {
++		printf("VEUX RPM: reading offset %#x\n", off);
++		rpm_pause(12);
++		printf("VEUX RPM: offset %#x = %#x\n", off, rpm_rd(ram, off));
++		if (mode == 2) {
++			return;
++		}
++	}
++	printf("VEUX RPM: reading the table of contents\n");
++	rpm_pause(12);
+ 	const uint32_t toc = RPM_MSG_RAM_SIZE - RPM_TOC_SIZE;
+ 	uint32_t magic = rpm_rd(ram, toc), count = rpm_rd(ram, toc + 4);
+ 	printf("VEUX RPM: msg ram toc magic %#x (%s) count %u\n", magic,
+@@ -65,4 +92,15 @@ veux_rpm_probe(void)
+ 		}
+ 	}
+ }
++
++void
++veux_rpm_probe(void)
++{
++	int on = 1;
++	thread_t t;
++	(void)PE_parse_boot_argn("veuxrpm", &on, sizeof(on));
++	if (on && kernel_thread_start(veux_rpm_thread, (void *)(uintptr_t)on, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
+ #endif /* ARM64_BOARD_CONFIG_VEUX */
