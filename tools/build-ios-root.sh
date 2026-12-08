@@ -1,0 +1,74 @@
+#!/bin/bash
+# Build the iOS 16.7.16 (iPhone X, 20H392) root for veux on Linux: the root that boots to the Home Screen
+# (2026-12-08, see README.md).
+#
+#   build-ios-root.sh REPO_DIR OS.dmg SYSTEMOS.dmg APPOS.dmg OUT_DIR
+#
+# REPO_DIR is this repository (NMattyy/IOS-veux or your fork).
+# Steps: tools/mkiosroot.sh (OS + SystemOS + AppOS -> one journaled case-sensitive HFS+ image),
+# tools/veux-root-tweaks.py, an empty-file check, fsck, and the sparse image for `fastboot flash userdata`.
+# Output: OUT_DIR/ios16-root.img and OUT_DIR/ios16-root.simg. Never touches the phone.
+#
+# Run as your normal user (NOT with sudo): the tools call sudo themselves and ask for your password.
+# apfs-fuse MUST decompress LZBITMAP (sgan81/apfs-fuse >= d24adbe, January 2023; README.md step 1). Older builds,
+# such as Fedora's 2020 snapshot, return I/O errors on about a fifth of the iOS 16 files and the copy ends up
+# with tens of thousands of empty files: iOS then never leaves the Apple logo.
+set -euo pipefail
+[[ $# == 5 ]] || { sed -n '2,15p' "$0"; exit 2; }
+[[ $EUID != 0 ]] || { echo "run as your user, not root" >&2; exit 1; }
+T=$(realpath "$1")/tools
+OS=$(realpath "$2") SYSOS=$(realpath "$3") APPOS=$(realpath "$4")
+mkdir -p "$5"; OUT=$(realpath "$5")
+IMG=$OUT/ios16-root.img
+SIMG=$OUT/ios16-root.simg
+MNT=/run/veux-iosroot-build   # outside $HOME: GNOME localsearch indexes mounts in $HOME and keeps them busy
+
+[[ -x $T/mkiosroot.sh && -f $T/veux-root-tweaks.py ]] || { echo "not this repository (no tools/mkiosroot.sh): $1" >&2; exit 1; }
+[[ ! -e $IMG && ! -e $SIMG ]] || { echo "$IMG or $SIMG exists; move it away first" >&2; exit 1; }
+cleanup() { if mountpoint -q "$MNT"; then sudo umount "$MNT" || true; fi; }
+trap cleanup EXIT
+echo "apfs-fuse: $(command -v apfs-fuse)"
+sudo -v
+
+echo "== 1/5 mkiosroot (OS + SystemOS + AppOS into one 20 GB HFS+ image; about 10-20 minutes)"
+# 20G, not the README's 16G: the complete root uses ~12 GB and the volume grows as iOS runs.
+"$T/mkiosroot.sh" "$OS" "$SYSOS" "$APPOS" "$IMG" 20G
+
+echo "== 2/5 veux bring-up tweaks"
+sudo fsck.hfsplus -f -y "$IMG" | tail -1 || true
+sudo mkdir -p "$MNT"
+sudo mount -t hfsplus -o loop,force "$IMG" "$MNT"
+sudo python3 -I "$T/veux-root-tweaks.py" "$MNT"
+
+echo "== 3/5 empty-file check (Apple's own empty files plus hard links: a few hundred)"
+# Linux hfsplus cannot look up a few non-ASCII names (Thai Shortcuts examples): ignore find's errors.
+empty=$(sudo find "$MNT" -xdev -type f -size 0 2>/dev/null | wc -l || true)
+symbols=$(sudo stat -c %s "$MNT/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64.symbols")
+echo "empty regular files: $empty; dyld .symbols: $symbols bytes"
+sudo umount "$MNT"
+if (( empty > 1000 || symbols == 0 )); then
+  echo "Too many empty files: the copy lost data (apfs-fuse without LZBITMAP?)" >&2; exit 1
+fi
+
+echo "== 4/5 fsck"
+sudo fsck.hfsplus -f -y "$IMG" | tail -1 || true
+set +e
+nlog=$(sudo fsck.hfsplus -f -n "$IMG" 2>&1); nrc=$?
+set -e
+if (( nrc != 0 )); then
+  # fsck_hfs 540.1-Linux always reports "Volume header needs minor repair (1, 0)" on journaled volumes
+  # (mkiosroot.sh documents it): accept that and nothing else.
+  other=$(grep -v 'Volume header needs minor repair\|found corrupt and needs to be repaired' <<<"$nlog" |
+          grep -c 'needs\|Invalid\|Incorrect\|Missing\|Overlapped' || true)
+  if [[ $nlog == *"Volume header needs minor repair"* && $other == 0 ]]; then
+    echo "fsck -n: only the known journaled volume-header false positive (accepted)"
+  else
+    echo "$nlog"; echo "fsck FAILED" >&2; exit 1
+  fi
+fi
+
+echo "== 5/5 sparse image for fastboot"
+img2simg "$IMG" "$SIMG"
+ls -l "$SIMG"
+sha256sum "$SIMG"
+echo "DONE: fastboot -S 512M flash userdata $SIMG"

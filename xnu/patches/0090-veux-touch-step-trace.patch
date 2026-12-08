@@ -1,0 +1,125 @@
+--- a/bsd/dev/veux_touch.c
++++ b/bsd/dev/veux_touch.c
+@@ -181,6 +181,22 @@
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
++/*
++ * veuxtouchstep (default 1): log a stage, then wait 1.5 s so the persistent
++ * log (flushed about once a second) holds it before a register access that
++ * might reset the SoC.
++ */
++static int touch_step_on = 1;
++
++static void
++touch_step(const char *what)
++{
++	printf("VEUX TOUCH: step %s\n", what);
++	if (touch_step_on) {
++		touch_wait(1500);
++	}
++}
++
+ static bool
+ touch_wait_clear(vm_offset_t base, uint32_t off, uint32_t mask)
+ {
+@@ -432,6 +448,7 @@
+ static void
+ touch_gpi_diag(void)
+ {
++	touch_step("se8 dma regs");
+ 	printf("VEUX TOUCH: se8 dma_en=%#x gsi_ev=%#x se_irq=%#x dma_if=%#x dma_cfg=%#x m_irq_en=%#x m_irq=%#x\n",
+ 	    touch_rd(st.se, 0x258), touch_rd(st.se, 0xe18), touch_rd(st.se, 0xe1c),
+ 	    touch_rd(st.se, 0xe20), touch_rd(st.se, 0xe30), touch_rd(st.se, SE_IRQ_EN),
+@@ -440,7 +457,9 @@
+ 		if (!(GPI_MASK & (1u << n))) {
+ 			continue;
+ 		}
+-		printf("VEUX TOUCH: gpi%u reading\n", n);
++		char what[24];
++		(void)snprintf(what, sizeof(what), "gpi%u regs", n);
++		touch_step(what);
+ 		printf("VEUX TOUCH: gpi%u ch0=%#x ch1=%#x ev=%#x scr0=%#x/%#x type=%#x glob=%#x gpii=%#x err=%#x\n",
+ 		    n, touch_rd(gpi.gpi, GPI_CH_CTX(n, 0)), touch_rd(gpi.gpi, GPI_CH_CTX(n, 1)),
+ 		    touch_rd(gpi.gpi, GPI_EV_CTX(n)), touch_rd(gpi.gpi, GPI_CH_SCR(n, 0, 0)),
+@@ -501,8 +520,10 @@
+ 	gpi_sync(0, GPI_DMA_SIZE);
+ 	printf("VEUX TOUCH: gpi%u rings at pa %#llx\n", n, (unsigned long long)gpi.pa);
+ 
++	touch_step("se8 gpi mode");
+ 	touch_se_gpi_mode();
+ 
++	touch_step("gpii irq config");
+ 	/* Interrupt sources stay masked; INTSET 1 = line interrupts, as Linux. */
+ 	touch_wr(gpi.gpi, GPI_TYPE_MSK(n), 0);
+ 	touch_wr(gpi.gpi, GPI_IEOB_MSK(n), 0);
+@@ -517,6 +538,7 @@
+ 	touch_wr(gpi.gpi, GPI_INTSET(n), 1);
+ 	touch_wr(gpi.gpi, GPI_ERRLOG(n), 0);
+ 
++	touch_step("ev allocate");
+ 	touch_wr(gpi.gpi, GPI_EV_CMD(n), 0); /* ALLOCATE */
+ 	if (!gpi_wait_state(-1, 1)) {
+ 		return false;
+@@ -537,12 +559,14 @@
+ 	gpi.ev_wp = GPI_EV_LEN - GPI_EL;
+ 	touch_wr(gpi.gpi, GPI_EV_DB(n), (uint32_t)(ev + gpi.ev_wp));
+ 
++	touch_step("ch allocate");
+ 	for (unsigned k = 0; k < 2; ++k) {
+ 		if (!gpi_ch_cmd(k, 0, 1)) { /* ALLOCATE */
+ 			return false;
+ 		}
+ 		gpi_ch_program(k);
+ 	}
++	touch_step("ch start");
+ 	for (unsigned k = 0; k < 2; ++k) {
+ 		if (!gpi_ch_cmd(k, 1, 2)) { /* START */
+ 			return false;
+@@ -944,6 +968,7 @@
+ 			printf("VEUX TOUCH: FIFO disabled and veuxtouchgpi=0; probes skipped\n");
+ 			return false;
+ 		}
++		touch_step("map gpi");
+ 		gpi.gpi = ml_io_map(TOUCH_GPI_PA, TOUCH_GPI_SIZE);
+ 		if (!gpi.gpi) {
+ 			printf("VEUX TOUCH: GPI mapping failed\n");
+@@ -1009,7 +1034,7 @@
+ 	(void)PE_parse_boot_argn("veuxtouchdelay", &delay_s, sizeof(delay_s));
+ 	printf("VEUX TOUCH: starting in %u s\n", delay_s);
+ 	touch_wait(delay_s * 1000u);
+-	printf("VEUX TOUCH: mapping GCC/TLMM/SE8\n");
++	touch_step("mapping GCC/TLMM/SE8");
+ 	st.gcc = ml_io_map(TOUCH_GCC_PA, 0x1f0000); /* full GCC DT window */
+ 	st.gpio = ml_io_map(TOUCH_NORTH_PA, 0x5b000);
+ 	st.se = ml_io_map(TOUCH_SE_PA, 0x4000);
+@@ -1017,7 +1042,12 @@
+ 		printf("VEUX TOUCH: MMIO mapping failed\n");
+ 		goto out;
+ 	}
+-	if (!touch_clocks() || !touch_se_init()) {
++	touch_step("clocks");
++	if (!touch_clocks()) {
++		goto out;
++	}
++	touch_step("se8 init");
++	if (!touch_se_init()) {
+ 		goto out;
+ 	}
+ 	printf("VEUX TOUCH: TLMM reset=%#x irq=%#x dvdd=%#x avdd=%#x\n",
+@@ -1035,6 +1065,7 @@
+ 	touch_gpio(21, 0, 3, 3, true, true);
+ 	touch_wait(300); /* exceeds vendor 5 ms test + 95 ms post-test wait */
+ 	uint8_t gid[32], legacy[32], fid1 = 0, fid2 = 0;
++	touch_step("first i2c transfer");
+ 	st.probing = true;
+ 	int ge = touch_probe_info(GOODIX_PID_REG, gid);
+ 	printf("VEUX TOUCH: probe 0x5d err=%d pid=%02x%02x%02x%02x fw=%02x.%02x.%02x.%02x irq=%#x\n",
+@@ -1097,6 +1128,7 @@
+ 	(void)PE_parse_boot_argn("veuxtouchforce", &touch_force, sizeof(touch_force));
+ 	(void)PE_parse_boot_argn("veuxtouchirq", &st.irq_hint, sizeof(st.irq_hint));
+ 	(void)PE_parse_boot_argn("veuxtouchgpi", &touch_gpi_mode, sizeof(touch_gpi_mode));
++	(void)PE_parse_boot_argn("veuxtouchstep", &touch_step_on, sizeof(touch_step_on));
+ 	if (!enabled) {
+ 		printf("VEUX TOUCH: disabled (veuxtouch=0)\n");
+ 		return;
