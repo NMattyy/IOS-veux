@@ -1,0 +1,236 @@
+--- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
++++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+@@ -117,6 +117,18 @@ public:
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 
++	/* Panel brightness: DCS 0x51 over DSI0, on its own thread (blLoop). */
++	volatile uint8_t  *fDsi;
++	volatile uint32_t *fBlPkt;
++	IOLock            *fBlLock;
++	uint32_t           fBlWant, fBlHave, fBlFails;
++	bool               fBlReq;
++	bool blStart(void);
++	bool dsiDcs(const uint8_t *payload, uint32_t len);
++	void blSet(uint32_t level);
++	static void blLoop(void *arg);
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	void addClient(IOMobileFramebufferUserClient *client);
+ 	void removeClient(IOMobileFramebufferUserClient *client);
+@@ -149,6 +161,206 @@ public:
+ 
+ OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
+ 
++/*
++ * ---- Panel brightness (veux: Samsung "xiaomi k6s 38 0c 0a", DSC video mode) ----
++ *
++ * The panel's DCS 0x51 takes an 11-bit level, MSB first (vendor DT: bl_ctrl_dcs, min 0x4,
++ * max 0x7ff; its hbm-off command is 51 07 ff). It goes out as one DCS long write through DSI0's
++ * command DMA (DSI ctrl v2.4 at 0x05e94000, blair.dtsi), the way DenialOfGravity/ios-redfin 0906
++ * (MIT) does on SM8250 and topaz on SM6225. The packet sits in the last MB of the
++ * cont_splash_region (0x85200000 + 0xc00000), past the 1080x2400 framebuffer, memory the display
++ * engine already reads through ABL's mapping. Three commands in a row without CMD_DMA_DONE turn
++ * it off for the boot. Boot-arg veuxbl=0 leaves it out.
++ *
++ * CoreBrightness sets IOMFBBrightnessLevel (nits, 16.16) on the framebuffer.
++ */
++#define VEUX_BL_DSI0_PA         0x05e94000ULL
++#define VEUX_BL_PKT_PA          0x85d00000ULL
++#define VEUX_BL_MIN             0x4u
++#define VEUX_BL_MAX             0x7ffu
++#define VEUX_BL_MAX_NITS        500u    /* IOMFBBrightnessLevel that maps to VEUX_BL_MAX */
++
++#define DSI_CTRL                0x004
++#define DSI_STATUS0             0x008
++#define DSI_CMD_DMA_CTRL        0x03c   /* bit 26: low power */
++#define DSI_DMA_CMD_OFFSET      0x048
++#define DSI_DMA_CMD_LENGTH      0x04c
++#define DSI_TRIG_CTRL           0x084   /* bits 2:0: DMA trigger, 4 = software */
++#define DSI_DMA_SW_TRIGGER      0x090
++#define DSI_INT_CTRL            0x110   /* bit 0: CMD_DMA_DONE (write 1 clears) */
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++static inline uint32_t
++dsi_rd(volatile uint8_t *b, uint32_t o)
++{
++	return *(volatile uint32_t *)(b + o);
++}
++
++static inline void
++dsi_wr(volatile uint8_t *b, uint32_t o, uint32_t v)
++{
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(b + o) = v;
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++bool
++AppleCLCD::dsiDcs(const uint8_t *payload, uint32_t len)
++{
++	if (fDsi == NULL || fBlPkt == NULL || len == 0 || len > 28) {
++		return false;
++	}
++	/* DCS long write (0x39): word count, type, flags last | long; payload padded with 0xff */
++	uint8_t pkt[32];
++	memset(pkt, 0xff, sizeof(pkt));
++	pkt[0] = (uint8_t)len;
++	pkt[1] = 0;
++	pkt[2] = 0x39;
++	pkt[3] = 0xc0;
++	memcpy(pkt + 4, payload, len);
++	uint32_t size = (4 + len + 3) & ~3u;
++	for (uint32_t i = 0; i < size / 4; i++) {
++		uint32_t w;
++		memcpy(&w, pkt + 4 * i, 4);
++		fBlPkt[i] = w;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	uint32_t ctrl = dsi_rd(fDsi, DSI_CTRL), trig = dsi_rd(fDsi, DSI_TRIG_CTRL), dma = dsi_rd(fDsi, DSI_CMD_DMA_CTRL);
++	if ((trig & 7) != 4) {
++		dsi_wr(fDsi, DSI_TRIG_CTRL, (trig & ~7u) | 4);
++	}
++	dsi_wr(fDsi, DSI_CTRL, ctrl | 4 | 1);                   /* CMD_MODE_EN | DSI_EN */
++	dsi_wr(fDsi, DSI_INT_CTRL, dsi_rd(fDsi, DSI_INT_CTRL) | 1);
++	dsi_wr(fDsi, DSI_DMA_CMD_OFFSET, (uint32_t)VEUX_BL_PKT_PA);
++	dsi_wr(fDsi, DSI_DMA_CMD_LENGTH, size);
++	dsi_wr(fDsi, DSI_CMD_DMA_CTRL, dma & ~(1u << 26));      /* high speed */
++	dsi_wr(fDsi, DSI_DMA_SW_TRIGGER, 1);
++	bool done = false;
++	for (int i = 0; i < 50 && !done; i++) {
++		done = (dsi_rd(fDsi, DSI_INT_CTRL) & 1) != 0;
++		if (!done) {
++			IODelay(1000);
++		}
++	}
++	dsi_wr(fDsi, DSI_INT_CTRL, dsi_rd(fDsi, DSI_INT_CTRL) | 1);
++	dsi_wr(fDsi, DSI_CMD_DMA_CTRL, dma);
++	dsi_wr(fDsi, DSI_CTRL, ctrl);
++	if ((trig & 7) != 4) {
++		dsi_wr(fDsi, DSI_TRIG_CTRL, trig);
++	}
++	return done;
++}
++
++void
++AppleCLCD::blLoop(void *arg)
++{
++	AppleCLCD *fb = (AppleCLCD *)arg;
++	for (;;) {
++		IOLockLock(fb->fBlLock);
++		while (!fb->fBlReq) {
++			IOLockSleep(fb->fBlLock, &fb->fBlReq, THREAD_UNINT);
++		}
++		fb->fBlReq = false;
++		uint32_t want = fb->fBlWant;
++		IOLockUnlock(fb->fBlLock);
++		if (want == fb->fBlHave || fb->fBlFails >= 3) {
++			continue;
++		}
++		uint8_t cmd[3] = { 0x51, (uint8_t)(want >> 8), (uint8_t)want };
++		bool ok = fb->dsiDcs(cmd, sizeof(cmd));
++		static uint32_t logs;
++		if (logs++ < 12 || !ok) {
++			IOLog("VEUX BL: panel level %#x %s (dsi ctrl %#x status %#x)\n", want, ok ? "set" : "NO DMA DONE",
++			    dsi_rd(fb->fDsi, DSI_CTRL), dsi_rd(fb->fDsi, DSI_STATUS0));
++		}
++		if (ok) {
++			fb->fBlHave = want;
++			fb->fBlFails = 0;
++		} else if (++fb->fBlFails >= 3) {
++			IOLog("VEUX BL: three DSI commands without CMD_DMA_DONE: brightness off for this boot\n");
++		}
++		IODelay(16000);         /* at most one command a frame; later requests coalesce */
++	}
++}
++
++void
++AppleCLCD::blSet(uint32_t level)
++{
++	if (fBlLock == NULL) {
++		return;
++	}
++	level = level < VEUX_BL_MIN ? VEUX_BL_MIN : level > VEUX_BL_MAX ? VEUX_BL_MAX : level;
++	IOLockLock(fBlLock);
++	fBlWant = level;
++	fBlReq = true;
++	IOLockWakeup(fBlLock, &fBlReq, false);
++	IOLockUnlock(fBlLock);
++}
++
++bool
++AppleCLCD::blStart(void)
++{
++	uint32_t on = 1;
++	fDsi = NULL;
++	fBlPkt = NULL;
++	fBlLock = NULL;
++	fBlWant = fBlHave = fBlFails = 0;
++	fBlReq = false;
++	PE_parse_boot_argn("veuxbl", &on, sizeof(on));
++	if (!on) {
++		return false;
++	}
++	fDsi = (volatile uint8_t *)ml_io_map(VEUX_BL_DSI0_PA, 0x1000);
++	fBlPkt = (volatile uint32_t *)ml_io_map(VEUX_BL_PKT_PA, 0x1000);
++	IOLock *lock = IOLockAlloc();
++	if (fDsi == NULL || fBlPkt == NULL || lock == NULL) {
++		IOLog("VEUX BL: setup failed\n");
++		if (lock) {
++			IOLockFree(lock);
++		}
++		return false;
++	}
++	fBlLock = lock;
++	if (IOCreateThread(&AppleCLCD::blLoop, this) == NULL) {
++		IOLog("VEUX BL: thread failed\n");
++		fBlLock = NULL;
++		return false;
++	}
++	IOLog("VEUX BL: DSI0 ctrl %#x status %#x trig %#x dma %#x: brightness via DCS 0x51\n",
++	    dsi_rd(fDsi, DSI_CTRL), dsi_rd(fDsi, DSI_STATUS0), dsi_rd(fDsi, DSI_TRIG_CTRL),
++	    dsi_rd(fDsi, DSI_CMD_DMA_CTRL));
++	setProperty("IOMFBBrightnessLevel", (unsigned long long)(250u << 16), 32);
++	return true;
++}
++
++/* CoreBrightness: IOMFBBrightnessLevel, nits as 16.16 */
++IOReturn
++AppleCLCD::setProperties(OSObject *properties)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("IOMFBBrightnessLevel")) : NULL;
++	if (n == NULL || fBlLock == NULL) {
++		static uint32_t other;
++		if (d && other++ < 8) {
++			char name[32];
++			proc_selfname(name, sizeof(name));
++			IOLog("VEUX BL: %s setProperties without IOMFBBrightnessLevel (%u keys)\n", name, d->getCount());
++		}
++		return kIOReturnUnsupported;
++	}
++	uint64_t v = n->unsigned64BitValue();
++	setProperty("IOMFBBrightnessLevel", v, 32);
++	static uint32_t logs;
++	if (logs++ < 8) {
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("VEUX BL: %s sets IOMFBBrightnessLevel %llu.%02llu nits\n", name, v >> 16, ((v & 0xffff) * 100) >> 16);
++	}
++	blSet(VEUX_BL_MIN + (uint32_t)((v * (VEUX_BL_MAX - VEUX_BL_MIN)) / ((uint64_t)VEUX_BL_MAX_NITS << 16)));
++	return kIOReturnSuccess;
++}
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -200,6 +412,7 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	(void)blStart();
+ 	registerService();
+ 	IOLog("VEUX FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
