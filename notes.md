@@ -4,6 +4,17 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 08/12/2026 (night): battery level and charging
+
+The battery gauge on veux is a TI bq27z561 at I2C 0x55 on QUP SE0 (GPIO0/1), not a PMIC block. Patch 0097 reads it
+over software I2C (read-only) every 30 s and publishes its own percentage, voltage, current and temperature. On the
+phone: `VEUX BATTERY: bq27z561, 100% 4414mV 0mA 29.10C external=1 ... full=1`; unplugged it showed `external=0`, and
+about 30–40 s after plugging the charger in iOS showed it charging. The charger (TI bq2589x) charges by itself at its
+default settings; fast charging (SC8551/LN8000 charge pumps, USB PD) needs a driver we do not have.
+
+Power off from iOS ended in `CPU halted` with the screen still on: XNU had no platform power-off handler. Patch 0099
+asks the firmware over PSCI (SYSTEM_OFF / SYSTEM_RESET). Not tested on the phone yet.
+
 ## 08/12/2026 (evening): Volume up works; a setting can crash SpringBoard
 
 **Volume up.** The driver used to read PMIC peripheral 0x89 (PMR735A gpio2, the display reset) instead of 0x88

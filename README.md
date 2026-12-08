@@ -23,7 +23,7 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 | Camera | Not working |
 | Sound | Not working |
 | Haptics, sensors | Not working |
-| Battery level, Charging | Not working |
+| Battery level, Charging | Battery level and charger state work; normal charging works, fast charging does not |
 
 ## What is in this repository
 
