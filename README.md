@@ -16,11 +16,13 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 | What | State |
 | --- | --- |
 | Boot to the lock screen and the Home Screen | Works; the first boot of a new root takes ~15 min |
-| Touch (Goodix GT9896) | works |
+| Touch (Goodix GT9896) | Works |
 | Buttons (Power, Volume up, Volume down) | Work |
 | GPU (Adreno 619) | not working |
 | Wi-Fi, Bluetooth, Modem | Not working |
-| Camera, Other sensors | Not working |
+| Camera | Not working |
+| Sound | Not working |
+| Haptics, sensors | Not working |
 | Battery level, Charging | Not working |
 
 ## What is in this repository
@@ -193,8 +195,8 @@ cd ~/veux/IOS-veux && tools/veux-log-pull.sh logs/boot.txt      # read-only
 
 Flash a complete ROM again, as its install guide says:
 
-2. Run `fastboot -w`;
-3. Sideload the ROM zip with a recovery.
+1. Run `fastboot -w`;
+2. Sideload the ROM zip with a recovery.
 
 ## Credits
 
@@ -203,5 +205,5 @@ Flash a complete ROM again, as its install guide says:
 - sgan81 for apfs-fuse, and blacktop for ipsw;
 - Project-Silicium, for Mu-Silicium and the veux DTB.
 
-iOS belongs to Apple and is not distributed here.
+iOS & XNU belongs to Apple and is not distributed here.
 MIT licence ([LICENSE](LICENSE)).
