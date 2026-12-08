@@ -1,0 +1,50 @@
+--- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
++++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+@@ -384,6 +384,26 @@ public:
+ 
+ OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+ 
++/*
++ * Slider value (0..VEUX_BL_MAX) to panel level. The DCS level is close to linear in light,
++ * so a linear map spends the upper half of the slider on changes the eye barely sees (user
++ * report on the phone). Blend linear with square: out = (1-a)*t + a*t^2, a = veuxbl_curve
++ * percent (default 60; 0 = linear, 100 = square).
++ */
++static uint32_t
++veux_bl_curve(uint32_t v)
++{
++	static int32_t a = -1;
++	if (a < 0) {
++		uint32_t c = 60;
++		PE_parse_boot_argn("veuxbl_curve", &c, sizeof(c));
++		a = (int32_t)(c > 100 ? 100 : c);
++	}
++	uint64_t t = v > VEUX_BL_MAX ? VEUX_BL_MAX : v;
++	uint64_t sq = (t * t) / VEUX_BL_MAX;
++	return (uint32_t)(((uint64_t)(100 - a) * t + (uint64_t)a * sq) / 100);
++}
++
+ void
+ AppleARMBacklight::publish(uint32_t level)
+ {
+@@ -428,9 +448,9 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 	if (logs++ < 16) {
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+-		IOLog("VEUX BL: %s sets backlight brightness %u\n", name, level);
++		IOLog("VEUX BL: %s sets backlight brightness %u -> panel %#x\n", name, level, veux_bl_curve(level));
+ 	}
+-	fFB->blSet(level);
++	fFB->blSet(veux_bl_curve(level));
+ 	publish(level);
+ 	return kIOReturnSuccess;
+ }
+@@ -494,7 +514,7 @@ AppleCLCD::start(IOService *provider)
+ 			bl->fFB = this;
+ 			bl->setProperty("backlight-control", true);
+ 			bl->publish(VEUX_BL_MAX / 2);
+-			blSet(VEUX_BL_MAX / 2);	/* the panel matches what the service reports */
++			blSet(veux_bl_curve(VEUX_BL_MAX / 2));	/* the panel matches what the service reports */
+ 			fBlService = true;
+ 			bl->registerService();
+ 			IOLog("VEUX BL: AppleARMBacklight published\n");
