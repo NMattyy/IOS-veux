@@ -1,0 +1,43 @@
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -25,6 +25,32 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void veux_gpu_init(void);
+ void veux_rpm_probe(void);
++int veux_spmi_init(void);
++int veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++
++/*
++ * The GX rail: RPM resource "rwgx" = PM6125 S8 (vendor DT), SPMI SID 0, peripheral
++ * 0x2900 (Linux qcom_spmi-regulator.c pm6125). Read-only: type/subtype, STATUS1
++ * (bit 7 ready), VSET (0x40/0x41), MODE (0x45), EN_CTL (0x46, bit 7 enabled).
++ */
++static void
++gpu_gx_rail_probe(void)
++{
++	static const uint16_t regs[] = {0x04, 0x05, 0x08, 0x40, 0x41, 0x45, 0x46};
++	uint8_t v[sizeof(regs) / sizeof(regs[0])] = {0};
++	if (veux_spmi_init() != 0) {
++		printf("VEUX GPU: gx rail: SPMI unavailable\n");
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); ++i) {
++		if (veux_spmi_read(0, 0x2900u + regs[i], &v[i]) != 0) {
++			printf("VEUX GPU: gx rail: read 0x%x failed\n", 0x2900u + regs[i]);
++			return;
++		}
++	}
++	printf("VEUX GPU: gx rail pm6125 s8 type=%#x sub=%#x status=%#x vset=%#x/%#x mode=%#x en=%#x (%s)\n",
++	    v[0], v[1], v[2], v[3], v[4], v[5], v[6], (v[6] & 0x80u) ? "enabled" : "off");
++}
+ 
+ #define GPU_GCC_PA      0x01400000u
+ #define GPU_GPUCC_PA    0x05990000u
+@@ -111,6 +137,7 @@ veux_gpu_init(void)
+ 	int on = 2;
+ 	(void)PE_parse_boot_argn("veuxgpu", &on, sizeof(on));
+ 	veux_rpm_probe();	/* the GX rail will be requested from the RPM */
++	gpu_gx_rail_probe();
+ 	if (!on) {
+ 		printf("VEUX GPU: disabled (veuxgpu=0)\n");
+ 		return;
