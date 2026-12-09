@@ -1,0 +1,77 @@
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -347,6 +347,7 @@ arm_init(
+ 	DTEntry chosen = NULL;
+ 	unsigned int dt_entry_size = 0;
+ 
++	veux_early_args(args->CommandLine);
+ 	veux_early_mark(1, "arm_init entered (MMU on)");
+ 
+ 	arm_setup_pre_sign();
+--- a/osfmk/arm64/veux_early.c
++++ b/osfmk/arm64/veux_early.c
+@@ -27,6 +27,25 @@ extern unsigned char iso_font[256 * 16];
+ /* Initialized data must remain writable until disable, including panics. */
+ static unsigned int early_row, early_col;
+ static unsigned int early_started, early_disabled, early_panicking;
++/* Nothing drawn (markers, bar) unless the boot-args hold veuxconsole=1; panics draw. */
++static unsigned int early_quiet;
++
++void
++veux_early_args(const char *cmdline)
++{
++	static const char key[] = "veuxconsole=1";
++	early_quiet = 1;
++	for (const char *p = cmdline; p && *p; p++) {
++		unsigned int i = 0;
++		while (key[i] && p[i] == key[i]) {
++			i++;
++		}
++		if (!key[i] && (p == cmdline || p[-1] == ' ') && (p[i] == '\0' || p[i] == ' ')) {
++			early_quiet = 0;
++			return;
++		}
++	}
++}
+ 
+ static void
+ veux_early_clear_row(void)
+@@ -42,7 +61,7 @@ veux_early_clear_row(void)
+ void
+ veux_early_putc(char c)
+ {
+-	if (early_disabled) {
++	if (early_disabled || (early_quiet && !early_panicking)) {
+ 		return;
+ 	}
+ 	if (!early_started) {
+@@ -89,7 +108,7 @@ veux_early_string(const char *s)
+ void
+ veux_early_mark(unsigned int stage, const char *label)
+ {
+-	if (early_disabled || stage > 20) {
++	if (early_disabled || early_quiet || stage > 20) {
+ 		return;
+ 	}
+ 	uint32_t color = 0xff00ff00u | ((stage & 7u) * 32u << 16);
+--- a/osfmk/arm64/veux_early.h
++++ b/osfmk/arm64/veux_early.h
+@@ -8,6 +8,7 @@
+ 
+ #if defined(VEUX)
+ void veux_early_mark(unsigned int stage, const char *label);
++void veux_early_args(const char *cmdline);
+ void veux_early_putc(char c);
+ void veux_early_panic(const char *fmt, va_list *args);
+ void veux_early_relocate(uint64_t base);
+@@ -19,6 +20,10 @@ static inline void veux_early_mark(unsigned int stage, const char *label)
+ 	(void)label;
+ }
+ static inline void veux_early_disable(void) {}
++static inline void veux_early_args(const char *cmdline)
++{
++	(void)cmdline;
++}
+ #endif
+ 
+ #endif

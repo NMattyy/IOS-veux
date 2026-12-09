@@ -4,6 +4,23 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 09/12/2026: battery finished, quieter boot
+
+**Battery works**, and patch 0097 now holds all of it. The level, voltage, current and temperature come from the
+bq27z561 gauge. Whether a charger is in, and whether it is charging, comes from the charger itself (TI bq25890 at
+0x6a, I2C on GPIO4/5, read-only). The gauge could not tell: near full, or when the phone drew what the charger gave,
+its current sat around 0 mA, and at 1 s polling iOS showed "charging" and "not charging" alternating. Everything is
+read every second. On the phone: plugging and unplugging show at once and stay stable.
+
+**Quieter boot** (0106, 0107, 0109–0111). No text on the screen unless `veuxconsole=1`, and a panic still draws.
+Per-event log lines only with `veuxverbose=1`. The bootloader's logo stays until iOS draws, or the Apple logo from
+the IPSW is shown (`mkpayload.py --logo`). The shim draws nothing on a normal boot (`SHIM_SCREEN=1` brings back its
+red screen).
+
+**RPM message RAM.** Offset 0 reads (0xc29fff77). Offset 0x1000, and the GLINK table at 0x6f00, froze the phone,
+which then switched itself off. Android's kernel on this phone does talk to the RPM over GLINK, and ios-spes reads
+the same table on SM6225, so the cause is open. The probe (0104, 0105, 0108) now runs only with `veuxrpm=1`.
+
 ## 08/12/2026 (late night): brightness, power off, GPU first steps
 
 **Brightness works.** Patch 0098 now holds the whole brightness work, merged from four test steps. The panel takes
