@@ -1,0 +1,22 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -337,13 +337,16 @@ gpu_cp_try(vm_offset_t gpu)
+ 		gpu_wr(smmu, pg + 0x800u + 4u * cb, 1u);		/* CBA2R: VA64 */
+ 		gpu_wr(smmu, pg + 4u * cb, 1u << 16);			/* CBAR: S1 translate, S2 bypass */
+ 		gpu_wr(smmu, 0xc00, cb);				/* S2CR0: translate via bank cb */
+-		gpu_wr(smmu, 0x800, 0x80000000u | (0x2u << 16));	/* SMR0: valid, id 0, mask 0x2 */
++		/* SMR0: valid, stream 0 exactly. Step 7b on the phone (09/12/2026): with mask 0x2 (also the
++		 * secure stream 2) the write was dropped (SMR0 read back 0) while S2CR0, CBAR, CBA2R and
++		 * the bank's SCTLR took. sIDR0 0x48016603: 3 SMR groups, 3-bit stream IDs. */
++		gpu_wr(smmu, 0x800, 0x80000000u);
+ 		__asm__ volatile("dsb sy" ::: "memory");
+ 		uint32_t smr = gpu_rd(smmu, 0x800), s2cr = gpu_rd(smmu, 0xc00), cbar = gpu_rd(smmu, pg + 4u * cb);
+ 		uint32_t sctlr = gpu_rd(cbb, 0x0);
+ 		printf("VEUX GPU: smmu cb%u bypass: SMR0=%#x S2CR0=%#x CBAR=%#x CBA2R=%#x SCTLR=%#x sGFSR=%#x\n", cb, smr,
+ 		    s2cr, cbar, gpu_rd(smmu, pg + 0x800u + 4u * cb), sctlr, gpu_rd(smmu, 0x48));
+-		if (smr != (0x80000000u | (0x2u << 16)) || (s2cr & 0xffu) != cb || ((cbar >> 16) & 3u) != 1u ||
++		if (smr != 0x80000000u || (s2cr & 0xffu) != cb || ((cbar >> 16) & 3u) != 1u ||
+ 		    (sctlr & 1u)) {
+ 			printf("VEUX GPU: smmu writes not taken; CP not started\n");
+ 			return;
