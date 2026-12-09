@@ -132,6 +132,33 @@ def add_ramdisk_to_adt(adt_blob, phys, size):
     return adt.serialize(root)
 
 
+def add_logo_to_adt(adt_blob, logo_path):
+    """Return the ADT with /veux-fbcon boot-logo = <u32 w, u32 h, one brightness byte per pixel>,
+    from Apple's boot logo (applelogo@3x~iphone.im4p of the user's own IPSW, or its payload)."""
+    import ibootim
+    data = open(logo_path, 'rb').read()
+    if data[:8] != b'iBootIm\0':
+        data, _ = adt.im4p_payload(data)
+    fmt, w, h, px, _ = ibootim.decode(data)
+    if fmt == 'grey':	# pairs (grey, mask); the apple is where the mask is 0
+        img = bytes((px[2 * i] * (255 - px[2 * i + 1])) // 255 for i in range(w * h))
+    else:		# argb
+        img = bytes((px[4 * i + 1] * px[4 * i]) // 255 for i in range(w * h))
+    root, _ = adt.parse(adt_blob)
+
+    def find(n):
+        if n.name == 'veux-fbcon':
+            return n
+        for c in n.children:
+            r = find(c)
+            if r:
+                return r
+    fb = find(root)
+    assert fb is not None, 'ADT has no veux-fbcon node'
+    fb.props.append(('boot-logo', 0, struct.pack('<II', w, h) + img))
+    return adt.serialize(root)
+
+
 def adt_dram(adt_blob):
     """Kernel-managed RAM <base, size> from the ADT's /chosen dram-base/dram-size."""
     root, _ = adt.parse(adt_blob)
@@ -140,7 +167,7 @@ def adt_dram(adt_blob):
             struct.unpack('<Q', chosen.prop('dram-size'))[0])
 
 
-def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
+def build(kernel_path, adt_path, cmdline, ramdisk_path=None, logo_path=None):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
@@ -154,6 +181,8 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
     kernel_end = (kernel_end + PAGE - 1) & ~(PAGE - 1)
 
     adt_blob = open(adt_path, 'rb').read()
+    if logo_path:
+        adt_blob = add_logo_to_adt(adt_blob, logo_path)
     # The ADT decides where the kernel's RAM is (mkadt.py --highmem).
     PHYS_BASE, MEM_SIZE = adt_dram(adt_blob)
     pieces = [(s['vmaddr'], s['vmsize'], buf[s['fileoff']:s['fileoff'] + s['filesize']]) for s in segs]
@@ -198,8 +227,9 @@ if __name__ == '__main__':
     ap.add_argument('kernel'); ap.add_argument('adt'); ap.add_argument('out')
     ap.add_argument('--cmdline', default='debug=0xc serial=3 cpus=1 keepsyms=1')
     ap.add_argument('--ramdisk', help='root image for md0 (boot with rd=md0)')
+    ap.add_argument('--logo', help="Apple's boot logo (applelogo@3x~iphone.im4p from the IPSW), drawn at boot")
     a = ap.parse_args()
-    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk)
+    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.logo)
     open(a.out, 'wb').write(blob)
     for k, v in info.items():
         if k != 'segs':

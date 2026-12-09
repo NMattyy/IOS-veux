@@ -83,11 +83,13 @@ Download the iPhone X (iPhone10,3) **iOS 16.7.16 (20H392)** IPSW from Apple, for
 ```sh
 mkdir -p ~/veux/ipsw && cd ~/veux/ipsw
 unzip -j PATH/TO/iPhone10,3,iPhone10,6_16.7.16_20H392_Restore.ipsw \
-    087-86698-044.dmg 087-86593-047.dmg 087-86715-047.dmg Firmware/all_flash/DeviceTree.d22ap.im4p
+    087-86698-044.dmg 087-86593-047.dmg 087-86715-047.dmg Firmware/all_flash/DeviceTree.d22ap.im4p \
+    'Firmware/all_flash/applelogo@3x~iphone.im4p'
 ```
 
 The three DMGs are the OS, the SystemOS cryptex and the AppOS cryptex. If your IPSW uses other names,
-`BuildManifest.plist` lists them. `DeviceTree.d22ap.im4p` is the iPhone X device tree.
+`BuildManifest.plist` lists them. `DeviceTree.d22ap.im4p` is the iPhone X device tree, and
+`applelogo@3x~iphone.im4p` is the Apple logo shown while the phone starts.
 
 ### 3. Fork, and build the kernel with GitHub Actions
 
@@ -118,6 +120,7 @@ python3 tools/mkadt.py shim/out/veux.adt --highmem
 
 # kernel + device tree + boot-args -> shim boot image
 python3 tools/mkpayload.py ci/veux-kernel/kernel.development.veux.unstripped shim/out/veux.adt shim/out/payload.bin \
+    --logo ~/veux/ipsw/applelogo@3x~iphone.im4p \
     --cmdline 'debug=0xc serial=3 cpus=6 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 veuxfb_noconsole=1 veuxfb_hz=30 veuxtouchrawx=8640 veuxtouchrawy=19200'
 (cd shim && ./build.sh ../shim/out/payload.bin)      # -> shim/out/shim-boot.img (~22 MB)
 python3 tools/unpack_bootv2.py shim/out/shim-boot.img shim/out/check && cmp shim/out/check/ramdisk shim/out/payload.bin
