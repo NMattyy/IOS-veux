@@ -5,6 +5,8 @@ cd "$(dirname "$0")"
 CC=aarch64-linux-gnu-gcc
 OBJCOPY=aarch64-linux-gnu-objcopy
 CFLAGS="-O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -Wall -Wextra"
+# SHIM_SCREEN=1 ./build.sh ...: the red loader screen on every boot (as before), not only on errors.
+[ "${SHIM_SCREEN:-0}" = 1 ] && CFLAGS="$CFLAGS -DSHIM_SCREEN=1"
 mkdir -p out
 for f in start.S shim.c console.c mmu.c fdt.c loader.c ufs.c; do
 	$CC $CFLAGS -c $f -o out/${f%.*}.o

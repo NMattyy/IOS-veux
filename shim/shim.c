@@ -379,12 +379,20 @@ void shim_main(uint64_t dtb)
 	/* A normal boot draws nothing (the bootloader's splash stays until the kernel draws);
 	 * if the loader comes back, the red screen and its reason are shown. */
 	stage = "loader";
+#if SHIM_SCREEN
+	/* Built with SHIM_SCREEN=1: the red screen and the loader's lines on every boot. */
+	con_clear(RED);
+	con_str("SHIM", "veux milestone 4: xnu loader");
+	con_skip();
+	const char *why = loader_boot(dtb);
+#else
 	con_quiet = 1;
 	const char *why = loader_boot(dtb);
 	con_quiet = 0;
 	con_clear(RED);
 	con_str("SHIM", "veux milestone 4: xnu loader");
 	con_skip();
+#endif
 	con_str("LOADER", why);
 	con_skip();
 
