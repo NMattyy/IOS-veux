@@ -1,0 +1,248 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -113,6 +113,7 @@ bsd/dev/veux_usb.c			standard
+ bsd/dev/veux_bt.c			standard
+ bsd/dev/veux_gauge.c			standard
+ bsd/dev/veux_gpu.c			standard
++bsd/dev/veux_torch.c			standard
+ bsd/dev/veux_rpm.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+diff --git a/bsd/dev/veux_spmi.c b/bsd/dev/veux_spmi.c
+--- a/bsd/dev/veux_spmi.c
++++ b/bsd/dev/veux_spmi.c
+@@ -91,9 +91,12 @@ veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 	 * charger/battery windows; PM6125 layout unverified. Opt-in only
+ 	 * (veuxbattery=1) so a wrong whitelist can never run by default. */
+ 	unsigned peripheral = addr >> 8;
+-	if (!sp_ready || !out || sid != 0 || addr > 0xffffu ||
+-	    (peripheral != 0x10 && peripheral != 0x11 && peripheral != 0x12 &&
+-	    peripheral != 0x13 && peripheral != 0x48)) {
++	/* Read-only windows: battery blocks on SID 0; PM6125 S8, the GPU's GX rail
++	 * (SID 0, 0x29); PMK8350 RTC (SID 6, 0x61). */
++	bool sid0_ok = sid == 0 && (peripheral == 0x10 || peripheral == 0x11 || peripheral == 0x12 ||
++	    peripheral == 0x13 || peripheral == 0x48 || peripheral == 0x29);
++	bool sid6_ok = sid == 6 && peripheral == 0x61;
++	if (!sp_ready || !out || addr > 0xffffu || !(sid0_ok || sid6_ok)) {
+ 		return -1;
+ 	}
+ 	IOLockLock(sp_lock);
+diff --git a/bsd/dev/veux_torch.c b/bsd/dev/veux_torch.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_torch.c
+@@ -0,0 +1,89 @@
++/*
++ * Redmi Note 11 Pro 5G (veux) rear flash LED, step 1: find which pin lights it.
++ * Vendor DT led_flash_rear (qcom,camera-flash, flash-type 1 = GPIO): the flash chip
++ * is driven by TLMM GPIO 50 and GPIO 134; which one is flash and which torch is
++ * not known. Always: log both pins' config, read-only. With boot-arg veuxtorch=1,
++ * 30 s after start: GPIO 50 high for 1 s, back as it was, 3 s pause, the same for
++ * GPIO 134. The log says which pin was on when.
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern void IOSleep(unsigned int milliseconds);
++void veux_torch_init(void);
++
++#define TORCH_TLMM_PA   0x00500000u	/* TLMM tile, pin n at 0x1000 * n: cfg +0, io +4 */
++#define TORCH_OUT_HIGH  0x200u		/* function 0 (GPIO), no pull, 2 mA, output enabled */
++
++static const uint32_t torch_pins[] = {50, 134};
++static vm_offset_t torch_map[2];
++
++static void
++torch_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++
++static uint32_t
++torch_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++torch_sleep_ms(unsigned ms)
++{
++	IOSleep(ms);
++}
++
++static void
++veux_torch_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	torch_sleep_ms(30000);
++	for (unsigned i = 0; i < 2; i++) {
++		vm_offset_t b = torch_map[i];
++		uint32_t cfg = torch_rd(b, 0), io = torch_rd(b, 4);
++		printf("VEUX TORCH: gpio%u on\n", torch_pins[i]);
++		torch_wr(b, 4, io | 2u);
++		torch_wr(b, 0, TORCH_OUT_HIGH);
++		torch_sleep_ms(1000);
++		torch_wr(b, 4, io & ~2u);
++		torch_wr(b, 0, cfg);
++		torch_wr(b, 4, io);
++		printf("VEUX TORCH: gpio%u off (cfg=%#x io=%#x)\n", torch_pins[i], torch_rd(b, 0), torch_rd(b, 4));
++		torch_sleep_ms(3000);
++	}
++}
++
++void
++veux_torch_init(void)
++{
++	for (unsigned i = 0; i < 2; i++) {
++		torch_map[i] = ml_io_map(TORCH_TLMM_PA + 0x1000u * torch_pins[i], 0x1000);
++		if (!torch_map[i]) {
++			printf("VEUX TORCH: mapping gpio%u failed\n", torch_pins[i]);
++			return;
++		}
++		uint32_t cfg = torch_rd(torch_map[i], 0), io = torch_rd(torch_map[i], 4);
++		printf("VEUX TORCH: gpio%u cfg=%#x (func %u, %s) io=%#x\n", torch_pins[i], cfg, (cfg >> 2) & 0xfu,
++		    (cfg & 0x200u) ? "output" : "input", io);
++	}
++	int on = 0;
++	thread_t t;
++	if (PE_parse_boot_argn("veuxtorch", &on, sizeof(on)) && on &&
++	    kernel_thread_start(veux_torch_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++		printf("VEUX TORCH: test in 30 s\n");
++	}
++}
+diff --git a/bsd/dev/veux_ufs.c b/bsd/dev/veux_ufs.c
+--- a/bsd/dev/veux_ufs.c
++++ b/bsd/dev/veux_ufs.c
+@@ -56,6 +56,7 @@ extern void veux_usb_probe(void);
+ 
+ extern void veux_bt_init(void);
+ extern void veux_gpu_init(void);
++extern void veux_torch_init(void);
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+ #define REG_IE          0x24
+@@ -664,6 +665,7 @@ veux_ufs_init(void)
+ 	veux_usb_probe();
+ 	veux_bt_init();
+ 	veux_gpu_init();
++	veux_torch_init();
+ 	return 0;
+ }
+ 
+diff --git a/iokit/Kernel/arm/VeuxPlatformExpert.cpp b/iokit/Kernel/arm/VeuxPlatformExpert.cpp
+--- a/iokit/Kernel/arm/VeuxPlatformExpert.cpp
++++ b/iokit/Kernel/arm/VeuxPlatformExpert.cpp
+@@ -9,6 +9,10 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
++
++extern "C" int veux_spmi_init(void);
++extern "C" int veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ 
+ class VeuxPlatformExpert : public IODTPlatformExpert {
+ 	OSDeclareDefaultStructors(VeuxPlatformExpert);
+@@ -18,8 +22,81 @@ public:
+ 	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
+ 	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
+ 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
++	long getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
++	void setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
+ };
+ 
++/*
++ * Real-time clock: PMK8350 RTC (vendor DT rtc@6100 on pmk8350, SPMI SID 6). Registers as
++ * Linux rtc-pm8xxx pmk8350_regs: CTRL 0x6146 (bit 7 enabled), READ 0x6148..0x614b, a
++ * little-endian seconds counter. Android does not write it: it keeps an offset of its own
++ * (time_daemon), so the counter alone may not be the date. Time = counter + veuxrtcoffset
++ * (boot-arg, seconds, default 0). When iOS sets the time, the offset it implies is kept
++ * for this boot and logged, to be passed as veuxrtcoffset.
++ */
++static long veux_rtc_offset;
++static bool veux_rtc_offset_read;
++
++static bool
++veux_rtc_counter(uint32_t *out)
++{
++	uint8_t ctrl, b[4], again;
++	if (veux_spmi_init() != 0 || veux_spmi_read(6, 0x6146, &ctrl) != 0) {
++		return false;
++	}
++	for (int tries = 0; tries < 3; tries++) {
++		for (unsigned i = 0; i < 4; i++) {
++			if (veux_spmi_read(6, 0x6148 + i, &b[i]) != 0) {
++				return false;
++			}
++		}
++		/* The low byte may have carried while the others were read. */
++		if (veux_spmi_read(6, 0x6148, &again) != 0) {
++			return false;
++		}
++		if (again >= b[0]) {
++			*out = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
++			static bool logged;
++			if (!logged) {
++				logged = true;
++				IOLog("VEUX RTC: ctrl=%#x (%s) counter=%u\n", ctrl, (ctrl & 0x80) ? "enabled" : "off", *out);
++			}
++			return true;
++		}
++	}
++	return false;
++}
++
++long
++VeuxPlatformExpert::getGMTTimeOfDay(void)
++{
++	if (!veux_rtc_offset_read) {
++		veux_rtc_offset_read = true;
++		long off = 0;
++		if (PE_parse_boot_argn("veuxrtcoffset", &off, sizeof(off))) {
++			veux_rtc_offset = off;
++		}
++	}
++	uint32_t counter;
++	if (!veux_rtc_counter(&counter)) {
++		IOLog("VEUX RTC: read failed\n");
++		return 0;
++	}
++	long secs = (long)counter + veux_rtc_offset;
++	IOLog("VEUX RTC: time %ld (offset %ld)\n", secs, veux_rtc_offset);
++	return secs;
++}
++
++void
++VeuxPlatformExpert::setGMTTimeOfDay(long secs)
++{
++	uint32_t counter;
++	if (veux_rtc_counter(&counter)) {
++		veux_rtc_offset = secs - (long)counter;
++		IOLog("VEUX RTC: iOS set the time to %ld; veuxrtcoffset=%ld\n", secs, veux_rtc_offset);
++	}
++}
++
+ OSDefineMetaClassAndStructors(VeuxPlatformExpert, IODTPlatformExpert);
+ 
+ bool
+@@ -31,6 +108,8 @@ VeuxPlatformExpert::start(IOService *provider)
+ 	}
+ 	registerService();
+ 	IOLog("VEUX: platform expert registered\n");
++	/* IOKitInitializeTime waits up to 30 s for this, then reads the time from us. */
++	publishResource("IORTC");
+ 	return true;
+ }
+ 
