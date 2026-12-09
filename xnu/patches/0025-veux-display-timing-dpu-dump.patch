@@ -1,7 +1,16 @@
 diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
 --- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
 +++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
-@@ -523,11 +523,78 @@ AppleCLCD::start(IOService *provider)
+@@ -456,6 +456,8 @@ AppleARMBacklight::setProperties(OSObject *properties)
+ 	return kIOReturnSuccess;
+ }
+ 
++static void veux_fb_dpu_dump(void);
++
+ bool
+ AppleCLCD::start(IOService *provider)
+ {
+@@ -523,11 +525,78 @@ AppleCLCD::start(IOService *provider)
  		OSSafeReleaseNULL(bl);
  	}
  	registerService();
@@ -80,7 +89,7 @@ diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebu
  void
  AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  {
-@@ -575,7 +642,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+@@ -575,7 +644,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  	}
  	IOLockUnlock(fb->fLock);
  	if (rec != NULL) {
@@ -92,7 +101,7 @@ diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebu
  		IOFreeData(rec, VEUX_FB_SWAP_REC_SIZE);
  	}
  	sender->setTimeoutUS(VEUX_FB_VSYNC_US);
-@@ -609,8 +680,6 @@ get32(const uint8_t *p, uint32_t off)
+@@ -609,8 +682,6 @@ get32(const uint8_t *p, uint32_t off)
  }
  
  static uint32_t veux_fb_swaps_logged;
