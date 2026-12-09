@@ -41,7 +41,9 @@ echo "== 2/5 veux bring-up tweaks"
 sudo fsck.hfsplus -f -y "$IMG" | tail -1 || true
 sudo mkdir -p "$MNT"
 sudo mount -t hfsplus -o loop,force "$IMG" "$MNT"
-sudo python3 -I "$T/veux-root-tweaks.py" "$MNT"
+# SYSTEM_APPS=1: also move the removable system apps (Calendar, Notes, Weather...) into /Applications,
+# so they appear on the Home Screen (they are otherwise installed only by data migration, which is skipped).
+sudo python3 -I "$T/veux-root-tweaks.py" ${SYSTEM_APPS:+$([[ $SYSTEM_APPS == 1 ]] && echo --system-apps)} "$MNT"
 
 echo "== 3/5 empty-file check (Apple's own empty files plus hard links: a few hundred)"
 # Linux hfsplus cannot look up a few non-ASCII names (Thai Shortcuts examples): ignore find's errors.

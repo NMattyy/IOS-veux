@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Apply the VEUX bring-up changes to an iOS root made by tools/mkiosroot.sh.
 
-  sudo veux-root-tweaks.py MOUNTED_ROOT
+  sudo veux-root-tweaks.py [--system-apps] MOUNTED_ROOT
 
 MOUNTED_ROOT is the HFS+ image mounted read-write (Linux: run
 `fsck.hfsplus -fy` on the image, then `mount -t hfsplus -o loop,force`).
@@ -23,7 +23,7 @@ screen (image versions v8-v14 in abujcec/ios-port-veux NOTES.md):
                   kills), no cloud-configuration UI
   Setup           skipped: SetupDone, SetupFinishedAllSteps, SetupVersion 11,
                   mini-buddy flags off
-  system apps     the removable system apps (Calendar, Notes, Weather, Clock...)
+  system apps     only with --system-apps: the removable system apps (Calendar, Notes, Weather, Clock...)
                   moved from /private/var/staged_system_apps to /Applications,
                   owned root:wheel: data migration would install them, but
                   it is skipped (above), so they never appeared
@@ -142,14 +142,18 @@ def staged_apps(root):
 
 
 def main():
-    if len(sys.argv) != 2 or not os.path.isdir(os.path.join(sys.argv[1], 'System/Library/xpc')):
+    args = sys.argv[1:]
+    system_apps = '--system-apps' in args
+    args = [a for a in args if a != '--system-apps']
+    if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')):
         sys.exit(__doc__)
-    root = sys.argv[1]
+    root = args[0]
     launchd(root)
     containers(root)
     activation(root)
     audio(root)
-    staged_apps(root)
+    if system_apps:
+        staged_apps(root)
     merge_pref(root, 'com.apple.migration', {
         'LastSystemVersion': BUILD,
         'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD}})
