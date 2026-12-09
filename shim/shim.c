@@ -142,6 +142,7 @@ void exc_handler(uint64_t slot, uint64_t *regs)
 		irq_handler();
 		return;
 	}
+	con_quiet = 0;
 	con_clear(BLUE);
 	switch (slot & 3) {
 	case 0: con_str("PANIC", "SYNC"); break;
@@ -375,11 +376,15 @@ void shim_main(uint64_t dtb)
 	struct mmu_info mi;
 
 	/* An xnu payload in the ramdisk means: boot it (MMU stays off). */
+	/* A normal boot draws nothing (the bootloader's splash stays until the kernel draws);
+	 * if the loader comes back, the red screen and its reason are shown. */
 	stage = "loader";
+	con_quiet = 1;
+	const char *why = loader_boot(dtb);
+	con_quiet = 0;
 	con_clear(RED);
 	con_str("SHIM", "veux milestone 4: xnu loader");
 	con_skip();
-	const char *why = loader_boot(dtb);
 	con_str("LOADER", why);
 	con_skip();
 
