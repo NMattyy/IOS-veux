@@ -1,0 +1,20 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -305,8 +305,14 @@ gpu_cp_try(vm_offset_t gpu)
+ 	if (!gpu_stage(1, "smmu read")) {
+ 		return;
+ 	}
+-	vm_offset_t smmu = ml_io_map(0x05940000u, 0x1000);
+-	if (smmu) {
++	/* The whole SMMU (vendor DT reg 0x10000): the context banks are past the global space.
++	 * Step 7 on the phone (09/12/2026) mapped only 0x1000 and panicked writing CBAR. */
++	vm_offset_t smmu = ml_io_map(0x05940000u, 0x10000);
++	if (!smmu) {
++		printf("VEUX GPU: smmu mapping failed; CP not started\n");
++		return;
++	}
++	{
+ 		printf("VEUX GPU: smmu sCR0=%#x sIDR0=%#x SMR0-2=%#x %#x %#x S2CR0-2=%#x %#x %#x sGFSR=%#x\n",
+ 		    gpu_rd(smmu, 0x0), gpu_rd(smmu, 0x20), gpu_rd(smmu, 0x800), gpu_rd(smmu, 0x804),
+ 		    gpu_rd(smmu, 0x808), gpu_rd(smmu, 0xc00), gpu_rd(smmu, 0xc04), gpu_rd(smmu, 0xc08),
