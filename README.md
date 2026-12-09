@@ -25,8 +25,8 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 | Sound, Mic | Not working |
 | Haptics, sensors | Not working |
 | Battery level, Charging | Battery level and charger state work; normal charging works, fast charging doesn't |
+| Date and time | Works|
 | Power off | Work |
-| Date and time | Works, after a one-time setup (see "Date and time") |
 
 ## What is in this repository
 
@@ -217,6 +217,7 @@ until the clock chip loses power (a fully drained battery).
 | Fastboot hangs after flashing `userdata` | Power + Volume down, then continue |
 | Apple logo forever, on later boots too | the root has empty files: rebuild it with the new apfs-fuse (step 1) |
 | Touch lands in the wrong place | the boot-args `veuxtouchrawx=8640 veuxtouchrawy=19200` are missing |
+| Date and time not correct | If you can access date and time setting from iOS, fix it from there |
 
 ### Back to Android
 
