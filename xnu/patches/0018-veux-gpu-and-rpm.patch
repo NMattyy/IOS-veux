@@ -1,0 +1,302 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_gpu.c
+@@ -0,0 +1,186 @@
++/*
++ * veux Adreno 619 (holi, chip id 0x06010901), GPU bring-up step 1: a
++ * READ-ONLY probe of the GPU's clocks and power domains as the bootloader
++ * left them. No register is written.
++ *
++ * Addresses: blair GCC 0x01400000, GPUCC 0x05990000 (vendor DT;
++ * Linux gcc-sm6375.c / gpucc-sm6375.c offsets). Branch registers (CBCR):
++ * bit 31 CLK_OFF, bit 0 CLK_ENABLE. GDSCR: bit 31 PWR_ON, bit 0 SW_COLLAPSE.
++ * GPUCC registers are read only when GCC's gpu_cfg_ahb clock (the GPUCC's
++ * access clock) is already running, so an unclocked block is never touched.
++ *
++ * Step 2 (veuxgpu=2, the default): power the GPU's CX side, which runs on the
++ * CX rail that is always on: GCC gpu memnoc/snoc_dvm branches and GPLL0 vote,
++ * the CX GDSC (status in its GDS hardware controller, GPUCC 0x1540), then the
++ * GPUCC CX branches. The GX side (shader core, its own RPM rail "rwgx") and the
++ * GPU register block are not touched. veuxgpu=1: probe only; 0: nothing.
++ */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <kern/clock.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++void veux_gpu_init(void);
++void veux_rpm_probe(void);
++int veux_spmi_init(void);
++int veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++
++/*
++ * The GX rail: RPM resource "rwgx" = PM6125 S8 (vendor DT), SPMI SID 0, peripheral
++ * 0x2900 (Linux qcom_spmi-regulator.c pm6125). Read-only: type/subtype, STATUS1
++ * (bit 7 ready), VSET (0x40/0x41), MODE (0x45), EN_CTL (0x46, bit 7 enabled).
++ */
++static void
++gpu_gx_rail_probe(void)
++{
++	static const uint16_t regs[] = {0x04, 0x05, 0x08, 0x40, 0x41, 0x45, 0x46};
++	uint8_t v[sizeof(regs) / sizeof(regs[0])] = {0};
++	if (veux_spmi_init() != 0) {
++		printf("VEUX GPU: gx rail: SPMI unavailable\n");
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); ++i) {
++		if (veux_spmi_read(0, 0x2900u + regs[i], &v[i]) != 0) {
++			printf("VEUX GPU: gx rail: read 0x%x failed\n", 0x2900u + regs[i]);
++			return;
++		}
++	}
++	printf("VEUX GPU: gx rail pm6125 s8 type=%#x sub=%#x status=%#x vset=%#x/%#x mode=%#x en=%#x (%s)\n",
++	    v[0], v[1], v[2], v[3], v[4], v[5], v[6], (v[6] & 0x80u) ? "enabled" : "off");
++}
++
++#define GPU_GCC_PA      0x01400000u
++#define GPU_GPUCC_PA    0x05990000u
++
++static uint32_t
++gpu_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++gpu_wr(vm_offset_t base, uint32_t off, uint32_t v)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = v;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++/* Poll until (reg & mask) == want, up to max_us; returns the last value read. */
++static uint32_t
++gpu_wait(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want, unsigned max_us, bool *ok)
++{
++	uint32_t v = gpu_rd(base, off);
++	for (unsigned us = 0; (v & mask) != want && us < max_us; ++us) {
++		delay(1);
++		v = gpu_rd(base, off);
++	}
++	*ok = (v & mask) == want;
++	return v;
++}
++
++/* Set a branch's CLK_ENABLE and wait for CLK_OFF to clear. */
++static void
++gpu_branch_on(vm_offset_t base, uint32_t off, const char *name)
++{
++	bool ok;
++	gpu_wr(base, off, gpu_rd(base, off) | 1u);
++	uint32_t v = gpu_wait(base, off, 0x80000000u, 0, 200, &ok);
++	printf("VEUX GPU: %s on: %#x %s\n", name, v, ok ? "ok" : "STILL OFF");
++}
++
++static void
++gpu_cx_on(vm_offset_t gcc, vm_offset_t gcc79, vm_offset_t gpucc)
++{
++	bool ok;
++	gpu_wr(gcc79, 0x004, gpu_rd(gcc79, 0x004) | (1u << 15));	/* GPLL0 GPU vote */
++	delay(10);
++	/* CX GDSC: hardware sequencing, wait times as Linux (en_rest 2, en_few 8, clk_dis 8), then
++	 * clear SW_COLLAPSE and wait for PWR_ON in the GDS hardware controller. */
++	uint32_t g = gpu_rd(gpucc, 0x106c);
++	g &= ~(0x6u | (0xfu << 20) | (0xfu << 16) | (0xfu << 12));
++	g |= (2u << 20) | (8u << 16) | (8u << 12);
++	gpu_wr(gpucc, 0x106c, g);
++	gpu_wr(gpucc, 0x106c, g & ~1u);
++	delay(1);
++	uint32_t hw = gpu_wait(gpucc, 0x1540, 0x80000000u, 0x80000000u, 500, &ok);
++	printf("VEUX GPU: cx gdsc on: gdscr %#x hw_ctrl %#x %s\n", gpu_rd(gpucc, 0x106c), hw,
++	    ok ? "ok" : "TIMEOUT");
++	if (!ok) {
++		return;
++	}
++	/* On the phone: enabled before the CX GDSC, both GCC GPU bus branches stayed off; after
++	 * it they came on. gpucc cx_snoc_dvm is fed by gcc snoc_dvm_gfx, so these go first. */
++	gpu_branch_on(gcc, 0x00c, "gcc memnoc_gfx");
++	gpu_branch_on(gcc, 0x018, "gcc snoc_dvm_gfx");
++	gpu_branch_on(gpucc, 0x1078, "gpucc ahb");
++	gpu_branch_on(gpucc, 0x109c, "gpucc cxo");
++	gpu_branch_on(gpucc, 0x108c, "gpucc cx_snoc_dvm");
++	gpu_branch_on(gpucc, 0x1098, "gpucc cx_gmu");
++	printf("VEUX GPU: CX side powered; GX side and GPU registers not touched\n");
++}
++
++static const char *
++cbcr_state(uint32_t v)
++{
++	return (v & 0x80000000u) ? "off" : "on";
++}
++
++void
++veux_gpu_init(void)
++{
++	int on = 2;
++	(void)PE_parse_boot_argn("veuxgpu", &on, sizeof(on));
++	veux_rpm_probe();	/* the GX rail will be requested from the RPM */
++	gpu_gx_rail_probe();
++	if (!on) {
++		printf("VEUX GPU: disabled (veuxgpu=0)\n");
++		return;
++	}
++	vm_offset_t gcc = ml_io_map(GPU_GCC_PA + 0x36000u, 0x1000);
++	vm_offset_t gcc79 = ml_io_map(GPU_GCC_PA + 0x79000u, 0x1000);
++	if (!gcc || !gcc79) {
++		printf("VEUX GPU: GCC mapping failed\n");
++		return;
++	}
++	uint32_t cfg_ahb = gpu_rd(gcc, 0x004), memnoc = gpu_rd(gcc, 0x00c);
++	uint32_t snoc_dvm = gpu_rd(gcc, 0x018), vote = gpu_rd(gcc79, 0x004);
++	printf("VEUX GPU: gcc gpu_cfg_ahb=%#x(%s) memnoc_gfx=%#x(%s) snoc_dvm_gfx=%#x(%s) gpll0_vote=%u\n",
++	    cfg_ahb, cbcr_state(cfg_ahb), memnoc, cbcr_state(memnoc), snoc_dvm,
++	    cbcr_state(snoc_dvm), (vote >> 15) & 1u);
++	if (cfg_ahb & 0x80000000u) {
++		printf("VEUX GPU: GPUCC access clock off; GPUCC not read\n");
++		return;
++	}
++	vm_offset_t gpucc = ml_io_map(GPU_GPUCC_PA, 0x2000);
++	if (!gpucc) {
++		printf("VEUX GPU: GPUCC mapping failed\n");
++		return;
++	}
++	static const struct {
++		const char *name;
++		uint32_t off;
++	} br[] = {
++		{"ahb", 0x1078}, {"cxo", 0x109c}, {"cxo_aon", 0x1004},
++		{"cx_gfx3d", 0x10a4}, {"cx_gfx3d_slv", 0x10a8}, {"cx_gmu", 0x1098},
++		{"cx_snoc_dvm", 0x108c}, {"gx_cxo", 0x1060}, {"gx_gfx3d", 0x1054},
++		{"gx_gmu", 0x1064}, {"sleep", 0x1090},
++	};
++	for (unsigned i = 0; i < sizeof(br) / sizeof(br[0]); ++i) {
++		uint32_t v = gpu_rd(gpucc, br[i].off);
++		printf("VEUX GPU: gpucc %s=%#x(%s)\n", br[i].name, v, cbcr_state(v));
++	}
++	uint32_t cx = gpu_rd(gpucc, 0x106c), gx = gpu_rd(gpucc, 0x100c);
++	printf("VEUX GPU: gdsc cx=%#x(%s) gx=%#x(%s) cx_hw_ctrl=%#x\n", cx,
++	    (cx & 0x80000000u) ? "on" : "off", gx, (gx & 0x80000000u) ? "on" : "off",
++	    gpu_rd(gpucc, 0x1540));
++	if (on >= 2) {
++		gpu_cx_on(gcc, gcc79, gpucc);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/bsd/dev/veux_rpm.c b/bsd/dev/veux_rpm.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_rpm.c
+@@ -0,0 +1,106 @@
++/*
++ * veux RPM link, step 1: READ-ONLY look at the GLINK table of contents in the
++ * RPM message RAM. On holi (SM6375) the AP talks to the RPM processor over
++ * GLINK in RPM message RAM (0x045f0000, 0x7000 bytes; IPCC 0x00208000 rings
++ * the RPM), and requests rails such as the GPU's GX rail ("rwgx") on the
++ * "rpm_requests" channel (vendor DT: qcom,glink-rpm, qcom,rpm-smd).
++ * Layout as Linux drivers/rpmsg/qcom_glink_rpm.c: a 256-byte TOC at the end of
++ * the RAM (magic "grt0", count, {id, offset, size} entries); each FIFO starts
++ * with its tail and head words. FIFO ids: "ap2r" (AP to RPM), "r2ap".
++ * Nothing is written. Boot-arg veuxrpm=0 skips it.
++ *
++ * On the phone the first version (all reads at boot) froze the phone before the
++ * boot log reached the disk. It now runs in its own thread 60 s after boot, logs
++ * each address before reading it and waits 12 s after each line (the log is
++ * flushed every 10 s), so the log shows the last address that was safe.
++ *
++ * Second run on the phone: offset 0 read 0xc29fff77, offset 0x1000 froze the
++ * phone, which then switched itself off (an access-control fault: the message
++ * RAM is split between the RPM's masters, and only some parts are the AP's).
++ * Linux only reads the table at the end and the FIFOs it names, so this reads
++ * only those now.
++ */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <sys/proc.h>
++#include <kern/thread.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern int hz;
++void veux_rpm_probe(void);
++static int veux_rpm_chan;
++
++static void
++rpm_pause(int secs)
++{
++	(void)tsleep(&veux_rpm_chan, PZERO, "veuxrpm", hz * secs);
++}
++
++#define RPM_MSG_RAM_PA    0x045f0000u
++#define RPM_MSG_RAM_SIZE  0x7000u
++#define RPM_TOC_SIZE      256u
++#define RPM_TOC_MAGIC     0x67727430u   /* grt0 */
++#define RPM_TX_FIFO_ID    0x61703272u   /* ap2r */
++#define RPM_RX_FIFO_ID    0x72326170u   /* r2ap */
++
++static uint32_t
++rpm_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++veux_rpm_thread(void *arg, wait_result_t wr)
++{
++	(void)wr;
++	int mode = (int)(uintptr_t)arg;
++	rpm_pause(60);
++	printf("VEUX RPM: mapping message RAM %#x size %#x\n", RPM_MSG_RAM_PA, RPM_MSG_RAM_SIZE);
++	rpm_pause(12);
++	vm_offset_t ram = ml_io_map(RPM_MSG_RAM_PA, RPM_MSG_RAM_SIZE);
++	if (!ram) {
++		printf("VEUX RPM: message RAM mapping failed\n");
++		return;
++	}
++	(void)mode;
++	printf("VEUX RPM: reading the table of contents\n");
++	rpm_pause(12);
++	const uint32_t toc = RPM_MSG_RAM_SIZE - RPM_TOC_SIZE;
++	uint32_t magic = rpm_rd(ram, toc), count = rpm_rd(ram, toc + 4);
++	printf("VEUX RPM: msg ram toc magic %#x (%s) count %u\n", magic,
++	    magic == RPM_TOC_MAGIC ? "grt0 ok" : "BAD", count);
++	if (magic != RPM_TOC_MAGIC || count > (RPM_TOC_SIZE - 8u) / 12u) {
++		return;
++	}
++	for (uint32_t i = 0; i < count; ++i) {
++		uint32_t e = toc + 8u + i * 12u;
++		uint32_t id = rpm_rd(ram, e), off = rpm_rd(ram, e + 4), size = rpm_rd(ram, e + 8);
++		const char *name = id == RPM_TX_FIFO_ID ? "ap2r" : id == RPM_RX_FIFO_ID ? "r2ap" : "?";
++		if (off < RPM_MSG_RAM_SIZE && size <= RPM_MSG_RAM_SIZE - off && size >= 8u) {
++			printf("VEUX RPM: fifo %s id %#x offset %#x size %#x tail %#x head %#x\n",
++			    name, id, off, size, rpm_rd(ram, off), rpm_rd(ram, off + 4));
++		} else {
++			printf("VEUX RPM: fifo %s id %#x offset %#x size %#x out of range\n", name, id, off, size);
++		}
++	}
++}
++
++void
++veux_rpm_probe(void)
++{
++	/* Off by default: on the phone, reading the table at 0x6f00 froze the phone too
++	 * (only offset 0 was readable). veuxrpm=1 runs the probe. */
++	int on = 0;
++	thread_t t;
++	(void)PE_parse_boot_argn("veuxrpm", &on, sizeof(on));
++	if (on && kernel_thread_start(veux_rpm_thread, (void *)(uintptr_t)on, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */

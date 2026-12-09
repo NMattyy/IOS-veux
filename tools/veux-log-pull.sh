@@ -1,5 +1,5 @@
 #!/bin/sh
-# Read the VEUX console log (kernel patch 0047) from a phone booted into any
+# Read the VEUX console log (kernel patch 0019) from a phone booted into any
 # recovery that gives adb a root shell (adb shell can read /dev/block).
 #   tools/veux-log-pull.sh [-s SERIAL] OUT.txt
 # Only reads: the last 1025 blocks (4 KiB) of the userdata partition.

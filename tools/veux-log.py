@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Decode the VEUX persistent console log (kernel patch 0047).
+"""Decode the VEUX persistent console log (kernel patch 0019).
 
   veux-log.py AREA.bin [OUT.txt]
 
@@ -12,7 +12,7 @@ import struct, sys
 
 data = open(sys.argv[1], 'rb').read()
 magic, version, size, total, seq = struct.unpack_from('<8sIIQQ', data, 0)
-# 8 bytes on disk: "VEUXLOG\0" (patch 0047) or "SWEETLOG" (kernels since the rename).
+# 8 bytes on disk: "VEUXLOG\0" (patch 0019) or "SWEETLOG" (kernels since the rename).
 if magic.rstrip(b'\0') not in (b'VEUXLOG', b'SWEETLOG'):
     sys.exit(f'no VEUXLOG/SWEETLOG header (log never flushed, or wrong area): {magic!r}')
 ring = data[4096:4096 + size]
