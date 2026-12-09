@@ -1,0 +1,61 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -47,6 +47,19 @@
+  * logs a "VEUX GPU: stage" line and waits 3 s (boot with ufslogsecs=1), so the last line
+  * on disk names the stage that froze the SoC. veuxgpustop=N stops before stage N
+  * (1 SMMU read, 2 SMMU bypass write, 3 buffers, 4 CP registers, 5 SQE start, 6 WPTR).
++ *
++ * Step 6 on the phone (09/12/2026): stages 1-4 passed; the sCR0.CLIENTPD write was ignored
++ * (sCR0 still 0x200626); the SoC froze at stage 5, when the SQE starts fetching its
++ * microcode: the GPU's access, unmatched by any SMR, faults (USFCFG). The same kernel
++ * (Intel build) with veuxgpustop=5 reached the Home Screen.
++ *
++ * Step 7: bypass through a context bank instead, as Linux arm-smmu-qcom.c does where the
++ * hypervisor refuses S2CR bypass ("bypass_quirk"): the last context bank as stage 1 with
++ * stage 2 bypass (CBAR type 1, CBA2R VA64) and translation off (CB SCTLR.M = 0), S2CR0 =
++ * translate through that bank, SMR0 = valid, stream ID 0 (GPU, vendor DT kgsl cb iommus
++ * <0xc8 0x0>) with mask 0x2 (also stream 2, the secure GPU bank). Layout from sIDR1
++ * (page size, NUMPAGENDXB, NUMCB); every write is read back and logged. If any write is
++ * ignored, the CP is not started.
+  */
+ #if defined(ARM64_BOARD_CONFIG_VEUX)
+ #include <sys/param.h>
+@@ -301,10 +314,34 @@ gpu_cp_try(vm_offset_t gpu)
+ 		if (!gpu_stage(2, "smmu bypass write")) {
+ 			return;
+ 		}
+-		gpu_wr(smmu, 0x48, gpu_rd(smmu, 0x48));		/* sGFSR: write 1 to clear */
+-		gpu_wr(smmu, 0x0, gpu_rd(smmu, 0x0) | 1u);	/* sCR0.CLIENTPD: bypass */
++		uint32_t idr1 = gpu_rd(smmu, 0x24);
++		uint32_t pg = (idr1 & 0x80000000u) ? 0x10000u : 0x1000u;
++		uint32_t npage = 1u << (((idr1 >> 28) & 7u) + 1u);
++		uint32_t ncb = idr1 & 0xffu;
++		printf("VEUX GPU: smmu sIDR1=%#x: page %#x, %u global pages, %u context banks\n", idr1, pg, npage, ncb);
++		if (ncb == 0 || 2u * npage * pg > 0x10000u) {
++			printf("VEUX GPU: smmu layout does not fit the 64 KiB mapping; CP not started\n");
++			return;
++		}
++		unsigned cb = ncb - 1u;
++		vm_offset_t cbb = smmu + npage * pg + cb * pg;
++		gpu_wr(smmu, 0x48, gpu_rd(smmu, 0x48));			/* sGFSR: write 1 to clear */
++		gpu_wr(cbb, 0x0, 0);					/* CB SCTLR: M = 0, translation off */
++		gpu_wr(cbb, 0x58, gpu_rd(cbb, 0x58));			/* CB FSR: clear */
++		gpu_wr(smmu, pg + 0x800u + 4u * cb, 1u);		/* CBA2R: VA64 */
++		gpu_wr(smmu, pg + 4u * cb, 1u << 16);			/* CBAR: S1 translate, S2 bypass */
++		gpu_wr(smmu, 0xc00, cb);				/* S2CR0: translate via bank cb */
++		gpu_wr(smmu, 0x800, 0x80000000u | (0x2u << 16));	/* SMR0: valid, id 0, mask 0x2 */
+ 		__asm__ volatile("dsb sy" ::: "memory");
+-		printf("VEUX GPU: smmu bypass: sCR0 now %#x\n", gpu_rd(smmu, 0x0));
++		uint32_t smr = gpu_rd(smmu, 0x800), s2cr = gpu_rd(smmu, 0xc00), cbar = gpu_rd(smmu, pg + 4u * cb);
++		uint32_t sctlr = gpu_rd(cbb, 0x0);
++		printf("VEUX GPU: smmu cb%u bypass: SMR0=%#x S2CR0=%#x CBAR=%#x CBA2R=%#x SCTLR=%#x sGFSR=%#x\n", cb, smr,
++		    s2cr, cbar, gpu_rd(smmu, pg + 0x800u + 4u * cb), sctlr, gpu_rd(smmu, 0x48));
++		if (smr != (0x80000000u | (0x2u << 16)) || (s2cr & 0xffu) != cb || ((cbar >> 16) & 3u) != 1u ||
++		    (sctlr & 1u)) {
++			printf("VEUX GPU: smmu writes not taken; CP not started\n");
++			return;
++		}
+ 	}
+ 	printf("VEUX GPU: secvid_trust=%#x sqe_cntl=%#x hw_fault=%#x status1=%#x\n",
+ 	    gpu_rd(gpu, 0xf400u * 4u), gpu_rd(gpu, 0x808u * 4u), gpu_rd(gpu, 0x821u * 4u), gpu_rd(gpu, 0x825u * 4u));
