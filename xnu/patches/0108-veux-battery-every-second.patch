@@ -1,0 +1,34 @@
+--- a/iokit/Kernel/arm/VeuxBattery.cpp
++++ b/iokit/Kernel/arm/VeuxBattery.cpp
+@@ -1,6 +1,6 @@
+ /*
+  * Built-in iOS battery service. veuxbattery=2 (default): read-only polling of
+- * the bq27z561 fuel gauge (bsd/dev/veux_gauge.c) every 10 seconds (boot-arg veuxbattery_secs): its own
++ * the bq27z561 fuel gauge (bsd/dev/veux_gauge.c) every second (boot-arg veuxbattery_secs): its own
+  * state of charge, voltage, current, temperature and status. veuxbattery=0:
+  * static 100%, AC, not charging (also the fallback when the gauge does not
+  * answer). veuxbattery=1: the older read-only PMIC polling; voltage-derived
+@@ -64,7 +64,7 @@ VeuxBattery::init(OSDictionary *dictionary)
+ 	fLoop = NULL;
+ 	fTimer = NULL;
+ 	fTimerAdded = fRunning = fReal = fGauge = false;
+-	fPollMS = 10000;
++	fPollMS = 1000;
+ 	fTemperature = 2500;
+ 	fLastPercent = 101;
+ 	fGaugeErrors = 0;
+@@ -324,10 +324,11 @@ VeuxBattery::start(IOService *provider)
+ 	}
+ 	int real = 2;
+ 	(void)PE_parse_boot_argn("veuxbattery", &real, sizeof(real));
+-	/* Poll period: boot-arg veuxbattery_secs, default 10 (was 30; user: faster updates). */
+-	uint32_t secs = 10;
++	/* Poll period: boot-arg veuxbattery_secs, default 1 (user: as fast as possible). One
++	 * poll is about 10 ms of software I2C; iOS is only notified when a value changes. */
++	uint32_t secs = 1;
+ 	(void)PE_parse_boot_argn("veuxbattery_secs", &secs, sizeof(secs));
+-	fPollMS = (secs < 2 ? 2 : secs > 300 ? 300 : secs) * 1000;
++	fPollMS = (secs < 1 ? 1 : secs > 300 ? 300 : secs) * 1000;
+ 	fGauge = real == 2 && veux_gauge_init() == 0;
+ 	fReal = fGauge || (real == 1 && veux_spmi_init() == 0);
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
