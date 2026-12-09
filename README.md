@@ -16,20 +16,19 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 | What | State |
 | --- | --- |
 | Boot to the lock screen and the Home Screen | Works; the first boot of a new root takes ~15 min |
+| CPU | All 8 cores at full speed with `cpus=8 veuxcpufreq=1` (2.2 GHz A78, 1.8 GHz A55), with a temperature limit |
+| GPU (Adreno 619) | Not working (In progress) |
 | Display | Works; Auto-brightness doesn't |
 | Touch (Goodix GT9896) | Works |
 | Buttons (Power, Volume up, Volume down) | Work |
-| GPU (Adreno 619) | Not working (In progress) |
 | Wi-Fi, Bluetooth, Modem | Not working |
+| Battery level, Charging | Battery level and charger state work; normal charging works, fast charging doesn't |
 | Camera | Not working |
 | Sound, Mic | Not working |
 | Haptics, sensors | Not working |
-| Battery level, Charging | Battery level and charger state work; normal charging works, fast charging doesn't |
-| Date and time | Works (with `veuxrtcoffset=`, see [Date and time](#date-and-time)); iOS shows it 3 hours ahead (time zone) |
-| CPU | All 8 cores at full speed with `cpus=8 veuxcpufreq=1` (2.2 GHz A78, 1.8 GHz A55), with a temperature limit |
+| Temperatures | Work |
+| Date and time | Work |
 | Torch | Works: press Volume up + Volume down together to turn it on or off (iOS has no torch button here) |
-| Temperatures | Read (26 sensors, in the kernel log); used by the CPU temperature limit |
-| Storage | iOS shows the whole volume: build the root with `SIZE=` (see step 5) |
 | Power off | Work |
 
 ## What is in this repository
@@ -221,16 +220,6 @@ build is needed):
 | `veuxconsole=1` | kernel and iOS boot text is drawn on the screen again |
 | `veuxverbose=1` | the log also gets one line per event: every program started, AppleKeyStore calls, IOKit lookups, touches, graphics surfaces |
 | `ufslogsecs=N` | the log is written to the disk every N seconds (default 10); 1 shows the last line before a freeze |
-
-Other boot-args:
-
-| Boot-arg | Effect |
-| --- | --- |
-| `cpus=8` | starts all eight cores (two Cortex-A78, six Cortex-A55); `cpus=6` uses the A55s only |
-| `veuxcpufreq=1` | the cores run at their top normal speed (A78 2208 MHz, A55 1804 MHz) instead of the bootloader's (A78 691 MHz): iOS is visibly smoother. If a CPU sensor reaches 75 C they drop to a middle speed, at 85 C to the lowest, back up under 65 C |
-| `veuxtorchlevel=N` | torch brightness, 1–127 (default 48) |
-| `veuxrtcoffset=N` | see [Date and time](#date-and-time) |
-| `veuxgpu=N` | GPU bring-up steps, for development (default 2: the GPU's always-on side only). 3 and 4 power the rest and try to start it; 4 needs `mkpayload.py --gpufw` with your phone's own `a630_sqe.fw` (from the vendor partition) and still freezes the phone |
 
 ### Date and time
 
