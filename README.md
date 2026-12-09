@@ -183,6 +183,15 @@ gives adb a root shell, then run:
 cd ~/veux/IOS-veux && tools/veux-log-pull.sh logs/boot.txt      # read-only
 ```
 
+By default the phone shows no kernel text on the screen (a panic still does), and the log keeps only one-time lines
+and errors. To get more, add these boot-args to the `--cmdline` in step 4 and rebuild the boot image (no new kernel
+build is needed):
+
+| Boot-arg | Effect |
+| --- | --- |
+| `veuxconsole=1` | kernel and iOS boot text is drawn on the screen again |
+| `veuxverbose=1` | the log also gets one line per event: every program started, AppleKeyStore calls, IOKit lookups, touches, graphics surfaces |
+
 ### Troubleshooting
 
 | Symptom | Fix |
