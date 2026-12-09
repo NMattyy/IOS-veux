@@ -86,7 +86,7 @@ These are for working on the port; a normal boot does not need them.
 
 | Boot-arg | Default | What it does |
 | --- | --- | --- |
-| `veuxgpu=N` | 2 | GPU steps: 0 nothing; 1 only read its state; 2 power its always-on side; 3 also the rest (the GPU core answers); 4 also try to start it, with `mkpayload.py --gpufw` and your phone's own `a630_sqe.fw`: still freezes the phone |
+| `veuxgpu=N` | 2 | GPU steps: 0 nothing; 1 only read its state; 2 power its always-on side; 3 also the rest (the GPU core answers); 4 also try to start it, with `mkpayload.py --gpufw` and your phone's own `a630_sqe.fw` (froze the phone so far); 6 also tries to leave the GPU's trusted mode (stalls a CPU: the register is protected) |
 | `veuxgpustop=N` | — | with `veuxgpu=4`, stop before stage N of the GPU start (1 SMMU read, 2 SMMU setup, 3 buffers, 4 GPU registers, 5 start, 6 first command) |
 | `veuxtorch=N` | 0 | torch tests 30 s after boot: 1 lights it for 3 s; 2 only scans the camera bus |
 | `veuxrpm=N` | 0 | RPM memory reads: 1 and 2 freeze the phone (still being studied) |

@@ -39,11 +39,21 @@ phone: all apps there, full size shown.
 **GPU (in progress).** With `veuxgpu=3` the GPU's GX power domain turns on, its clock runs on the 19.2 MHz crystal and
 the GPU answers (RBBM_STATUS 0x1). Starting it (`veuxgpu=4`) loads the GPU microcode (the phone's own `a630_sqe.fw`,
 put into the device tree at image time by `mkpayload.py --gpufw`, never committed) and points the GPU at it. Seen on
-the phone, one stage at a time (`ufslogsecs=1`): the GPU's SMMU blocks every GPU access that has no mapping, it
-ignores a write to its global bypass bit, and the phone freezes as soon as the GPU starts reading its microcode. The
-GPU is also in secure mode (which Linux leaves with Qualcomm's zap shader, or one register write). Next: route the
-GPU through one of the SMMU's context banks with translation off, as Linux does on Qualcomm phones (step 7; its first
-try panicked because only 4 KiB of the SMMU was mapped). iOS would still need a Metal driver for the GPU to draw.
+the phone, one stage at a time (`ufslogsecs=1`):
+
+- The GPU's SMMU blocks GPU accesses that have no mapping, and ignores a write to its global bypass bit. Routing GPU
+  stream 0 through context bank 4 with translation off (what Linux does on Qualcomm phones) works: every register
+  read back as written. Asking for the secure stream 2 as well made the hardware drop that write.
+- The phone still froze as soon as the GPU started reading its microcode (stage 5).
+- The GPU is in its trusted mode (RBBM_SECVID_TRUST_CNTL 0x1). Writing that register from the kernel never completes:
+  the CPU doing it stalls, iOS keeps running but stays on the Apple logo. It is protected; leaving trusted mode needs
+  Qualcomm's zap shader, loaded through TrustZone.
+- Not done yet (step 8, built, not tried): Linux's init for this GPU (A619 "holi") before the CP: clear GBIF_HALT
+  and RBBM_GPR0_CNTL, and 64-bit addressing for every block. Without CP_ADDR_MODE_CNTL the CP may use 32-bit
+  addresses, and our microcode sits above 4 GiB: that could be the freeze. After that: Linux's `a6xx_sptprac_enable`,
+  clock gating, QoS, and a memory bandwidth vote (through the RPM).
+
+iOS would still need a Metal driver for the GPU to draw.
 
 **Builds.** Three workflows run on each patch change: `xnu` (Intel), `xnu-intel-cache` (Intel with ccache) and
 `xnu-arm` (Apple Silicon). Compiling took 14–15.7 min on Intel, 5.4–7.3 min on Apple Silicon (when GitHub has an
