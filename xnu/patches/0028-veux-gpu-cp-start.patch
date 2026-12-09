@@ -1,0 +1,132 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -14,6 +14,22 @@
+  * the CX GDSC (status in its GDS hardware controller, GPUCC 0x1540), then the
+  * GPUCC CX branches. The GX side (shader core, its own RPM rail "rwgx") and the
+  * GPU register block are not touched. veuxgpu=1: probe only; 0: nothing.
++ *
++ * Step 3 (veuxgpu=3, on the phone 09/12/2026): GX GDSC on, gfx3d on XO, RBBM_STATUS 0x1.
++ *
++ * Step 4 (veuxgpu=4): start the command processor, as Linux a6xx_gpu.c hw_init and
++ * a6xx_cp_init, with register offsets from Linux registers/adreno/a6xx.xml (A6XX dword
++ * offsets, x4 here). First, read only: the GPU SMMU (vendor DT arm,smmu-kgsl@5940000:
++ * sCR0 bit 0 CLIENTPD = translation bypassed, sIDR0, SMR0, S2CR0) and RBBM_SECVID_TRUST_CNTL
++ * (non-zero = secure mode, which needs Qualcomm's zap shader through TrustZone).
++ * Then: the SQE microcode (the phone's own a630_sqe.fw, put into ADT /chosen veux-gpu-sqe
++ * by tools/mkpayload.py --gpufw, never committed) is copied without its first word into
++ * physically contiguous memory -> CP_SQE_INSTR_BASE; a 4 KiB ring -> CP_RB_BASE, CP_RB_CNTL
++ * (size 2^9 qwords, block 2^2, no rptr update); CP_SQE_CNTL = 1; one CP_ME_INIT packet
++ * (Linux's 8 words) and CP_RB_WPTR = 9. If the CP runs it consumes the packet: CP_RB_RPTR
++ * moves to 9. Logged: RPTR, CP_HW_FAULT, CP_STATUS_1, RBBM_STATUS, RBBM_INT_0_STATUS.
++ * The GPU fetches from physical addresses: if the SMMU translates, this faults; the log
++ * says which.
+  */
+ #if defined(ARM64_BOARD_CONFIG_VEUX)
+ #include <sys/param.h>
+@@ -21,6 +37,7 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
++#include <pexpert/device_tree.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void veux_gpu_init(void);
+@@ -143,6 +160,9 @@ gpu_cx_on(vm_offset_t gcc, vm_offset_t gcc79, vm_offset_t gpucc)
+  * every clock reporting on, read a few GPU status registers (0x5900000): reading an
+  * unclocked block can hang the bus.
+  */
++static int gpu_mode;
++static void gpu_cp_try(vm_offset_t gpu);
++
+ static void
+ gpu_gx_on(vm_offset_t gpucc)
+ {
+@@ -191,6 +211,79 @@ gpu_gx_on(vm_offset_t gpucc)
+ 	}
+ 	printf("VEUX GPU: core RBBM_STATUS=%#x STATUS3=%#x INT0=%#x RBBM_GBIF_HALT=%#x GBIF_HALT=%#x\n",
+ 	    gpu_rd(gpu, 0x840), gpu_rd(gpu, 0x84c), gpu_rd(gpu, 0x804), gpu_rd(gpu, 0x58), gpu_rd(gpu, 0xf114));
++	if (gpu_mode >= 4) {
++		gpu_cp_try(gpu);
++	}
++}
++
++extern void flush_dcache(vm_offset_t addr, unsigned count, int phys);
++extern void *IOMallocContiguous(vm_size_t size, vm_size_t alignment, uint64_t *physicalAddress);
++extern void IODelay(unsigned microseconds);
++
++static uint32_t
++gpu_pkt7(uint32_t opcode, uint32_t cnt)
++{
++#define ODD(v) ((0x9669u >> (0xfu & ((v) ^ ((v) >> 4) ^ ((v) >> 8) ^ ((v) >> 12) ^ ((v) >> 16) ^ \
++	((v) >> 20) ^ ((v) >> 24) ^ ((v) >> 28)))) & 1u)
++	return (7u << 28) | (cnt & 0x7fffu) | (ODD(cnt) << 15) | ((opcode & 0x7fu) << 16) | (ODD(opcode) << 23);
++#undef ODD
++}
++
++static void
++gpu_cp_try(vm_offset_t gpu)
++{
++	vm_offset_t smmu = ml_io_map(0x05940000u, 0x1000);
++	if (smmu) {
++		printf("VEUX GPU: smmu sCR0=%#x sIDR0=%#x SMR0=%#x S2CR0=%#x\n", gpu_rd(smmu, 0x0),
++		    gpu_rd(smmu, 0x20), gpu_rd(smmu, 0x800), gpu_rd(smmu, 0xc00));
++	}
++	printf("VEUX GPU: secvid_trust=%#x sqe_cntl=%#x hw_fault=%#x status1=%#x\n",
++	    gpu_rd(gpu, 0xf400u * 4u), gpu_rd(gpu, 0x808u * 4u), gpu_rd(gpu, 0x821u * 4u), gpu_rd(gpu, 0x825u * 4u));
++
++	DTEntry chosen;
++	void const *fw = NULL;
++	unsigned int fwsize = 0;
++	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
++	    SecureDTGetProperty(chosen, "veux-gpu-sqe", &fw, &fwsize) != kSuccess || fwsize < 8) {
++		printf("VEUX GPU: no SQE firmware in the ADT (mkpayload --gpufw); CP not started\n");
++		return;
++	}
++	uint64_t sqe_pa = 0, rb_pa = 0;
++	uint32_t *sqe = (uint32_t *)IOMallocContiguous(0x10000, 0x1000, &sqe_pa);
++	uint32_t *rb = (uint32_t *)IOMallocContiguous(0x1000, 0x1000, &rb_pa);
++	if (sqe == NULL || rb == NULL || fwsize - 4 > 0x10000) {
++		printf("VEUX GPU: CP buffers unavailable (fw %u bytes)\n", fwsize);
++		return;
++	}
++	memcpy(sqe, (const uint8_t *)fw + 4, fwsize - 4);
++	memset(rb, 0, 0x1000);
++	static const uint32_t me_init[8] = {0x2f, 0x3, 0x20000000, 0, 0, 0, 0, 0};
++	rb[0] = gpu_pkt7(0x48, 8);	/* CP_ME_INIT */
++	for (unsigned i = 0; i < 8; i++) {
++		rb[1 + i] = me_init[i];
++	}
++	flush_dcache((vm_offset_t)sqe, 0x10000, 0);
++	flush_dcache((vm_offset_t)rb, 0x1000, 0);
++	printf("VEUX GPU: sqe fw %u bytes (version word %#x) at pa %#llx, ring at pa %#llx\n", fwsize,
++	    ((const uint32_t *)fw)[1], (unsigned long long)sqe_pa, (unsigned long long)rb_pa);
++
++	gpu_wr(gpu, 0x830u * 4u, (uint32_t)sqe_pa);		/* CP_SQE_INSTR_BASE lo */
++	gpu_wr(gpu, 0x831u * 4u, (uint32_t)((uint64_t)sqe_pa >> 32));
++	gpu_wr(gpu, 0x800u * 4u, (uint32_t)rb_pa);		/* CP_RB_BASE */
++	gpu_wr(gpu, 0x801u * 4u, (uint32_t)((uint64_t)rb_pa >> 32));
++	gpu_wr(gpu, 0x802u * 4u, 9u | (2u << 8) | (1u << 27));	/* CP_RB_CNTL */
++	gpu_wr(gpu, 0x808u * 4u, 1u);				/* CP_SQE_CNTL: start */
++	IODelay(1000);
++	gpu_wr(gpu, 0x807u * 4u, 9u);				/* CP_RB_WPTR */
++	for (unsigned i = 0; i < 5; i++) {
++		IODelay(20000);
++		printf("VEUX GPU: cp +%ums rptr=%u wptr=%u hw_fault=%#x status1=%#x rbbm_status=%#x int0=%#x\n",
++		    20u * (i + 1), gpu_rd(gpu, 0x806u * 4u), gpu_rd(gpu, 0x807u * 4u), gpu_rd(gpu, 0x821u * 4u),
++		    gpu_rd(gpu, 0x825u * 4u), gpu_rd(gpu, 0x840), gpu_rd(gpu, 0x201u * 4u));
++	}
++	if (smmu) {
++		printf("VEUX GPU: smmu after: sGFSR=%#x sGFSYNR0=%#x\n", gpu_rd(smmu, 0x48), gpu_rd(smmu, 0x50));
++	}
+ }
+ 
+ static const char *
+@@ -204,6 +297,7 @@ veux_gpu_init(void)
+ {
+ 	int on = 2;
+ 	(void)PE_parse_boot_argn("veuxgpu", &on, sizeof(on));
++	gpu_mode = on;
+ 	veux_rpm_probe();	/* the GX rail will be requested from the RPM */
+ 	gpu_gx_rail_probe();
+ 	if (!on) {

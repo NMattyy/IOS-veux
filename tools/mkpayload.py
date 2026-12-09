@@ -159,6 +159,17 @@ def add_logo_to_adt(adt_blob, logo_path):
     return adt.serialize(root)
 
 
+def add_gpu_sqe_to_adt(adt_blob, fw_path):
+    """Return the ADT with /chosen veux-gpu-sqe = the Adreno SQE microcode (a630_sqe.fw from
+    the phone's own vendor partition; it is never committed). Used by veuxgpu=4."""
+    data = open(fw_path, 'rb').read()
+    assert 8 <= len(data) <= 256 * 1024, 'unexpected SQE firmware size'
+    root, _ = adt.parse(adt_blob)
+    chosen = next(c for c in root.children if c.name == 'chosen')
+    chosen.props.append(('veux-gpu-sqe', 0, data))
+    return adt.serialize(root)
+
+
 def adt_dram(adt_blob):
     """Kernel-managed RAM <base, size> from the ADT's /chosen dram-base/dram-size."""
     root, _ = adt.parse(adt_blob)
@@ -167,7 +178,7 @@ def adt_dram(adt_blob):
             struct.unpack('<Q', chosen.prop('dram-size'))[0])
 
 
-def build(kernel_path, adt_path, cmdline, ramdisk_path=None, logo_path=None):
+def build(kernel_path, adt_path, cmdline, ramdisk_path=None, logo_path=None, gpufw_path=None):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
@@ -183,6 +194,8 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, logo_path=None):
     adt_blob = open(adt_path, 'rb').read()
     if logo_path:
         adt_blob = add_logo_to_adt(adt_blob, logo_path)
+    if gpufw_path:
+        adt_blob = add_gpu_sqe_to_adt(adt_blob, gpufw_path)
     # The ADT decides where the kernel's RAM is (mkadt.py --highmem).
     PHYS_BASE, MEM_SIZE = adt_dram(adt_blob)
     pieces = [(s['vmaddr'], s['vmsize'], buf[s['fileoff']:s['fileoff'] + s['filesize']]) for s in segs]
@@ -228,8 +241,9 @@ if __name__ == '__main__':
     ap.add_argument('--cmdline', default='debug=0xc serial=3 cpus=1 keepsyms=1')
     ap.add_argument('--ramdisk', help='root image for md0 (boot with rd=md0)')
     ap.add_argument('--logo', help="Apple's boot logo (applelogo@3x~iphone.im4p from the IPSW), drawn at boot")
+    ap.add_argument('--gpufw', help="the phone's a630_sqe.fw (vendor partition), for veuxgpu=4")
     a = ap.parse_args()
-    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.logo)
+    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.logo, a.gpufw)
     open(a.out, 'wb').write(blob)
     for k, v in info.items():
         if k != 'segs':
