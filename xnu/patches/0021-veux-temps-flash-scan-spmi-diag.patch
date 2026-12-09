@@ -1,0 +1,531 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -114,6 +114,7 @@ bsd/dev/veux_bt.c			standard
+ bsd/dev/veux_gauge.c			standard
+ bsd/dev/veux_gpu.c			standard
+ bsd/dev/veux_torch.c			standard
++bsd/dev/veux_thermal.c			standard
+ bsd/dev/veux_rpm.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+diff --git a/bsd/dev/veux_gauge.c b/bsd/dev/veux_gauge.c
+--- a/bsd/dev/veux_gauge.c
++++ b/bsd/dev/veux_gauge.c
+@@ -11,11 +11,14 @@
+ #include <sys/errno.h>
+ #include <kern/clock.h>
+ #include <machine/machine_routines.h>
++#include <IOKit/IOLocks.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int veux_gauge_init(void);
+ int veux_gauge_read(uint8_t cmd, uint16_t *out);
+ int veux_charger_read(uint8_t reg, uint8_t *out);
++int veux_i2c_scan(uint32_t sda_pin, uint32_t scl_pin, uint8_t *found, unsigned max);
++int veux_i2c_read(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint8_t *out);
+ 
+ #define GAUGE_TLMM_PA   0x00500000u	/* TLMM tile, pin n at 0x1000 * n */
+ /*
+@@ -40,6 +43,9 @@ static uint32_t gauge_sda_pin = 0, gauge_scl_pin = 1;
+ #define GAUGE_LOW       0x203u
+ 
+ static vm_offset_t gauge_tlmm;
++/* One software I2C engine, several buses (pins switched per transfer): one user at a time. */
++static IOLock *gauge_lock;
++#define GAUGE_MAP_SIZE  0x30000u	/* pins 0..47: gauge 0/1, charger 4/5, camera CCI1 41/42 */
+ static bool gauge_stuck;
+ 
+ static void
+@@ -179,7 +185,8 @@ int
+ veux_gauge_init(void)
+ {
+ 	if (!gauge_tlmm) {
+-		gauge_tlmm = ml_io_map(GAUGE_TLMM_PA, 0x6000);
++		gauge_tlmm = ml_io_map(GAUGE_TLMM_PA, GAUGE_MAP_SIZE);
++		gauge_lock = IOLockAlloc();
+ 		if (!gauge_tlmm) {
+ 			return ENOMEM;
+ 		}
+@@ -197,8 +204,8 @@ veux_gauge_init(void)
+ }
+ 
+ /* bq27z561 standard command: little-endian 16-bit word. */
+-int
+-veux_gauge_read(uint8_t cmd, uint16_t *out)
++static int
++gauge_read_unlocked(uint8_t cmd, uint16_t *out)
+ {
+ 	if (!gauge_tlmm) {
+ 		return ENXIO;
+@@ -234,8 +241,8 @@ veux_gauge_read(uint8_t cmd, uint16_t *out)
+ 
+ #if defined(ARM64_BOARD_CONFIG_VEUX)
+ /* bq25890 register read (one byte), on the charger's bus; the gauge's pins are restored after. */
+-int
+-veux_charger_read(uint8_t reg, uint8_t *out)
++static int
++charger_read_unlocked(uint8_t reg, uint8_t *out)
+ {
+ 	static bool ready;
+ 	if (!gauge_tlmm) {
+@@ -283,4 +290,128 @@ veux_charger_read(uint8_t reg, uint8_t *out)
+ 	}
+ 	return err;
+ }
++
++int
++veux_gauge_read(uint8_t cmd, uint16_t *out)
++{
++	if (!gauge_lock) {
++		return ENXIO;
++	}
++	IOLockLock(gauge_lock);
++	int err = gauge_read_unlocked(cmd, out);
++	IOLockUnlock(gauge_lock);
++	return err;
++}
++
++int
++veux_charger_read(uint8_t reg, uint8_t *out)
++{
++	if (!gauge_lock) {
++		return ENXIO;
++	}
++	IOLockLock(gauge_lock);
++	int err = charger_read_unlocked(reg, out);
++	IOLockUnlock(gauge_lock);
++	return err;
++}
++
++static void
++bus_select(uint32_t sda_pin, uint32_t scl_pin)
++{
++	gauge_sda_pin = sda_pin;
++	gauge_scl_pin = scl_pin;
++	gauge_wr(GAUGE_IO(GAUGE_SDA), 0);
++	gauge_wr(GAUGE_IO(GAUGE_SCL), 0);
++	sda(true);
++	scl(true);
++	delay(50);
++	gauge_stuck = false;
++	recover();
++}
++
++static void
++bus_restore(void)
++{
++	gauge_sda_pin = 0;
++	gauge_scl_pin = 1;
++}
++
++/*
++ * Addresses 0x08..0x77 that acknowledge an address-only write (nothing is written).
++ * Leaves the two pins as GPIO inputs with pull-up. Returns how many were found, or
++ * -1 if the bus was held low.
++ */
++int
++veux_i2c_scan(uint32_t sda_pin, uint32_t scl_pin, uint8_t *found, unsigned max)
++{
++	if (!gauge_lock || sda_pin >= 48 || scl_pin >= 48) {
++		return -1;
++	}
++	IOLockLock(gauge_lock);
++	bus_select(sda_pin, scl_pin);
++	uint32_t idle = (gauge_rd(GAUGE_IO(GAUGE_SDA)) & 1u) | ((gauge_rd(GAUGE_IO(GAUGE_SCL)) & 1u) << 1);
++	int n = 0;
++	if (idle == 3) {
++		for (uint8_t a = 0x08; a <= 0x77; a++) {
++			gauge_stuck = false;
++			start();
++			bool ack = wbyte((uint8_t)(a << 1));
++			stop();
++			if (gauge_stuck) {
++				recover();
++				n = -1;
++				break;
++			}
++			if (ack && (unsigned)n < max) {
++				found[n++] = a;
++			}
++		}
++	} else {
++		n = -1;
++	}
++	bus_restore();
++	IOLockUnlock(gauge_lock);
++	if (n < 0) {
++		printf("VEUX I2C: bus %u/%u not idle (sda=%u scl=%u)\n", sda_pin, scl_pin, idle & 1u, idle >> 1);
++	}
++	return n;
++}
++
++/* One register byte from a device on the bus at sda_pin/scl_pin (write reg, repeated start, read). */
++int
++veux_i2c_read(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint8_t *out)
++{
++	if (!gauge_lock || sda_pin >= 48 || scl_pin >= 48) {
++		return ENXIO;
++	}
++	IOLockLock(gauge_lock);
++	bus_select(sda_pin, scl_pin);
++	int err = 0;
++	uint8_t v = 0;
++	start();
++	if (!wbyte((uint8_t)((unsigned)addr << 1))) {
++		err = ENXIO;
++	} else if (!wbyte(reg)) {
++		err = EIO;
++	} else {
++		start();
++		if (!wbyte((uint8_t)(((unsigned)addr << 1) | 1u))) {
++			err = EIO;
++		} else {
++			v = rbyte(false);
++		}
++	}
++	stop();
++	if (gauge_stuck) {
++		err = ETIMEDOUT;
++		recover();
++	}
++	bus_restore();
++	IOLockUnlock(gauge_lock);
++	if (!err) {
++		*out = v;
++	}
++	return err;
++}
++
+ #endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -27,6 +27,8 @@ void veux_gpu_init(void);
+ void veux_rpm_probe(void);
+ int veux_spmi_init(void);
+ int veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++extern int veux_spmi_last_error;
++void veux_spmi_describe(unsigned sid, unsigned lo, unsigned hi);
+ 
+ /*
+  * The GX rail: RPM resource "rwgx" = PM6125 S8 (vendor DT), SPMI SID 0, peripheral
+@@ -44,7 +46,10 @@ gpu_gx_rail_probe(void)
+ 	}
+ 	for (unsigned i = 0; i < sizeof(regs) / sizeof(regs[0]); ++i) {
+ 		if (veux_spmi_read(0, 0x2900u + regs[i], &v[i]) != 0) {
+-			printf("VEUX GPU: gx rail: read 0x%x failed\n", 0x2900u + regs[i]);
++			printf("VEUX GPU: gx rail: read 0x%x failed (reason %d)\n", 0x2900u + regs[i], veux_spmi_last_error);
++			/* Which PM6125 regulator blocks the arbiter gives us a channel to. */
++			veux_spmi_describe(0, 0x10, 0x2f);
++			veux_spmi_describe(1, 0x10, 0x2f);
+ 			return;
+ 		}
+ 	}
+diff --git a/bsd/dev/veux_spmi.c b/bsd/dev/veux_spmi.c
+--- a/bsd/dev/veux_spmi.c
++++ b/bsd/dev/veux_spmi.c
+@@ -25,6 +25,10 @@ static unsigned sp_count;
+ static bool sp_attempted, sp_ready;
+ /* A timed-out command may complete late: never reuse that lane this boot. */
+ static bool sp_poisoned[512];
++/* Why the last veux_spmi_read failed: 1 not allowed, 2 no channel, 3 channel off
++ * after a timeout, 4 error status, 5 timeout. */
++int veux_spmi_last_error;
++void veux_spmi_describe(unsigned sid, unsigned lo, unsigned hi);
+ 
+ static uint32_t
+ sp_rd(vm_offset_t base, unsigned off)
+@@ -97,11 +101,13 @@ veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 	    peripheral == 0x13 || peripheral == 0x48 || peripheral == 0x29);
+ 	bool sid6_ok = sid == 6 && peripheral == 0x61;
+ 	if (!sp_ready || !out || addr > 0xffffu || !(sid0_ok || sid6_ok)) {
++		veux_spmi_last_error = 1;
+ 		return -1;
+ 	}
+ 	IOLockLock(sp_lock);
+ 	uint16_t apid = sp_find_apid((sid << 8) | peripheral);
+ 	if (apid == SP_NO_APID || sp_poisoned[apid]) {
++		veux_spmi_last_error = apid == SP_NO_APID ? 2 : 3;
+ 		IOLockUnlock(sp_lock);
+ 		return -1;
+ 	}
+@@ -114,6 +120,7 @@ veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 		uint32_t status = sp_rd(sp_obs, off + 0x08u);
+ 		if (status & 1u) {
+ 			if (status & 0x0eu) {
++				veux_spmi_last_error = 4;
+ 				IOLockUnlock(sp_lock);
+ 				return -1;
+ 			}
+@@ -124,9 +131,38 @@ veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 		delay(1);
+ 	}
+ 	sp_poisoned[apid] = true;
++	veux_spmi_last_error = 5;
+ 	printf("VEUX BATTERY: SPMI timeout sid=%u addr=%#x APID=%u disabled\n",
+ 	    sid, addr, apid);
+ 	IOLockUnlock(sp_lock);
+ 	return -1;
+ }
++
++/* Log which peripherals lo..hi of a PMIC have an arbiter channel, and their owner EE. */
++void
++veux_spmi_describe(unsigned sid, unsigned lo, unsigned hi)
++{
++	if (!sp_ready) {
++		return;
++	}
++	char line[256];
++	unsigned n = 0;
++	line[0] = 0;
++	for (unsigned per = lo; per <= hi; ++per) {
++		for (unsigned i = 0; i < sp_count; ++i) {
++			uint32_t map = sp_rd(sp_core, 0x900u + 4u * i);
++			if (map && ((map >> 8) & 0xfffu) == ((sid << 8) | per)) {
++				unsigned owner = sp_rd(sp_cfg, 0x700u + 4u * i) & 7u;
++				n += (unsigned)snprintf(line + n, sizeof(line) - n, " %02x:%u/ee%u", per, i, owner);
++				if (n >= sizeof(line) - 16) {
++					printf("VEUX SPMI: sid %u:%s\n", sid, line);
++					n = 0;
++					line[0] = 0;
++				}
++			}
++		}
++	}
++	printf("VEUX SPMI: sid %u periph %#x..%#x (per:apid/owner):%s\n", sid, lo, hi, n ? line : " none");
++}
++
+ #endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/bsd/dev/veux_thermal.c b/bsd/dev/veux_thermal.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_thermal.c
+@@ -0,0 +1,116 @@
++/*
++ * Redmi Note 11 Pro 5G (veux) temperatures, read-only: the SoC's two TSENS blocks
++ * (vendor DT tsens@4410000 / tsens@4412000, TM registers at +0x1000). As Linux
++ * tsens-v2: TM_Sn_STATUS at 0xa0 + 4 * n, bits 11:0 the last reading in tenths of
++ * a degree C (signed), bit 21 valid. Sensor names from the vendor thermal zones.
++ * Logged 60 s after start, then every 10 minutes (every minute with veuxverbose=1).
++ * veux_thermal_max() gives the hottest valid CPU/GPU reading, for other drivers.
++ */
++
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern void IOSleep(unsigned int milliseconds);
++extern int veux_verbose(void);
++void veux_thermal_init(void);
++int veux_thermal_max(void);
++
++static const struct {
++	uint8_t block, sensor;
++	const char *name;
++} therm_sensors[] = {
++	{0, 1, "cpu0"}, {0, 2, "cpu1"}, {0, 3, "cpu2"}, {0, 4, "cpu3"}, {0, 5, "cpu4"}, {0, 6, "cpu5"},
++	{0, 9, "cpu6"}, {0, 10, "cpu7"}, {0, 11, "cpu8"}, {0, 12, "cpu9"}, {0, 7, "cpuss0"}, {0, 8, "cpuss1"},
++	{0, 13, "gpu0"}, {0, 14, "gpu1"}, {0, 0, "mapss0"},
++	{1, 0, "mapss1"}, {1, 1, "wlan"}, {1, 2, "audio"}, {1, 3, "ddr"}, {1, 4, "hvx"}, {1, 5, "camera"},
++	{1, 6, "mdm0"}, {1, 7, "mdm1"}, {1, 8, "mdmvec"}, {1, 9, "mdmscl"}, {1, 10, "video"},
++};
++static const uint32_t therm_tm_pa[2] = {0x04411000u, 0x04413000u};
++static vm_offset_t therm_tm[2];
++static volatile int therm_max = -1000;
++
++static bool
++therm_read(unsigned i, int *deci)
++{
++	vm_offset_t b = therm_tm[therm_sensors[i].block];
++	if (!b) {
++		return false;
++	}
++	uint32_t v = *(volatile uint32_t *)(b + 0xa0u + 4u * therm_sensors[i].sensor);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	if (!(v & (1u << 21))) {
++		return false;
++	}
++	int t = (int)(v & 0xfffu);
++	if (t & 0x800) {
++		t -= 0x1000;
++	}
++	*deci = t;
++	return true;
++}
++
++static void
++therm_log(void)
++{
++	char line[512];
++	unsigned n = 0;
++	int max = -1000;
++	for (unsigned i = 0; i < sizeof(therm_sensors) / sizeof(therm_sensors[0]); i++) {
++		int t;
++		if (!therm_read(i, &t)) {
++			n += (unsigned)snprintf(line + n, sizeof(line) - n, " %s=--", therm_sensors[i].name);
++			continue;
++		}
++		int a = t < 0 ? -t : t;
++		n += (unsigned)snprintf(line + n, sizeof(line) - n, " %s=%s%d.%d", therm_sensors[i].name, t < 0 ? "-" : "",
++		    a / 10, a % 10);
++		if (therm_sensors[i].block == 0 && t > max) {
++			max = t;
++		}
++	}
++	therm_max = max;
++	printf("VEUX TEMP:%s\n", line);
++}
++
++int
++veux_thermal_max(void)
++{
++	return therm_max;
++}
++
++static void
++veux_thermal_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	IOSleep(60000);
++	for (;;) {
++		therm_log();
++		IOSleep(veux_verbose() ? 60000 : 600000);
++	}
++}
++
++void
++veux_thermal_init(void)
++{
++	for (unsigned b = 0; b < 2; b++) {
++		therm_tm[b] = ml_io_map(therm_tm_pa[b], 0x1000);
++	}
++	if (!therm_tm[0] && !therm_tm[1]) {
++		printf("VEUX TEMP: mapping failed\n");
++		return;
++	}
++	therm_log();
++	thread_t t;
++	if (kernel_thread_start(veux_thermal_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/bsd/dev/veux_torch.c b/bsd/dev/veux_torch.c
+--- a/bsd/dev/veux_torch.c
++++ b/bsd/dev/veux_torch.c
+@@ -1,11 +1,15 @@
+ /*
+- * Redmi Note 11 Pro 5G (veux) rear flash LED, step 1: find which pin lights it.
+- * Vendor DT led_flash_rear (qcom,camera-flash, flash-type 1 = GPIO): the flash chip
+- * is driven by TLMM GPIO 50 and GPIO 134; which one is flash and which torch is
+- * not known. Always: log both pins' config, read-only. With boot-arg veuxtorch=1,
+- * 30 s after start: GPIO 50 high for 1 s, back as it was, 3 s pause, the same for
+- * GPIO 134. The log says which pin was on when.
++ * Redmi Note 11 Pro 5G (veux) rear flash LED.
++ * Vendor DT led_flash_rear: qcom,camera-flash with flash-type 1, which in Xiaomi's
++ * camera driver (cam_sensor_cmn_header.h) is CAMERA_FLASH_DEVICE_TYPE_I2C, on CCI
++ * master 1 (pins gpio41/gpio42, cci1_active), with TLMM GPIO 50 and 134 as extra
++ * lines. Step 1 drove each GPIO high alone: nothing lit (09/12/2026).
++ * Step 2, with boot-arg veuxtorch=1, 30 s after start, read-only: scan the CCI1 bus
++ * as GPIO software I2C (address-only writes), with both GPIOs low, then with GPIO 50
++ * high, then with GPIO 134 high, and dump registers 0x00..0x0f of whatever answers.
+  */
++
++#if defined(ARM64_BOARD_CONFIG_VEUX)
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <kern/clock.h>
+@@ -47,23 +51,52 @@ torch_sleep_ms(unsigned ms)
+ 	IOSleep(ms);
+ }
+ 
++int veux_i2c_scan(uint32_t sda_pin, uint32_t scl_pin, uint8_t *found, unsigned max);
++int veux_i2c_read(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint8_t *out);
++
++static void
++torch_scan(const char *when)
++{
++	static const uint32_t buses[2][2] = {{41, 42}, {42, 41}};
++	for (unsigned b = 0; b < 2; b++) {
++		uint8_t found[16];
++		int n = veux_i2c_scan(buses[b][0], buses[b][1], found, 16);
++		printf("VEUX TORCH: %s, sda=%u scl=%u: %d device(s)\n", when, buses[b][0], buses[b][1], n);
++		for (int i = 0; i < n; i++) {
++			char line[96];
++			unsigned len = 0;
++			for (uint8_t r = 0; r < 16; r++) {
++				uint8_t v = 0;
++				len += (unsigned)snprintf(line + len, sizeof(line) - len, veux_i2c_read(buses[b][0], buses[b][1],
++				    found[i], r, &v) == 0 ? " %02x" : " --", v);
++			}
++			printf("VEUX TORCH:   addr %#x regs 0..f:%s\n", found[i], line);
++		}
++		if (n > 0) {
++			return;
++		}
++	}
++}
++
+ static void
+ veux_torch_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	torch_sleep_ms(30000);
++	torch_scan("enables low");
+ 	for (unsigned i = 0; i < 2; i++) {
+ 		vm_offset_t b = torch_map[i];
+ 		uint32_t cfg = torch_rd(b, 0), io = torch_rd(b, 4);
+-		printf("VEUX TORCH: gpio%u on\n", torch_pins[i]);
+ 		torch_wr(b, 4, io | 2u);
+ 		torch_wr(b, 0, TORCH_OUT_HIGH);
+-		torch_sleep_ms(1000);
++		torch_sleep_ms(5);
++		char when[32];
++		snprintf(when, sizeof(when), "gpio%u high", torch_pins[i]);
++		torch_scan(when);
+ 		torch_wr(b, 4, io & ~2u);
+ 		torch_wr(b, 0, cfg);
+ 		torch_wr(b, 4, io);
+-		printf("VEUX TORCH: gpio%u off (cfg=%#x io=%#x)\n", torch_pins[i], torch_rd(b, 0), torch_rd(b, 4));
+-		torch_sleep_ms(3000);
+ 	}
++	printf("VEUX TORCH: scan done\n");
+ }
+ 
+ void
+@@ -84,6 +117,8 @@ veux_torch_init(void)
+ 	if (PE_parse_boot_argn("veuxtorch", &on, sizeof(on)) && on &&
+ 	    kernel_thread_start(veux_torch_thread, NULL, &t) == KERN_SUCCESS) {
+ 		thread_deallocate(t);
+-		printf("VEUX TORCH: test in 30 s\n");
++		printf("VEUX TORCH: bus scan in 30 s\n");
+ 	}
+ }
++
++#endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/bsd/dev/veux_ufs.c b/bsd/dev/veux_ufs.c
+--- a/bsd/dev/veux_ufs.c
++++ b/bsd/dev/veux_ufs.c
+@@ -57,6 +57,7 @@ extern void veux_usb_probe(void);
+ extern void veux_bt_init(void);
+ extern void veux_gpu_init(void);
+ extern void veux_torch_init(void);
++extern void veux_thermal_init(void);
+ #define REG_CAP         0x00
+ #define REG_IS          0x20
+ #define REG_IE          0x24
+@@ -666,6 +667,7 @@ veux_ufs_init(void)
+ 	veux_bt_init();
+ 	veux_gpu_init();
+ 	veux_torch_init();
++	veux_thermal_init();
+ 	return 0;
+ }
+ 

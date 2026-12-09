@@ -26,6 +26,7 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 | Haptics, sensors | Not working |
 | Battery level, Charging | Battery level and charger state work; normal charging works, fast charging doesn't |
 | Power off | Work |
+| Date and time | Works, after a one-time setup (see "Date and time") |
 
 ## What is in this repository
 
@@ -194,6 +195,19 @@ build is needed):
 | --- | --- |
 | `veuxconsole=1` | kernel and iOS boot text is drawn on the screen again |
 | `veuxverbose=1` | the log also gets one line per event: every program started, AppleKeyStore calls, IOKit lookups, touches, graphics surfaces |
+
+### Date and time
+
+The kernel takes the time from the phone's clock chip (the PMIC RTC). Android never writes the real date there: it
+keeps its own offset. So the time is wrong by a fixed amount until you add that offset as a boot-arg. Get it once,
+from OrangeFox recovery, with the PC's clock set right:
+
+```sh
+echo veuxrtcoffset=$(( $(date -u +%s) - $(adb shell cat /sys/class/rtc/rtc0/since_epoch | tr -d '\r') ))
+```
+
+Add the printed `veuxrtcoffset=...` to the `--cmdline` in step 4 and rebuild the boot image. The offset stays right
+until the clock chip loses power (a fully drained battery).
 
 ### Troubleshooting
 
