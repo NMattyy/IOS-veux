@@ -1,0 +1,24 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -388,6 +388,20 @@ gpu_cp_try(vm_offset_t gpu)
+ 	if (!gpu_stage(4, "cp registers")) {
+ 		return;
+ 	}
++	/*
++	 * Step 7c on the phone (09/12/2026): every SMMU write took (SMR0 0x80000000, S2CR0 -> cb4,
++	 * CBAR S1+S2 bypass, SCTLR 0), and the SoC still froze at stage 5. The GPU is in its trusted
++	 * mode (RBBM_SECVID_TRUST_CNTL 0x1), whose accesses may not use stream 0. veuxgpu=5: leave
++	 * trusted mode BEFORE the SQE starts (Linux does it after CP_ME_INIT, when no zap shader).
++	 */
++	if (gpu_mode >= 5) {
++		if (!gpu_stage(40, "secvid trust 0 before sqe start")) {
++			return;
++		}
++		gpu_wr(gpu, 0xf400u * 4u, 0);
++		__asm__ volatile("dsb sy" ::: "memory");
++		printf("VEUX GPU: secvid_trust now %#x\n", gpu_rd(gpu, 0xf400u * 4u));
++	}
+ 	gpu_wr(gpu, 0x830u * 4u, (uint32_t)sqe_pa);		/* CP_SQE_INSTR_BASE lo */
+ 	gpu_wr(gpu, 0x831u * 4u, (uint32_t)((uint64_t)sqe_pa >> 32));
+ 	gpu_wr(gpu, 0x800u * 4u, (uint32_t)rb_pa);		/* CP_RB_BASE */
