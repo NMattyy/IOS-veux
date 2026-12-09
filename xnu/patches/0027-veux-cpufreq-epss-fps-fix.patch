@@ -1,0 +1,187 @@
+diff --git a/bsd/dev/veux_thermal.c b/bsd/dev/veux_thermal.c
+--- a/bsd/dev/veux_thermal.c
++++ b/bsd/dev/veux_thermal.c
+@@ -5,6 +5,16 @@
+  * a degree C (signed), bit 21 valid. Sensor names from the vendor thermal zones.
+  * Logged 60 s after start, then every 10 minutes (every minute with veuxverbose=1).
+  * veux_thermal_max() gives the hottest valid CPU/GPU reading, for other drivers.
++ *
++ * CPU frequency (09/12/2026): the two EPSS frequency domains (vendor DT cpufreq-hw,
++ * 0xfd91000 = cpu0-5 A55, 0xfd92000 = cpu6-7 A78; layout as Linux qcom-cpufreq-hw.c
++ * epss_soc_data: domain state 0x20 (bits 7:0 current L value), DCVS ctrl 0xb0 (bit 0
++ * per-core votes), frequency table 0x100 + 4 * i (bits 31:30 source, 7:0 L value,
++ * 18:16 core count, 1 = turbo row), perf-state vote 0x320 (+ 4 * core). MHz = L * 19.2.
++ * Always: the table and the current state are logged with the temperatures.
++ * veuxcpufreq=1: vote the top non-turbo row of each domain; every 5 s the hottest CPU
++ * sensor is checked: from 75 C down to the middle row, from 85 C to row 0, back up
++ * under 65 C. The hardware still applies its own limits (LMh).
+  */
+ 
+ #if defined(ARM64_BOARD_CONFIG_VEUX)
+@@ -37,6 +47,100 @@ static const uint32_t therm_tm_pa[2] = {0x04411000u, 0x04413000u};
+ static vm_offset_t therm_tm[2];
+ static volatile int therm_max = -1000;
+ 
++static const uint32_t freq_pa[2] = {0x0fd91000u, 0x0fd92000u};
++static const unsigned freq_cores[2] = {6, 2};
++static vm_offset_t freq_base[2];
++static unsigned freq_top[2], freq_mid[2], freq_vote[2] = {~0u, ~0u};
++static int freq_mode;
++
++#define FREQ_RD(d, o) (*(volatile uint32_t *)(freq_base[d] + (o)))
++
++static void
++freq_log(void)
++{
++	for (unsigned d = 0; d < 2; d++) {
++		if (!freq_base[d]) {
++			continue;
++		}
++		char line[400];
++		unsigned n = 0;
++		for (unsigned i = 0; i < 12; i++) {
++			uint32_t r = FREQ_RD(d, 0x100u + 4u * i);
++			n += (unsigned)snprintf(line + n, sizeof(line) - n, " %u%s", (r & 0xffu) * 192u / 10u,
++			    ((r >> 16) & 7u) == 1u ? "t" : "");
++		}
++		uint32_t st = FREQ_RD(d, 0x20);
++		printf("VEUX CPUFREQ: domain%u now %u MHz (state %#x, vote %u, dcvs %#x, enable %#x) table MHz:%s\n", d,
++		    (st & 0xffu) * 192u / 10u, st, FREQ_RD(d, 0x320), FREQ_RD(d, 0xb0), FREQ_RD(d, 0x0), line);
++	}
++}
++
++static void
++freq_set(unsigned d, unsigned row)
++{
++	if (!freq_base[d] || row == freq_vote[d]) {
++		return;
++	}
++	unsigned cores = (FREQ_RD(d, 0xb0) & 1u) ? freq_cores[d] : 1u;
++	for (unsigned c = 0; c < cores; c++) {
++		*(volatile uint32_t *)(freq_base[d] + 0x320u + 4u * c) = row;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	freq_vote[d] = row;
++	printf("VEUX CPUFREQ: domain%u vote row %u (%u MHz)\n", d, row,
++	    (FREQ_RD(d, 0x100u + 4u * row) & 0xffu) * 192u / 10u);
++}
++
++static void
++freq_init(void)
++{
++	for (unsigned d = 0; d < 2; d++) {
++		freq_base[d] = ml_io_map(freq_pa[d], 0x1000);
++		if (!freq_base[d]) {
++			continue;
++		}
++		/* Top row: last row before the table repeats, skipping turbo rows. */
++		uint32_t prev = 0;
++		for (unsigned i = 0; i < 12; i++) {
++			uint32_t r = FREQ_RD(d, 0x100u + 4u * i);
++			uint32_t l = r & 0xffu;
++			if (l == 0 || (i > 0 && l == prev)) {
++				break;
++			}
++			if (((r >> 16) & 7u) != 1u && (r >> 30) != 0) {
++				freq_top[d] = i;
++			}
++			prev = l;
++		}
++		freq_mid[d] = freq_top[d] / 2u;
++	}
++	(void)PE_parse_boot_argn("veuxcpufreq", &freq_mode, sizeof(freq_mode));
++	freq_log();
++}
++
++static void
++freq_thermal(void)
++{
++	if (freq_mode != 1) {
++		return;
++	}
++	int t = therm_max;
++	if (t <= -1000) {
++		return;	/* no CPU temperature: do not raise anything */
++	}
++	for (unsigned d = 0; d < 2; d++) {
++		unsigned row = freq_vote[d];
++		if (t >= 850) {
++			row = 0;
++		} else if (t >= 750) {
++			row = freq_mid[d] < row ? freq_mid[d] : row;
++		} else if (t < 650 || row == ~0u) {
++			row = freq_top[d];
++		}
++		freq_set(d, row);
++	}
++}
++
+ static bool
+ therm_read(unsigned i, int *deci)
+ {
+@@ -78,6 +182,20 @@ therm_log(void)
+ 	}
+ 	therm_max = max;
+ 	printf("VEUX TEMP:%s\n", line);
++	freq_log();
++}
++
++static void
++therm_update_max(void)
++{
++	int max = -1000;
++	for (unsigned i = 0; i < sizeof(therm_sensors) / sizeof(therm_sensors[0]); i++) {
++		int t;
++		if (therm_sensors[i].block == 0 && therm_read(i, &t) && t > max) {
++			max = t;
++		}
++	}
++	therm_max = max;
+ }
+ 
+ int
+@@ -89,10 +207,18 @@ veux_thermal_max(void)
+ static void
+ veux_thermal_thread(void *arg __unused, wait_result_t wr __unused)
+ {
++	unsigned tick = 0, every = 0;
+ 	IOSleep(60000);
+ 	for (;;) {
+-		therm_log();
+-		IOSleep(veux_verbose() ? 60000 : 600000);
++		every = veux_verbose() ? 12u : 120u;
++		if (tick % every == 0) {
++			therm_log();
++		} else {
++			therm_update_max();
++		}
++		freq_thermal();
++		tick++;
++		IOSleep(5000);
+ 	}
+ }
+ 
+@@ -106,6 +232,9 @@ veux_thermal_init(void)
+ 		printf("VEUX TEMP: mapping failed\n");
+ 		return;
+ 	}
++	freq_init();
++	therm_update_max();
++	freq_thermal();
+ 	therm_log();
+ 	thread_t t;
+ 	if (kernel_thread_start(veux_thermal_thread, NULL, &t) == KERN_SUCCESS) {
+diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+--- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
++++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+@@ -559,8 +559,8 @@ veux_fb_stat_present(uint64_t ns)
+ 		if (veux_fb_stat_lines < 30) {
+ 			veux_fb_stat_lines++;
+ 			IOLog("VEUX FB: last %llu s: %llu frames shown (%llu.%llu/s), copy avg %llu us max %llu us, %llu swaps\n",
+-			    el / 1000000000ULL, veux_fb_stat_n, veux_fb_stat_n * 10 / (el / 100000000ULL) / 10,
+-			    veux_fb_stat_n * 10 / (el / 100000000ULL) % 10, veux_fb_stat_sum / veux_fb_stat_n / 1000,
++			    el / 1000000000ULL, veux_fb_stat_n, veux_fb_stat_n * 10 / (el / 1000000000ULL) / 10,
++			    veux_fb_stat_n * 10 / (el / 1000000000ULL) % 10, veux_fb_stat_sum / veux_fb_stat_n / 1000,
+ 			    veux_fb_stat_max / 1000, veux_fb_swap_count - veux_fb_stat_swaps0);
+ 		}
+ 		veux_fb_stat_t0 = 0;
