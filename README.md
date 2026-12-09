@@ -8,7 +8,7 @@ iOS 16.7.16 (iPhone X build 20H392) on the Xiaomi Redmi Note 11 Pro 5G (`veux`, 
 - An iOS root filesystem, written to the `userdata` partition.
 
 Based on [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux), which is built on ios-sweet: this repository
-holds the parts of it that boot this phone, plus our fixes (touch, Volume up, the Linux root builder).
+holds the parts of it that boot this phone, plus our fixes.
 
 Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [notes.md](notes.md)
 
@@ -16,16 +16,16 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 | What | State |
 | --- | --- |
 | Boot to the lock screen and the Home Screen | Works; the first boot of a new root takes ~15 min |
+| Display | Works; Auto-brightness doesn't |
 | Touch (Goodix GT9896) | Works |
 | Buttons (Power, Volume up, Volume down) | Work |
-| Display brightness | Works (Control Center slider) |
-| Power off, restart | Work; with the charger connected, power off starts the phone again |
-| GPU (Adreno 619) | not working |
+| GPU (Adreno 619) | Not working (In progress) |
 | Wi-Fi, Bluetooth, Modem | Not working |
 | Camera | Not working |
-| Sound | Not working |
+| Sound, Mic | Not working |
 | Haptics, sensors | Not working |
-| Battery level, Charging | Battery level and charger state work, except that a full battery on the charger shows as not charging; normal charging works, fast charging does not |
+| Battery level, Charging | Battery level and charger state work; normal charging works, fast charging doesn't |
+| Power off | Work |
 
 ## What is in this repository
 
@@ -37,7 +37,7 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 | `tools/` | the Apple device tree and payload tools, the root builder (`build-ios-root.sh`), the log reader (`veux-log-pull.sh`) |
 | [notes.md](notes.md) | what worked, day by day |
 
-The repository holds sources only. Nothing built goes into git, and nothing from Apple, Xiaomi or the ROMs either:
+The repository holds sources only. Nothing built goes into git, and nothing from Apple or Xiaomi either:
 no IPSWs, DMGs, device trees, boot images, or logs from the phone.
 
 ## The guide
@@ -198,7 +198,6 @@ build is needed):
 | --- | --- |
 | `fastboot boot` answers "unknown command" | normal on veux: flash to `boot_b` instead |
 | Fastboot hangs after flashing `userdata` | Power + Volume down, then continue |
-| Apple logo for 10–25 min on the first boot | wait |
 | Apple logo forever, on later boots too | the root has empty files: rebuild it with the new apfs-fuse (step 1) |
 | Touch lands in the wrong place | the boot-args `veuxtouchrawx=8640 veuxtouchrawy=19200` are missing |
 
