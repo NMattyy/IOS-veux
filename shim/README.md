@@ -97,3 +97,20 @@ These are for working on the port; a normal boot does not need them.
 | `veuxscan=LIST` | backboardd,SpringBoard | when one of these crashes on an assertion, log the text found in its memory (`-` = off) |
 | `veuxiolog=LIST` | backboardd,SpringBoard | log the IOKit lookups these processes make (`-` = off) |
 | `veuxnull=LIST` | backboardd,SpringBoard | log what these processes write to /dev/null (`-` = off) |
+
+## Shim build options
+
+These are not boot-args: they are set when the shim boot image is built (`./build.sh` in this folder, guide step 4).
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `SHIM_SCREEN=1 ./build.sh ...` | 0 | the shim's red loader screen and its lines on every boot. By default the shim draws nothing, except on an error |
+
+`tools/mkpayload.py` options, also set when the image is made:
+
+| Option | What it does |
+| --- | --- |
+| `--cmdline '...'` | the boot-args above |
+| `--logo FILE` | Apple's boot logo (`applelogo@3x~iphone.im4p` from the IPSW), shown from the start of the boot |
+| `--gpufw FILE` | your phone's own `a630_sqe.fw` (vendor partition), only for `veuxgpu=4` |
+| `--ramdisk FILE` | a root image in memory, booted with `rd=md0` instead of `rd=ufsroot0` |
