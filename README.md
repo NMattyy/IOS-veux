@@ -25,16 +25,22 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 | Sound, Mic | Not working |
 | Haptics, sensors | Not working |
 | Battery level, Charging | Battery level and charger state work; normal charging works, fast charging doesn't |
-| Date and time | Works|
+| Date and time | Works (with `veuxrtcoffset=`, see [Date and time](#date-and-time)); iOS shows it 3 hours ahead (time zone) |
+| CPU | All 8 cores at full speed with `cpus=8 veuxcpufreq=1` (2.2 GHz A78, 1.8 GHz A55), with a temperature limit |
+| Torch | Works: press Volume up + Volume down together to turn it on or off (iOS has no torch button here) |
+| Temperatures | Read (26 sensors, in the kernel log); used by the CPU temperature limit |
+| Storage | iOS shows the whole volume: build the root with `SIZE=` (see step 5) |
 | Power off | Work |
 
 ## What is in this repository
 
 | Path | What |
 | --- | --- |
-| `.github/workflows/xnu.yml` | builds the kernel on GitHub's macOS runners |
+| `.github/workflows/xnu.yml` | builds the kernel on GitHub's macOS runners (Intel) |
+| `.github/workflows/xnu-intel-cache.yml` | the same build with a compiler cache kept between runs (Intel) |
+| `.github/workflows/xnu-arm.yml` | the same build on an Apple Silicon runner |
 | `xnu/patches/` | the XNU patches for veux (shim console, UFS root, keys, touch, ...) |
-| `shim/` | the boot shim that loads XNU from Android's boot image format |
+| `shim/` | the boot shim that loads XNU from Android's boot image format; [shim/README.md](shim/README.md) lists every boot-arg |
 | `tools/` | the Apple device tree and payload tools, the root builder (`build-ios-root.sh`), the log reader (`veux-log-pull.sh`) |
 | [notes.md](notes.md) | what worked, day by day |
 
@@ -104,8 +110,16 @@ gh run download RUN_ID -R YOU/IOS-veux -n veux-kernel -D ci/veux-kernel
 file ci/veux-kernel/kernel.development.veux.unstripped   # "Mach-O 64-bit arm64 executable"
 ```
 
-A push to `main` that changes `xnu/patches/` also starts a build. Run one build at a time: starting a new run cancels
-the one in progress.
+A push to `main` that changes `xnu/patches/` also starts a build in each of the three workflows; any of them gives the
+same `veux-kernel` artifact. Starting a new run of a workflow cancels its run in progress. Compiling takes:
+
+| Workflow | Compiling | Notes |
+| --- | --- | --- |
+| `xnu.yml` | ~15 min | Intel; always gets a machine |
+| `xnu-intel-cache.yml` | ~8.5 min once its cache is filled | Intel; the first run fills the cache (~15 min) |
+| `xnu-arm.yml` | ~5–7 min | Apple Silicon; GitHub sometimes has no arm64 machine free, and the run is cancelled after 15 minutes of waiting |
+
+Use the kernel of whichever finishes first.
 
 ### 4. The boot image
 
@@ -122,7 +136,7 @@ python3 tools/mkadt.py shim/out/veux.adt --highmem
 # kernel + device tree + boot-args -> shim boot image
 python3 tools/mkpayload.py ci/veux-kernel/kernel.development.veux.unstripped shim/out/veux.adt shim/out/payload.bin \
     --logo ~/veux/ipsw/applelogo@3x~iphone.im4p \
-    --cmdline 'debug=0xc serial=3 cpus=6 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 veuxfb_noconsole=1 veuxfb_hz=30 veuxtouchrawx=8640 veuxtouchrawy=19200'
+    --cmdline 'debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 veuxfb_noconsole=1 veuxfb_hz=30 veuxtouchrawx=8640 veuxtouchrawy=19200 veuxcpufreq=1'
 (cd shim && ./build.sh ../shim/out/payload.bin)      # -> shim/out/shim-boot.img (~22 MB)
 python3 tools/unpack_bootv2.py shim/out/shim-boot.img shim/out/check && cmp shim/out/check/ramdisk shim/out/payload.bin
 ```
@@ -131,14 +145,14 @@ python3 tools/unpack_bootv2.py shim/out/shim-boot.img shim/out/check && cmp shim
 
 ```sh
 cd ~/veux/IOS-veux
-bash tools/build-ios-root.sh . \
+SIZE=43000M SYSTEM_APPS=1 bash tools/build-ios-root.sh . \
     ~/veux/ipsw/087-86698-044.dmg ~/veux/ipsw/087-86593-047.dmg ~/veux/ipsw/087-86715-047.dmg ~/veux/out
 ```
 
 Run it as your normal user, **not** with `sudo` in front; it asks for the password itself. The script:
 
-1. builds a 20 GB HFS+ image from the three DMGs;
-2. applies the veux tweaks;
+1. builds an HFS+ image of `SIZE` (default 20 GB) from the three DMGs;
+2. applies the veux tweaks (with `SYSTEM_APPS=1`, also moves the removable system apps into `/Applications`);
 3. checks for empty files;
 4. runs fsck;
 5. writes the sparse image.
@@ -153,6 +167,17 @@ DONE: fastboot -S 512M flash userdata .../ios16-root.simg
 
 If the empty-file check fails, you are using the old `apfs-fuse` (see step 1). Only Linux has produced a working
 root so far.
+
+Two options:
+
+- `SIZE=` is the size of the iOS volume, which iOS shows as the phone's capacity. It can be as large as the
+  `userdata` partition less 16 MiB (the kernel keeps its log in the last 4 MiB of it). The kernel log gives the
+  partition size in a line like `VEUX UFS: "userdata" on LUN 0: ... 43083 MiB`: that is a 64 GB veux, and
+  `SIZE=43000M` fits it. The rest of the 64 GB holds Android's partitions.
+- `SYSTEM_APPS=1` makes Calendar, Notes, Weather, Clock, Calculator, Mail, Maps and the other removable system apps
+  (34) appear. iOS ships them in `/private/var/staged_system_apps` and installs them by data migration on the first
+  boot, which this root skips (it takes about an hour). Without the option only Settings, App Store, Safari, Phone and
+  Photos appear.
 
 ### 6. Flash and boot
 
@@ -188,13 +213,24 @@ cd ~/veux/IOS-veux && tools/veux-log-pull.sh logs/boot.txt      # read-only
 ```
 
 By default the phone shows no kernel text on the screen (a panic still does), and the log keeps only one-time lines
-and errors. To get more, add these boot-args to the `--cmdline` in step 4 and rebuild the boot image (no new kernel
+and errors. Every boot-arg is described in [shim/README.md](shim/README.md). To get more, add these boot-args to the `--cmdline` in step 4 and rebuild the boot image (no new kernel
 build is needed):
 
 | Boot-arg | Effect |
 | --- | --- |
 | `veuxconsole=1` | kernel and iOS boot text is drawn on the screen again |
 | `veuxverbose=1` | the log also gets one line per event: every program started, AppleKeyStore calls, IOKit lookups, touches, graphics surfaces |
+| `ufslogsecs=N` | the log is written to the disk every N seconds (default 10); 1 shows the last line before a freeze |
+
+Other boot-args:
+
+| Boot-arg | Effect |
+| --- | --- |
+| `cpus=8` | starts all eight cores (two Cortex-A78, six Cortex-A55); `cpus=6` uses the A55s only |
+| `veuxcpufreq=1` | the cores run at their top normal speed (A78 2208 MHz, A55 1804 MHz) instead of the bootloader's (A78 691 MHz): iOS is visibly smoother. If a CPU sensor reaches 75 C they drop to a middle speed, at 85 C to the lowest, back up under 65 C |
+| `veuxtorchlevel=N` | torch brightness, 1–127 (default 48) |
+| `veuxrtcoffset=N` | see [Date and time](#date-and-time) |
+| `veuxgpu=N` | GPU bring-up steps, for development (default 2: the GPU's always-on side only). 3 and 4 power the rest and try to start it; 4 needs `mkpayload.py --gpufw` with your phone's own `a630_sqe.fw` (from the vendor partition) and still freezes the phone |
 
 ### Date and time
 
@@ -218,6 +254,10 @@ until the clock chip loses power (a fully drained battery).
 | Apple logo forever, on later boots too | the root has empty files: rebuild it with the new apfs-fuse (step 1) |
 | Touch lands in the wrong place | the boot-args `veuxtouchrawx=8640 veuxtouchrawy=19200` are missing |
 | Date and time not correct | If you can access date and time setting from iOS, fix it from there |
+| Only Settings, App Store, Safari, Phone and Photos on the Home Screen | rebuild the root with `SYSTEM_APPS=1` (step 5) |
+| iOS shows only 20 GB of storage | rebuild the root with `SIZE=` (step 5) |
+| Phone slow | use `cpus=8 veuxcpufreq=1` (step 4) |
+| `fastboot flash userdata` with the raw `.img` ends in `std::bad_alloc` | flash the `.simg` |
 
 ### Back to Android
 

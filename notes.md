@@ -4,6 +4,52 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 09/12/2026 (evening): clock, temperatures, torch, all eight cores at full speed, all apps
+
+**Clock.** iOS gets the time from the PM8350 real-time clock (SPMI SID 6, 0x6148, seconds), plus the offset Android
+kept for it: `veuxrtcoffset=1642597748` for this phone, valid until the clock loses power. Publishing the "IORTC"
+resource also removed a 30 s wait at boot. iOS shows the time 3 hours ahead (time zone), and its Date & Time page
+freezes: both left for later.
+
+**Temperatures** (veux_thermal.c): 26 TSENS sensors, logged 60 s after boot and then every 10 minutes. On the phone:
+29–35 C idle.
+
+**Torch.** The flash LED driver is a TI LM36011 at I2C 0x64 on the camera bus CCI1 (GPIO 41/42). Its I/O supply is
+GPIO 134, which only switches once the pin is claimed for the CPU (eGPIO bit 12). iOS has no torch button here
+(Control Center does not show it: it needs the camera stack), so **Volume up + Volume down together** turns the
+torch on and off (`veuxtorchlevel=` sets the brightness). On the phone: on and off, no errors.
+
+**CPU: eight cores, top speed** (`cpus=8 veuxcpufreq=1`). With `cpus=6` iOS ran on the six small A55 cores only. The
+two A78 cores start with `cpus=8`, but the bootloader leaves them at **691 MHz**, the lowest step, and the A55s at
+1516 MHz. The kernel now votes each group's top normal step through the EPSS frequency controller (0xfd91000 /
+0xfd92000): **2208 MHz** and **1804 MHz**. If a CPU sensor reaches 75 C it drops to the middle step, at 85 C to the
+lowest, and it goes back up under 65 C. On the phone: visibly smoother, CPU sensors 35 -> 41 C in use.
+
+**Display.** Copying a frame into the panel takes 3.3 ms on average (8 ms at most), and iOS drew about 9 frames a
+second: the CPU drawing the interface is the limit, not the copy. The bootloader drives the panel through the
+display controller's VIG0 pipe (1080x2400, the splash framebuffer at 0x85200000), noted for later.
+
+**All apps, full storage.** Only Settings, App Store, Safari, Phone and Photos appeared. The removable system apps
+(Calendar, Notes, Weather, Clock, Mail, Maps and 28 more) ship in `/private/var/staged_system_apps`, and data
+migration installs them on first boot; our root skips migration (it ran for an hour on every boot). The root tweaks
+now move them to `/Applications`. iOS also showed 20 GB, the size of our volume: the userdata partition is 43083 MiB
+on this 64 GB phone (the rest holds Android's partitions), and `build-ios-root.sh` takes `SIZE=43000M`. On the
+phone: all apps there, full size shown.
+
+**GPU (in progress).** With `veuxgpu=3` the GPU's GX power domain turns on, its clock runs on the 19.2 MHz crystal and
+the GPU answers (RBBM_STATUS 0x1). Starting it (`veuxgpu=4`) loads the GPU microcode (the phone's own `a630_sqe.fw`,
+put into the device tree at image time by `mkpayload.py --gpufw`, never committed) and points the GPU at it. Seen on
+the phone, one stage at a time (`ufslogsecs=1`): the GPU's SMMU blocks every GPU access that has no mapping, it
+ignores a write to its global bypass bit, and the phone freezes as soon as the GPU starts reading its microcode. The
+GPU is also in secure mode (which Linux leaves with Qualcomm's zap shader, or one register write). Next: route the
+GPU through one of the SMMU's context banks with translation off, as Linux does on Qualcomm phones (step 7; its first
+try panicked because only 4 KiB of the SMMU was mapped). iOS would still need a Metal driver for the GPU to draw.
+
+**Builds.** Three workflows run on each patch change: `xnu` (Intel), `xnu-intel-cache` (Intel with ccache) and
+`xnu-arm` (Apple Silicon). Compiling took 14–15.7 min on Intel, 5.4–7.3 min on Apple Silicon (when GitHub has an
+arm64 machine free; three times it did not), and 8.5 min on Intel once the cache was filled (99.9 % of files from
+the cache).
+
 ## 09/12/2026: battery finished, quieter boot
 
 **Battery works**, and patch 0015 now holds all of it. The level, voltage, current and temperature come from the
