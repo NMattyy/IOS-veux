@@ -30,9 +30,12 @@ trap cleanup EXIT
 echo "apfs-fuse: $(command -v apfs-fuse)"
 sudo -v
 
-echo "== 1/5 mkiosroot (OS + SystemOS + AppOS into one 20 GB HFS+ image; about 10-20 minutes)"
+echo "== 1/5 mkiosroot (OS + SystemOS + AppOS into one ${SIZE:-20G} HFS+ image; about 10-20 minutes)"
 # 20G, not the README's 16G: the complete root uses ~12 GB and the volume grows as iOS runs.
-"$T/mkiosroot.sh" "$OS" "$SYSOS" "$APPOS" "$IMG" 20G
+# SIZE=... sets the volume size; iOS shows it as the phone's capacity. Up to the userdata partition
+# less 16 MiB (the kernel keeps its log in the last 4 MiB + 4 KiB): the kernel prints the partition as
+# "VEUX UFS: \"userdata\" ... N MiB". On a 64 GB veux, userdata is 43083 MiB: SIZE=43000M.
+"$T/mkiosroot.sh" "$OS" "$SYSOS" "$APPOS" "$IMG" "${SIZE:-20G}"
 
 echo "== 2/5 veux bring-up tweaks"
 sudo fsck.hfsplus -f -y "$IMG" | tail -1 || true

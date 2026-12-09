@@ -23,6 +23,10 @@ screen (image versions v8-v14 in abujcec/ios-port-veux NOTES.md):
                   kills), no cloud-configuration UI
   Setup           skipped: SetupDone, SetupFinishedAllSteps, SetupVersion 11,
                   mini-buddy flags off
+  system apps     the removable system apps (Calendar, Notes, Weather, Clock...)
+                  moved from /private/var/staged_system_apps to /Applications,
+                  owned root:wheel: data migration would install them, but
+                  it is skipped (above), so they never appeared
   activation      mobileactivationd data ark seeded; the actual Activated state
                   comes from its Hactivation branch, selected by the /chosen
                   security-status properties in tools/mkadt.py
@@ -122,6 +126,21 @@ def audio(root):
         print('StartRecorderServer off', os.path.relpath(conf, root))
 
 
+def staged_apps(root):
+    src = os.path.join(root, 'private/var/staged_system_apps')
+    moved = 0
+    for app in sorted(glob.glob(os.path.join(src, '*.app'))):
+        dst = os.path.join(root, 'Applications', os.path.basename(app))
+        if os.path.exists(dst):
+            continue
+        shutil.move(app, dst)
+        for d, dirs, files in os.walk(dst):
+            for n in [d] + [os.path.join(d, x) for x in dirs + files]:
+                os.lchown(n, 0, 0)
+        moved += 1
+    print(f'staged system apps moved to /Applications: {moved}')
+
+
 def main():
     if len(sys.argv) != 2 or not os.path.isdir(os.path.join(sys.argv[1], 'System/Library/xpc')):
         sys.exit(__doc__)
@@ -130,6 +149,7 @@ def main():
     containers(root)
     activation(root)
     audio(root)
+    staged_apps(root)
     merge_pref(root, 'com.apple.migration', {
         'LastSystemVersion': BUILD,
         'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD}})
