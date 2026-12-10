@@ -8,7 +8,10 @@ phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/
 
 Seen on the phone (k37): the AW8624 motor buzzes at boot (`veuxvib=1`) and the Bluetooth chip powers on and
 answers its version request (`veuxrpmbt=1`). The GPU's page tables turn on without freezing (`veuxgpummu=1`) but
-the GPU could not yet fetch through them (fix 0068, on the phone as k38, log not read yet).
+the GPU could not yet fetch through them. k38 (0068, TCR2.SEP 7): the GPU now runs through its page tables. The
+CP starts, the ring's command buffer writes memory, and a write to an address that only the tables know lands in
+its page: "mmu test: map ok, submission 2 done, word at gpu 0x4000005040 (pa 0x155e9d040) = 0xc0ffee05
+(TRANSLATED)", no fault (FSR 0x400 = format only). The vibration buzzed again; Bluetooth answered again.
 
 Built, not yet on the phone (for the next test day):
 - iOS haptics. The iPhone X plays its vibrations as waveforms on an audio device, "Actuator" (its Taptic
