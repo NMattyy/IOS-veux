@@ -269,3 +269,8 @@ reset on GPIO21, interrupt on GPIO22, power rails on GPIO51 and GPIO44.
 - k35 (0062+0063, veuxgpummu=1 veuxvib=1): SoC froze ~20 s after boot, last log line "stage 2 smmu
   bypass write" (log flushed once a second, so the freezing step is unknown); the vibration (25 s)
   never ran. 0065: each translation step logs and waits 1.5 s.
+- k36 (10/12/2026): froze ~12 s after the kernel started, before any "VEUX VIB" line: the
+  vibration driver wrote TLMM pin registers at 0x400000 + n*0x1000, but on Blair the pins start at
+  0x500000 (DT resource 0x400000 + REG_BASE 0x100000, as touch and gauge already use). The
+  Bluetooth driver had the same wrong base: its UART pins (61-64) were never muxed, which may be
+  why the WCN3990 never answered. 0067 fixes both.
