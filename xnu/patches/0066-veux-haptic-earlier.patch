@@ -1,0 +1,21 @@
+diff --git a/bsd/dev/veux_haptic.c b/bsd/dev/veux_haptic.c
+--- a/bsd/dev/veux_haptic.c
++++ b/bsd/dev/veux_haptic.c
+@@ -1,7 +1,7 @@
+ /*
+  * veux vibration motor: an Awinic AW8624 LRA driver (vendor DT i2c@4a80000 = qupv3_se0, pins
+  * gpio0 SDA / gpio1 SCL; aw8624_haptic@5a, reset gpio2 active low, interrupt gpio3). Boot-arg
+- * veuxvib=1: 25 s after boot, a hardware reset, the chip id (0x24), then one 300 ms buzz in the
++ * veuxvib=1: 12 s after boot, a hardware reset, the chip id (0x24), then one 300 ms buzz in the
+  * chip's "continuous" mode, which drives the motor at its resonance with no waveform library
+  * (the RAM mode needs Awinic's vendor binary, never committed). Parameters from the vendor DT:
+  * vib_f0_pre 0x802 (205.0 Hz), vib_f0_coeff 0x104, vib_cont_td 0xf06c, vib_tset 0x11,
+@@ -242,7 +242,7 @@ veux_haptic_buzz(unsigned ms)
+ static void
+ vib_thread(void *arg __unused, wait_result_t wr_ __unused)
+ {
+-	IOSleep(25000);
++	IOSleep(12000);	/* before the GPU's CP thread (20 s), which may freeze the SoC in a test */
+ 	tlmm = ml_io_map(TLMM_PA, 0x300000u);
+ 	if (!tlmm) {
+ 		return;
