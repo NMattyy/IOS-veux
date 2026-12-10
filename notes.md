@@ -48,10 +48,13 @@ the phone, one stage at a time (`ufslogsecs=1`):
 - The GPU is in its trusted mode (RBBM_SECVID_TRUST_CNTL 0x1). Writing that register from the kernel never completes:
   the CPU doing it stalls, iOS keeps running but stays on the Apple logo. It is protected; leaving trusted mode needs
   Qualcomm's zap shader, loaded through TrustZone.
-- Not done yet (step 8, built, not tried): Linux's init for this GPU (A619 "holi") before the CP: clear GBIF_HALT
-  and RBBM_GPR0_CNTL, and 64-bit addressing for every block. Without CP_ADDR_MODE_CNTL the CP may use 32-bit
-  addresses, and our microcode sits above 4 GiB: that could be the freeze. After that: Linux's `a6xx_sptprac_enable`,
-  clock gating, QoS, and a memory bandwidth vote (through the RPM).
+- 10/12/2026, step 8: with Linux's init for this GPU (A619 "holi") before the CP (GBIF_HALT and RBBM_GPR0_CNTL
+  cleared, 64-bit addressing for every block) the microcode started with no freeze, and iOS booted normally. The
+  CP stayed busy and never read its first packet.
+- 10/12/2026, step 9: with the rest of Linux's init before the CP (QoS, UCHE, CP ROQ thresholds, CP_MEM_POOL_SIZE
+  128 and others) the CP read and ran its first command, CP_ME_INIT, within 20 ms (read pointer = write pointer = 9)
+  and went idle, with no SMMU or CP fault. **The GPU runs commands.** Next (step 10, built): a CP_MEM_WRITE, to see
+  the GPU write memory. Still in trusted mode.
 
 iOS would still need a Metal driver for the GPU to draw.
 
