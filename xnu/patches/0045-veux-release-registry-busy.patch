@@ -1,0 +1,53 @@
+diff --git a/iokit/Kernel/arm/VeuxPlatformExpert.cpp b/iokit/Kernel/arm/VeuxPlatformExpert.cpp
+--- a/iokit/Kernel/arm/VeuxPlatformExpert.cpp
++++ b/iokit/Kernel/arm/VeuxPlatformExpert.cpp
+@@ -108,6 +108,7 @@ OSDefineMetaClassAndStructors(VeuxPlatformExpert, IODTPlatformExpert);
+  */
+ #include <IOKit/IORegistryEntry.h>
+ #include <kern/thread.h>
++#include <libkern/c++/OSKext.h>
+ 
+ static void
+ veux_busy_dump(const char *when)
+@@ -151,10 +152,24 @@ veux_busy_dump(const char *when)
+ static void
+ veux_busy_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	IOSleep(90000);
++	/*
++	 * On the phone (10/12/2026) the busy log at 90 s and 180 s showed only the service root
++	 * (IOPlatformExpertDevice) busy, by 1: the count IOStartIOKit adds until the IOKit daemon
++	 * (kernelmanagerd) sends the kext personalities, which it never does here. configd waits
++	 * for a quiet registry before it lists network interfaces (Settings > General > About,
++	 * the Wi-Fi address), so About waited for that wait to time out. If no daemon has checked
++	 * in 60 s after boot, do what its check-in does (OSKext.cpp, kext request "load file set"):
++	 * mark it active, start the deferred matching, drop the count. OSKext.cpp then skips it.
++	 */
++	IOSleep(60000);
++	if (OSKext::iokitDaemonAvailable() && !OSKext::iokitDaemonActive()) {
++		IOLog("VEUX BUSY: no IOKit daemon check-in after 60 s; releasing the registry\n");
++		OSKext::setIOKitDaemonActive();
++		OSKext::setDeferredLoadSucceeded(TRUE);
++		IOService::iokitDaemonLaunched();
++	}
++	IOSleep(30000);
+ 	veux_busy_dump("90s");
+-	IOSleep(90000);
+-	veux_busy_dump("180s");
+ }
+ 
+ bool
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -13211,7 +13211,9 @@ try_codeless:
+ 		 * dext and codeless kext personalities should have all been
+ 		 * delivered via this one call.
+ 		 */
+-		if (!daemon_ready) {
++		/* veux: the platform expert may have done this already when no daemon came (see
++		 * VeuxPlatformExpert.cpp veux_busy_thread); the root's busy count must drop once. */
++		if (!daemon_ready && !OSKext::iokitDaemonActive()) {
+ 			OSKext::setIOKitDaemonActive();
+ 			OSKext::setDeferredLoadSucceeded(TRUE);
+ 			IOService::iokitDaemonLaunched();

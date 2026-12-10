@@ -1,0 +1,124 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -116,6 +116,7 @@ bsd/dev/veux_gpu.c			standard
+ bsd/dev/veux_torch.c			standard
+ bsd/dev/veux_thermal.c			standard
+ bsd/dev/veux_rpm.c			standard
++bsd/dev/veux_scm.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -74,6 +74,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void veux_gpu_init(void);
+ void veux_rpm_probe(void);
++void veux_scm_probe(void);
+ int veux_spmi_init(void);
+ int veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ extern int veux_spmi_last_error;
+@@ -842,6 +843,7 @@ veux_gpu_init(void)
+ 	int on = 2;
+ 	(void)PE_parse_boot_argn("veuxgpu", &on, sizeof(on));
+ 	gpu_mode = on;
++	veux_scm_probe();	/* TrustZone's PAS: zap shader, ADSP, modem (read-only questions) */
+ 	veux_rpm_probe();	/* the GX rail will be requested from the RPM */
+ 	gpu_gx_rail_probe();
+ 	if (!on) {
+diff --git a/bsd/dev/veux_scm.c b/bsd/dev/veux_scm.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_scm.c
+@@ -0,0 +1,89 @@
++/*
++ * veux SCM, step 1: READ-ONLY questions to TrustZone over Qualcomm's SCM calls, as Linux
++ * drivers/firmware/qcom/qcom_scm.c and qcom_scm-smc.c make them (SMCCC, owner SIP: function id
++ * (1 << 30) | (2 << 24) | (service << 8) | command, bit 31 for a fast call; x1 the argument
++ * description, x2.. the arguments; x0 back 0 for success, x1.. the results).
++ *
++ * The PAS (peripheral authentication service, service 2) loads and starts the coprocessors from
++ * their signed firmware: the modem (PAS id 4; on holi it runs Wi-Fi and GNSS too), the ADSP
++ * (id 1; it owns the motion sensors' I3C bus), the GPU's zap shader (id 13; it takes the GPU out
++ * of its secure mode). This step only asks which calls are there (INFO IS_CALL_AVAIL) and which
++ * peripherals the PAS knows (PAS IS_SUPPORTED), and logs "VEUX SCM:". Boot-arg veuxscm=0 skips it.
++ */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <pexpert/pexpert.h>
++
++void veux_scm_probe(void);
++uint64_t veux_scm_call(bool fast, uint32_t svc, uint32_t cmd, uint32_t nargs, const uint64_t *args, uint64_t res[3]);
++
++#define SCM_SVC_PIL             0x02u
++#define SCM_PIL_INIT_IMAGE      0x01u
++#define SCM_PIL_MEM_SETUP       0x02u
++#define SCM_PIL_AUTH_AND_RESET  0x05u
++#define SCM_PIL_SHUTDOWN        0x06u
++#define SCM_PIL_IS_SUPPORTED    0x07u
++#define SCM_SVC_INFO            0x06u
++#define SCM_INFO_IS_CALL_AVAIL  0x01u
++
++static uint32_t
++scm_fnid(bool fast, uint32_t svc, uint32_t cmd)
++{
++	return (fast ? (1u << 31) : 0u) | (1u << 30) | (2u << 24) | ((svc & 0xffu) << 8) | (cmd & 0xffu);
++}
++
++/* One SCM call; returns x0 (0 = success), results in res. Arguments are all values (no buffers). */
++uint64_t
++veux_scm_call(bool fast, uint32_t svc, uint32_t cmd, uint32_t nargs, const uint64_t *args, uint64_t res[3])
++{
++	register uint64_t x0 __asm__("x0") = scm_fnid(fast, svc, cmd);
++	register uint64_t x1 __asm__("x1") = nargs & 0xfu;	/* QCOM_SCM_ARGS(n): all values */
++	register uint64_t x2 __asm__("x2") = nargs > 0 ? args[0] : 0;
++	register uint64_t x3 __asm__("x3") = nargs > 1 ? args[1] : 0;
++	register uint64_t x4 __asm__("x4") = nargs > 2 ? args[2] : 0;
++	register uint64_t x5 __asm__("x5") = nargs > 3 ? args[3] : 0;
++	register uint64_t x6 __asm__("x6") = 0;
++	__asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6) : :
++	    "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory");
++	if (res) {
++		res[0] = x1;
++		res[1] = x2;
++		res[2] = x3;
++	}
++	return x0;
++}
++
++static void
++scm_avail(const char *name, uint32_t svc, uint32_t cmd)
++{
++	uint64_t a = (2u << 24) | ((svc & 0xffu) << 8) | (cmd & 0xffu), r[3];
++	uint64_t rc = veux_scm_call(true, SCM_SVC_INFO, SCM_INFO_IS_CALL_AVAIL, 1, &a, r);
++	printf("VEUX SCM: call %s (svc %#x cmd %#x): rc %lld avail %llu\n", name, svc, cmd, (long long)rc, r[0]);
++}
++
++void
++veux_scm_probe(void)
++{
++	int on = 1;
++	(void)PE_parse_boot_argn("veuxscm", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	scm_avail("is_call_avail", SCM_SVC_INFO, SCM_INFO_IS_CALL_AVAIL);
++	scm_avail("pas_init_image", SCM_SVC_PIL, SCM_PIL_INIT_IMAGE);
++	scm_avail("pas_mem_setup", SCM_SVC_PIL, SCM_PIL_MEM_SETUP);
++	scm_avail("pas_auth_and_reset", SCM_SVC_PIL, SCM_PIL_AUTH_AND_RESET);
++	scm_avail("pas_shutdown", SCM_SVC_PIL, SCM_PIL_SHUTDOWN);
++	scm_avail("pas_is_supported", SCM_SVC_PIL, SCM_PIL_IS_SUPPORTED);
++	static const struct { const char *name; uint64_t id; } pas[] = {
++		{"adsp", 1}, {"modem", 4}, {"wpss", 6}, {"gpu zap", 13}, {"cdsp", 18},
++	};
++	for (unsigned i = 0; i < sizeof(pas) / sizeof(pas[0]); i++) {
++		uint64_t r[3];
++		uint64_t rc = veux_scm_call(false, SCM_SVC_PIL, SCM_PIL_IS_SUPPORTED, 1, &pas[i].id, r);
++		printf("VEUX SCM: pas %s (id %llu): rc %lld supported %llu\n", pas[i].name, pas[i].id,
++		    (long long)rc, r[0]);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */

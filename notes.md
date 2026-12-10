@@ -188,3 +188,29 @@ reset on GPIO21, interrupt on GPIO22, power rails on GPIO51 and GPIO44.
 6. **The long first boot.** Symbolicated stack samples showed SpringBoard waiting for `lsd` to rebuild the
    LaunchServices database. Left alone for ~25 minutes, the boot reached the **lock screen**. Later boots on the same
    root get there without the wait.
+
+## Wi-Fi, Bluetooth, GPS, motion sensors: what they hang on (research, 10/12/2026)
+
+Read from the phone's own vendor image (local, never committed) and device tree:
+- **Motion sensors** (rotation): ST LSM6DSO (accelerometer + gyroscope; InvenSense ICM-4x6xx on other
+  units), on I3C bus 1 of the sensor QUP that the **ADSP** owns (address 0x6a, interrupt pin 95,
+  VDDIO from an RPM regulator), mounted with x reversed (`orient -x`). Android never touches it from the
+  main processor: it asks the ADSP's sensor service (QMI + protobuf over QRTR). Magnetometer AK991x or
+  QMC6308, light sensor BU27030, SX933x proximity: the same way.
+- **Wi-Fi**: Qualcomm WLAN with its firmware in the **modem** (qca_cld config in vendor; holi WLAN runs
+  on the modem's Q6), reached over QMI WLFW and the copy engines.
+- **GPS**: the GNSS engine is in the **modem**, reached over QMI LOC.
+- **Bluetooth**: WCN chip on GENI UART SE1, its supplies are RPM regulators (patch 0042 gets past the
+  clock check; the next log shows how far it goes).
+
+So three things open everything: (1) TrustZone's PAS calls, which load and start the modem (PAS id 4)
+and the ADSP (id 1) from their signed firmware (the phone's own modem/dsp partitions) and also load the
+GPU's zap shader (id 13); (2) SMEM + GLINK + QRTR + QMI to talk to them; (3) the RPM for regulators.
+Patch 0044 asks TrustZone, read-only, which PAS calls and peripherals it supports ("VEUX SCM:").
+
+RPM: the same message-RAM reads that work in the SM6225 port (IOS-spesn, offset 0x6f00) stop the phone
+here from offset 0x1000 up, while offsets 0x0-0xffc read fine; Android's own glink-rpm reads 0x6f00.
+Cause unknown.
+
+iOS side, planned (not done): rotation as accelerometer events from a HID service of ours (the way the
+touch and buttons are published), location by giving locationd fixes from the modem.
