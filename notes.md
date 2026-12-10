@@ -254,3 +254,13 @@ reset on GPIO21, interrupt on GPIO22, power rails on GPIO51 and GPIO44.
 - GPU plan: ios-spes draws the iOS interface on its A610 with HackiOS's RedwoodGPU service (Linux msm DRM
   requests as IOUserClient selectors), Mesa 25 freedreno through redwood-drm, and the EAGL bridge. The A619
   is the same a6xx family: port RedwoodGPU onto veux_gpu.c, cross-build that userland on Linux with the SDK.
+
+## 10/12/2026: GPU page tables and vibration (not tested yet)
+
+- 0062 (veuxgpummu=1): stage-1 tables in the GPU's context bank. 1 GiB identity blocks for
+  0x0_8000_0000-0x3_ffff_ffff keep the bypass addresses; 4 KiB pages from GPU address
+  0x40_0000_0000 for programs' buffers (veux_gpu_map/unmap). Test: CP_MEM_WRITE to a page only
+  the tables know ("mmu test ... TRANSLATED").
+- 0063 (veuxvib=1): AW8624 vibration motor, i2c bit-banged on gpio0 SDA / gpio1 SCL, address 0x5a,
+  reset gpio2. Chip id 0x24, then one 300 ms buzz in continuous mode with the vendor DT parameters
+  (f0 0x802, drive level 0x6a). Written from the register map, not from the GPL driver's code.
