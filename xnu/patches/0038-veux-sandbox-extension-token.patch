@@ -1,0 +1,52 @@
+diff --git a/bsd/kern/veux_amfi.c b/bsd/kern/veux_amfi.c
+--- a/bsd/kern/veux_amfi.c
++++ b/bsd/kern/veux_amfi.c
+@@ -279,8 +279,8 @@ veux_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
+  * launchd reports mach lookups as "error = 159: Sandbox restriction"
+  * (backboardd cannot reach mobilegestalt or iohideventsystem; tccd:
+  * "profile not found"). VEUX runs without a sandbox: operations succeed
+- * (checks allow, profile init is accepted); the few that must return
+- * data (container paths, extension tokens) fail with ENOENT. The first
++ * (checks allow, profile init is accepted); extensions are issued as the
++ * token "invalid" and consumed as handle 1; container paths fail with ENOENT. The first
+  * use of each operation number is logged.
+  */
+ static uint64_t veux_sandbox_seen;
+@@ -295,9 +295,35 @@ veux_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 		printf("VEUX Sandbox: %s op %d\n", name, call);
+ 	}
+ 	switch (call) {
++	case 5: {
++		/*
++		 * Extension issue. libsystem_sandbox (iOS 16.7, __sandbox_extension_issue) passes
++		 * 7 u64: class, ?, path, flags, out buffer (0x800 bytes), ?, ?. Write the token
++		 * "invalid": the library itself returns that token when asked to (flags bit 0), and
++		 * sandbox_extension_consume() takes it as success without a system call. Without a
++		 * token tccd answered assetsd "Failed to issue Sandbox Extension for
++		 * kTCCServicePhotos", assetsd aborted ("requires TCCPhotosService access") on every
++		 * start, and Settings > General > About waited minutes for it (10/12/2026).
++		 */
++		uint64_t a[7];
++		static const char tok[] = "invalid";
++		if (arg == USER_ADDR_NULL || copyin(arg, a, sizeof(a)) != 0 || a[4] == 0 ||
++		    copyout(tok, (user_addr_t)a[4], sizeof(tok)) != 0) {
++			return EINVAL;
++		}
++		return 0;
++	}
++	case 6: {
++		/* Extension consume of any other token: {token, length, &handle}. Hand back 1. */
++		uint64_t a[3];
++		uint64_t handle = 1;
++		if (arg == USER_ADDR_NULL || copyin(arg, a, sizeof(a)) != 0 || a[2] == 0 ||
++		    copyout(&handle, (user_addr_t)a[2], sizeof(handle)) != 0) {
++			return EINVAL;
++		}
++		return 0;
++	}
+ 	case 4:         /* container path (audit token / pid) */
+-	case 5:         /* extension issue */
+-	case 6:         /* extension consume */
+ 	case 0x43:      /* container expected */
+ 		return ENOENT;
+ 	default:
