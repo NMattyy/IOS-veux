@@ -170,6 +170,41 @@ def add_gpu_sqe_to_adt(adt_blob, fw_path):
     return adt.serialize(root)
 
 
+def join_mdt(mdt_path):
+    """The split Qualcomm firmware (NAME.mdt: ELF header, program headers and hash; NAME.bNN: one
+    file per segment) joined back into one ELF image, each segment at its file offset, as Linux's
+    qcom_mdt_load reads it."""
+    import struct
+    mdt = open(mdt_path, 'rb').read()
+    assert mdt[:4] == b'\x7fELF' and mdt[4] == 1, 'expected a 32-bit ELF .mdt'
+    phoff, = struct.unpack_from('<I', mdt, 0x1c)
+    phentsize, phnum = struct.unpack_from('<HH', mdt, 0x2a)
+    segs = [struct.unpack_from('<8I', mdt, phoff + i * phentsize) for i in range(phnum)]
+    size = max(len(mdt), max(off + fsz for _, off, _, _, fsz, _, _, _ in segs))
+    out = bytearray(size)
+    out[:len(mdt)] = mdt
+    base = mdt_path[:-4]
+    for i, (_, off, _, _, fsz, _, _, _) in enumerate(segs):
+        if fsz == 0:
+            continue
+        part = '%s.b%02d' % (base, i)
+        data = open(part, 'rb').read()
+        assert len(data) == fsz, part + ': size differs from its program header'
+        out[off:off + fsz] = data
+    return bytes(out)
+
+
+def add_gpu_zap_to_adt(adt_blob, mdt_path):
+    """Return the ADT with /chosen veux-gpu-zap = the GPU zap shader (a615_zap.mdt/.bNN from the
+    phone's own vendor partition, joined; never committed). veux_gpu.c has TrustZone load it."""
+    data = join_mdt(mdt_path)
+    assert len(data) <= 256 * 1024, 'unexpected zap firmware size'
+    root, _ = adt.parse(adt_blob)
+    chosen = next(c for c in root.children if c.name == 'chosen')
+    chosen.props.append(('veux-gpu-zap', 0, data))
+    return adt.serialize(root)
+
+
 # Synthetic identity, not any real device's: iBoot fills these from the phone's syscfg on an
 # iPhone. XNU publishes serial-number as IOPlatformSerialNumber (IOPlatformExpert.cpp);
 # MobileGestalt reads it and the others for Settings > General > About. Model and region are
@@ -224,7 +259,7 @@ def adt_dram(adt_blob):
 
 
 def build(kernel_path, adt_path, cmdline, ramdisk_path=None, logo_path=None, gpufw_path=None,
-          serial=DEFAULT_SERIAL, flashlight=False):
+          serial=DEFAULT_SERIAL, flashlight=False, zapfw_path=None):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
@@ -242,6 +277,8 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, logo_path=None, gpu
         adt_blob = add_logo_to_adt(adt_blob, logo_path)
     if gpufw_path:
         adt_blob = add_gpu_sqe_to_adt(adt_blob, gpufw_path)
+    if zapfw_path:
+        adt_blob = add_gpu_zap_to_adt(adt_blob, zapfw_path)
     adt_blob = add_identity_to_adt(adt_blob, serial)
     if flashlight:
         adt_blob = add_flashlight_to_adt(adt_blob)
@@ -291,13 +328,15 @@ if __name__ == '__main__':
     ap.add_argument('--ramdisk', help='root image for md0 (boot with rd=md0)')
     ap.add_argument('--logo', help="Apple's boot logo (applelogo@3x~iphone.im4p from the IPSW), drawn at boot")
     ap.add_argument('--gpufw', help="the phone's a630_sqe.fw (vendor partition), for veuxgpu=4")
+    ap.add_argument('--zapfw', help="the phone's a615_zap.mdt (vendor partition; its .bNN files next to "
+                    "it): the GPU zap shader TrustZone loads, so the GPU leaves secure mode")
     ap.add_argument('--serial', default=DEFAULT_SERIAL,
                     help='serial number iOS shows in Settings > General > About (default %(default)s, synthetic)')
     ap.add_argument('--flashlight', action='store_true',
                     help="tell iOS the camera has a flash: Control Center's flashlight button (needs the "
                          "mediaserverd library to light it)")
     a = ap.parse_args()
-    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.logo, a.gpufw, a.serial, a.flashlight)
+    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.logo, a.gpufw, a.serial, a.flashlight, a.zapfw)
     open(a.out, 'wb').write(blob)
     for k, v in info.items():
         if k != 'segs':
