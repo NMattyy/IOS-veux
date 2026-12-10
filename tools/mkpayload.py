@@ -196,6 +196,25 @@ def add_identity_to_adt(adt_blob, serial):
     return adt.serialize(root)
 
 
+def add_flashlight_to_adt(adt_blob):
+    """Return the ADT with /product/camera flash = 1, as the iPhone X's own tree has it.
+    MobileGestalt's camera-flash comes from it, and Control Center shows its flashlight button
+    only with it. The light itself is the kernel's (sysctl kern.veux_torch)."""
+    root, _ = adt.parse(adt_blob)
+    product = next((c for c in root.children if c.name == 'product'), None)
+    if product is None:
+        print('warning: no /product node, no flashlight', file=sys.stderr)
+        return adt_blob
+    camera = next((c for c in product.children if c.name == 'camera'), None)
+    if camera is None:
+        camera = adt.Node()
+        camera.props.append(('name', 0, b'camera\0'))
+        product.children.append(camera)
+    if camera.prop('flash') is None:
+        camera.props.append(('flash', 0, struct.pack('<I', 1)))
+    return adt.serialize(root)
+
+
 def adt_dram(adt_blob):
     """Kernel-managed RAM <base, size> from the ADT's /chosen dram-base/dram-size."""
     root, _ = adt.parse(adt_blob)
@@ -205,7 +224,7 @@ def adt_dram(adt_blob):
 
 
 def build(kernel_path, adt_path, cmdline, ramdisk_path=None, logo_path=None, gpufw_path=None,
-          serial=DEFAULT_SERIAL):
+          serial=DEFAULT_SERIAL, flashlight=False):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
@@ -224,6 +243,8 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, logo_path=None, gpu
     if gpufw_path:
         adt_blob = add_gpu_sqe_to_adt(adt_blob, gpufw_path)
     adt_blob = add_identity_to_adt(adt_blob, serial)
+    if flashlight:
+        adt_blob = add_flashlight_to_adt(adt_blob)
     # The ADT decides where the kernel's RAM is (mkadt.py --highmem).
     PHYS_BASE, MEM_SIZE = adt_dram(adt_blob)
     pieces = [(s['vmaddr'], s['vmsize'], buf[s['fileoff']:s['fileoff'] + s['filesize']]) for s in segs]
@@ -272,8 +293,11 @@ if __name__ == '__main__':
     ap.add_argument('--gpufw', help="the phone's a630_sqe.fw (vendor partition), for veuxgpu=4")
     ap.add_argument('--serial', default=DEFAULT_SERIAL,
                     help='serial number iOS shows in Settings > General > About (default %(default)s, synthetic)')
+    ap.add_argument('--flashlight', action='store_true',
+                    help="tell iOS the camera has a flash: Control Center's flashlight button (needs the "
+                         "mediaserverd library to light it)")
     a = ap.parse_args()
-    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.logo, a.gpufw, a.serial)
+    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.logo, a.gpufw, a.serial, a.flashlight)
     open(a.out, 'wb').write(blob)
     for k, v in info.items():
         if k != 'segs':

@@ -1,0 +1,309 @@
+diff --git a/bsd/dev/veux_gauge.c b/bsd/dev/veux_gauge.c
+--- a/bsd/dev/veux_gauge.c
++++ b/bsd/dev/veux_gauge.c
+@@ -17,6 +17,7 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ int veux_gauge_init(void);
+ int veux_gauge_read(uint8_t cmd, uint16_t *out);
+ int veux_charger_read(uint8_t reg, uint8_t *out);
++int veux_charger_write(uint8_t reg, uint8_t val);
+ int veux_i2c_scan(uint32_t sda_pin, uint32_t scl_pin, uint8_t *found, unsigned max);
+ int veux_i2c_read(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint8_t *out);
+ int veux_i2c_write(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint8_t val);
+@@ -292,6 +293,46 @@ charger_read_unlocked(uint8_t reg, uint8_t *out)
+ 	return err;
+ }
+ 
++/* bq25890 register write (one byte), same bus handling as charger_read_unlocked. */
++static int
++charger_write_unlocked(uint8_t reg, uint8_t val)
++{
++	uint8_t dummy;
++	int err = charger_read_unlocked(reg, &dummy);	/* bus set up and checked once */
++	if (err) {
++		return err;
++	}
++	gauge_sda_pin = CHARGER_SDA;
++	gauge_scl_pin = CHARGER_SCL;
++	gauge_stuck = false;
++	start();
++	if (!wbyte((uint8_t)(CHARGER_ADDR << 1))) {
++		err = ENXIO;
++	} else if (!wbyte(reg) || !wbyte(val)) {
++		err = EIO;
++	}
++	stop();
++	if (gauge_stuck) {
++		err = ETIMEDOUT;
++		recover();
++	}
++	gauge_sda_pin = 0;
++	gauge_scl_pin = 1;
++	return err;
++}
++
++int
++veux_charger_write(uint8_t reg, uint8_t val)
++{
++	if (!gauge_lock) {
++		return ENXIO;
++	}
++	IOLockLock(gauge_lock);
++	int err = charger_write_unlocked(reg, val);
++	IOLockUnlock(gauge_lock);
++	return err;
++}
++
+ int
+ veux_gauge_read(uint8_t cmd, uint16_t *out)
+ {
+diff --git a/bsd/dev/veux_torch.c b/bsd/dev/veux_torch.c
+--- a/bsd/dev/veux_torch.c
++++ b/bsd/dev/veux_torch.c
+@@ -27,6 +27,11 @@
+  * Control Center does not show it. Brightness: boot-arg veuxtorchlevel (1..127, LM36011
+  * torch code, about 2.8 mA per step; default 0x30). The I/O supply (GPIO 134) stays on
+  * while the torch is on.
++ *
++ * For iOS: sysctl kern.veux_torch, writable by any process: 0 = off, 1..1000 = on at that
++ * share of the torch level (iOS's own scale for the flashlight is 0.0 to 1.0, so a user
++ * space part writes level * 1000), reading gives the current value. Control Center's
++ * flashlight reaches it through mediaserverd, which needs a library of ours there.
+  */
+ 
+ #if defined(ARM64_BOARD_CONFIG_VEUX)
+@@ -36,6 +41,8 @@
+ #include <kern/thread.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <sys/sysctl.h>
++#include <sys/errno.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+@@ -131,35 +138,72 @@ static bool torch_lit;
+ static uint32_t torch_vio_cfg, torch_vio_io;
+ void veux_torch_toggle(void);
+ 
+-void
+-veux_torch_toggle(void)
++static int torch_share;		/* last value set: 0 off, 1..1000 */
++
++/* share 0 = off; 1..1000 = on at share/1000 of the configured level (at least code 1). */
++static int
++veux_torch_set(int share)
+ {
+ 	if (!torch_map[0] || !torch_map[1]) {
+-		return;
++		return ENXIO;
+ 	}
+-	if (!torch_lit) {
+-		int level = 0x30;
+-		(void)PE_parse_boot_argn("veuxtorchlevel", &level, sizeof(level));
+-		if (level < 1 || level > 127) {
+-			level = 0x30;
++	if (share <= 0) {
++		if (torch_lit) {
++			int e = veux_i2c_write(41, 42, LM36011_ADDR, 0x01, 0x00);
++			torch_pin_restore(1, torch_vio_cfg, torch_vio_io);
++			torch_lit = false;
++			printf("VEUX TORCH: off (error %d)\n", e);
+ 		}
++		torch_share = 0;
++		return 0;
++	}
++	if (share > 1000) {
++		share = 1000;
++	}
++	int max = 0x30;
++	(void)PE_parse_boot_argn("veuxtorchlevel", &max, sizeof(max));
++	if (max < 1 || max > 127) {
++		max = 0x30;
++	}
++	int level = (max * share + 999) / 1000;
++	if (!torch_lit) {
+ 		torch_pin_high(1, &torch_vio_cfg, &torch_vio_io);
+ 		torch_sleep_ms(20);
+-		int e1 = veux_i2c_write(41, 42, LM36011_ADDR, 0x04, (uint8_t)level);
+-		int e2 = veux_i2c_write(41, 42, LM36011_ADDR, 0x01, 0x02);
+-		torch_lit = (e1 == 0 && e2 == 0);
+-		printf("VEUX TORCH: on, level %#x (errors %d %d)\n", level, e1, e2);
+-		if (!torch_lit) {
+-			torch_pin_restore(1, torch_vio_cfg, torch_vio_io);
+-		}
+-	} else {
+-		int e = veux_i2c_write(41, 42, LM36011_ADDR, 0x01, 0x00);
++	}
++	int e1 = veux_i2c_write(41, 42, LM36011_ADDR, 0x04, (uint8_t)level);
++	int e2 = torch_lit ? 0 : veux_i2c_write(41, 42, LM36011_ADDR, 0x01, 0x02);
++	bool was = torch_lit;
++	torch_lit = (e1 == 0 && e2 == 0) || was;
++	printf("VEUX TORCH: on, level %#x of %#x (errors %d %d)\n", level, max, e1, e2);
++	if (!torch_lit) {
+ 		torch_pin_restore(1, torch_vio_cfg, torch_vio_io);
+-		torch_lit = false;
+-		printf("VEUX TORCH: off (error %d)\n", e);
++		return EIO;
++	}
++	torch_share = share;
++	return 0;
++}
++
++void
++veux_torch_toggle(void)
++{
++	(void)veux_torch_set(torch_lit ? 0 : 1000);
++}
++
++static int
++veux_torch_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	int v = torch_lit ? torch_share : 0;
++	int changed = 0;
++	int error = sysctl_io_number(req, v, sizeof(v), &v, &changed);
++	if (error || !changed) {
++		return error;
+ 	}
++	return veux_torch_set(v);
+ }
+ 
++SYSCTL_PROC(_kern, OID_AUTO, veux_torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, veux_torch_sysctl, "I", "veux torch: 0 off, 1..1000 on at that share of veuxtorchlevel");
++
+ static void
+ veux_torch_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+diff --git a/iokit/Kernel/arm/VeuxBattery.cpp b/iokit/Kernel/arm/VeuxBattery.cpp
+--- a/iokit/Kernel/arm/VeuxBattery.cpp
++++ b/iokit/Kernel/arm/VeuxBattery.cpp
+@@ -23,6 +23,115 @@ extern "C" int veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ extern "C" int veux_gauge_init(void);
+ extern "C" int veux_gauge_read(uint8_t cmd, uint16_t *out);
+ extern "C" int veux_charger_read(uint8_t reg, uint8_t *out);
++extern "C" int veux_charger_write(uint8_t reg, uint8_t val);
++
++/*
++ * bq25890 charger (TI datasheet SLUSBZ7; Xiaomi's settings from the vendor DT, bq25890@6a:
++ * charge-voltage 4450 mV, charge-current 2000 mA, term-current 256 mA, auto D+/D-, ICO).
++ * Boot-arg veuxcharge: 0 = only REG0B for the charging state (as before); 1 (default) =
++ * also its ADC: input voltage and type, input limit, charge current, battery voltage, logged
++ * when they change; 2 = also Xiaomi's settings: VREG 4448 mV, ICHG 1984 mA, ITERM 256 mA,
++ * HVDCP and MaxCharge on (9 V from a Quick Charge adapter), every write read back. The
++ * charger's I2C watchdog (40 s) is kicked on every poll: if the kernel stops, the charger
++ * goes back to its power-on defaults by itself. With the battery at 45 C or more charging
++ * is turned off, and on again under 42 C.
++ */
++static int veux_charge_mode = 1;
++static bool veux_charge_set;
++static bool veux_charge_hot;
++
++static int
++charger_rmw(uint8_t reg, uint8_t mask, uint8_t val)
++{
++	uint8_t v;
++	int e = veux_charger_read(reg, &v);
++	if (e) {
++		return e;
++	}
++	uint8_t n = (uint8_t)((v & ~mask) | (val & mask));
++	if (n != v && (e = veux_charger_write(reg, n)) != 0) {
++		return e;
++	}
++	uint8_t back;
++	if ((e = veux_charger_read(reg, &back)) != 0) {
++		return e;
++	}
++	/* REG03 bit 6 (WD_RST) and REG02 bit 7 (CONV_START) clear themselves. */
++	uint8_t selfclear = reg == 3 ? 0x40u : reg == 2 ? 0x80u : 0u;
++	return ((back ^ n) & mask & ~selfclear) ? EIO : 0;
++}
++
++static void
++charger_manage(int batt_dc)
++{
++	if (veux_charge_mode < 1) {
++		return;
++	}
++	static bool adc_on;
++	if (!adc_on) {
++		/* REG02: CONV_RATE (bit 6) continuous ADC conversions */
++		adc_on = charger_rmw(0x02, 0x40u, 0x40u) == 0;
++		uint8_t r[0x15];
++		for (unsigned i = 0; i < sizeof(r); i++) {
++			if (veux_charger_read((uint8_t)i, &r[i])) {
++				r[i] = 0xee;
++			}
++		}
++		IOLog("VEUX CHARGER: regs 00-14: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x "
++		    "%02x %02x %02x %02x %02x (adc %s, mode %d)\n", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9],
++		    r[10], r[11], r[12], r[13], r[14], r[15], r[16], r[17], r[18], r[19], r[20], adc_on ? "on" : "FAILED",
++		    veux_charge_mode);
++	}
++	if (veux_charge_mode >= 2) {
++		if (!veux_charge_set) {
++			int e = 0, n = 0;
++			/* REG06 VREG 7:2: 3840 + 16n mV, 38 -> 4448 */
++			if (charger_rmw(0x06, 0xfcu, (uint8_t)(38u << 2))) { e |= 1; } n++;
++			/* REG04 ICHG 6:0: 64n mA, 31 -> 1984 */
++			if (charger_rmw(0x04, 0x7fu, 31u)) { e |= 2; } n++;
++			/* REG05 ITERM 3:0: 64 + 64n mA, 3 -> 256 */
++			if (charger_rmw(0x05, 0x0fu, 3u)) { e |= 4; } n++;
++			/* REG02: ICO_EN (4), HVDCP_EN (3), MAXC_EN (2), AUTO_DPDM_EN (0) */
++			if (charger_rmw(0x02, 0x1du, 0x1du)) { e |= 8; } n++;
++			veux_charge_set = (e == 0);
++			IOLog("VEUX CHARGER: Xiaomi settings %s (errors %#x)\n", e ? "NOT all taken" : "set: 4448 mV, 1984 mA, "
++			    "term 256 mA, HVDCP/MaxCharge on", e);
++			(void)n;
++		}
++		/* REG03 WD_RST (bit 6): kick the 40 s watchdog. If it ever fires, the charger is back on
++		 * its defaults: set ours again. */
++		(void)charger_rmw(0x03, 0x40u, 0x40u);
++		uint8_t f;
++		if (veux_charger_read(0x0c, &f) == 0 && (f & 0x80u)) {	/* REG0C WATCHDOG_FAULT */
++			IOLog("VEUX CHARGER: watchdog fault: settings again\n");
++			veux_charge_set = false;
++		}
++	}
++	/* Hot battery: charge off at 45.0 C, on again under 42.0 C (REG03 CHG_CONFIG, bit 4). */
++	if (batt_dc >= 450 && !veux_charge_hot) {
++		veux_charge_hot = charger_rmw(0x03, 0x10u, 0) == 0;
++		IOLog("VEUX CHARGER: battery %d.%d C: charging off%s\n", batt_dc / 10, batt_dc % 10,
++		    veux_charge_hot ? "" : " FAILED");
++	} else if (batt_dc < 420 && veux_charge_hot) {
++		veux_charge_hot = !(charger_rmw(0x03, 0x10u, 0x10u) == 0);
++		IOLog("VEUX CHARGER: battery %d.%d C: charging on again\n", batt_dc / 10, batt_dc % 10);
++	}
++	/* ADC: REG11 VBUS_GD(7) VBUSV 6:0 (2600 + 100n mV), REG12 ICHGR 6:0 (50n mA), REG0E VBAT 6:0
++	 * (2304 + 20n mV), REG13 IDPM_LIM 5:0 (100 + 50n mA), REG0B VBUS_STAT 7:5. Logged on change. */
++	uint8_t vb, ic, bv, lim, st;
++	if (veux_charger_read(0x11, &vb) || veux_charger_read(0x12, &ic) || veux_charger_read(0x0e, &bv) ||
++	    veux_charger_read(0x13, &lim) || veux_charger_read(0x0b, &st)) {
++		return;
++	}
++	static uint32_t last = 0xffffffffu;
++	unsigned vbus = (vb & 0x80u) ? 2600u + 100u * (vb & 0x7fu) : 0u;
++	uint32_t key = ((uint32_t)(st >> 5) << 24) | ((vbus / 500u) << 16) | (((ic & 0x7fu) / 4u) << 8) | (lim & 0x3fu);
++	if (key != last) {
++		last = key;
++		IOLog("VEUX CHARGER: input %u mV (type %u), limit %u mA, charge %u mA, battery %u mV, state %u\n", vbus,
++		    st >> 5, 100u + 50u * (lim & 0x3fu), 50u * (ic & 0x7fu), 2304u + 20u * (bv & 0x7fu), (st >> 3) & 3u);
++	}
++}
+ 
+ class VeuxBattery : public IOPMPowerSource {
+ 	OSDeclareDefaultStructors(VeuxBattery);
+@@ -272,6 +381,7 @@ VeuxBattery::pollGauge(void)
+ 	}
+ 	/* 0.1 K -> centidegrees C */
+ 	fTemperature = temperature > 2731 ? (UInt32)(temperature - 2731u) * 10u : 0u;
++	charger_manage((int)temperature - 2731);
+ 	publish(soc, mv, ma, external, external, charging, full, true, true);
+ 	return true;
+ }
+@@ -345,6 +455,7 @@ VeuxBattery::start(IOService *provider)
+ 	}
+ 	int real = 2;
+ 	(void)PE_parse_boot_argn("veuxbattery", &real, sizeof(real));
++	(void)PE_parse_boot_argn("veuxcharge", &veux_charge_mode, sizeof(veux_charge_mode));
+ 	/* Poll period: boot-arg veuxbattery_secs, default 1 (user: as fast as possible). One
+ 	 * poll is about 10 ms of software I2C; iOS is only notified when a value changes. */
+ 	uint32_t secs = 1;
