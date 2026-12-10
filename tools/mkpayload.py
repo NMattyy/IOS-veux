@@ -205,6 +205,17 @@ def add_gpu_zap_to_adt(adt_blob, mdt_path):
     return adt.serialize(root)
 
 
+def add_adsp_fw_to_adt(adt_blob, mdt_path):
+    """Return the ADT with /chosen veux-adsp-fw = the ADSP firmware (image/adsp.mdt/.bNN from the
+    phone's own modem partition, joined; never committed). veuxadsp=1 has TrustZone start it."""
+    data = join_mdt(mdt_path)
+    assert len(data) <= 64 * 1024 * 1024, 'unexpected ADSP firmware size'
+    root, _ = adt.parse(adt_blob)
+    chosen = next(c for c in root.children if c.name == 'chosen')
+    chosen.props.append(('veux-adsp-fw', 0, data))
+    return adt.serialize(root)
+
+
 # Synthetic identity, not any real device's: iBoot fills these from the phone's syscfg on an
 # iPhone. XNU publishes serial-number as IOPlatformSerialNumber (IOPlatformExpert.cpp);
 # MobileGestalt reads it and the others for Settings > General > About. Model and region are
@@ -259,7 +270,7 @@ def adt_dram(adt_blob):
 
 
 def build(kernel_path, adt_path, cmdline, ramdisk_path=None, logo_path=None, gpufw_path=None,
-          serial=DEFAULT_SERIAL, flashlight=False, zapfw_path=None):
+          serial=DEFAULT_SERIAL, flashlight=False, zapfw_path=None, adspfw_path=None):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
@@ -279,6 +290,8 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, logo_path=None, gpu
         adt_blob = add_gpu_sqe_to_adt(adt_blob, gpufw_path)
     if zapfw_path:
         adt_blob = add_gpu_zap_to_adt(adt_blob, zapfw_path)
+    if adspfw_path:
+        adt_blob = add_adsp_fw_to_adt(adt_blob, adspfw_path)
     adt_blob = add_identity_to_adt(adt_blob, serial)
     if flashlight:
         adt_blob = add_flashlight_to_adt(adt_blob)
@@ -330,13 +343,15 @@ if __name__ == '__main__':
     ap.add_argument('--gpufw', help="the phone's a630_sqe.fw (vendor partition), for veuxgpu=4")
     ap.add_argument('--zapfw', help="the phone's a615_zap.mdt (vendor partition; its .bNN files next to "
                     "it): the GPU zap shader TrustZone loads, so the GPU leaves secure mode")
+    ap.add_argument('--adspfw', help="the phone's image/adsp.mdt (modem partition; its .bNN files next to "
+                    "it): the ADSP firmware TrustZone starts with veuxadsp=1")
     ap.add_argument('--serial', default=DEFAULT_SERIAL,
                     help='serial number iOS shows in Settings > General > About (default %(default)s, synthetic)')
     ap.add_argument('--flashlight', action='store_true',
                     help="tell iOS the camera has a flash: Control Center's flashlight button (needs the "
                          "mediaserverd library to light it)")
     a = ap.parse_args()
-    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.logo, a.gpufw, a.serial, a.flashlight, a.zapfw)
+    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.logo, a.gpufw, a.serial, a.flashlight, a.zapfw, a.adspfw)
     open(a.out, 'wb').write(blob)
     for k, v in info.items():
         if k != 'segs':
