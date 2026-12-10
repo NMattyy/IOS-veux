@@ -53,8 +53,14 @@ the phone, one stage at a time (`ufslogsecs=1`):
   CP stayed busy and never read its first packet.
 - 10/12/2026, step 9: with the rest of Linux's init before the CP (QoS, UCHE, CP ROQ thresholds, CP_MEM_POOL_SIZE
   128 and others) the CP read and ran its first command, CP_ME_INIT, within 20 ms (read pointer = write pointer = 9)
-  and went idle, with no SMMU or CP fault. **The GPU runs commands.** Next (step 10, built): a CP_MEM_WRITE, to see
-  the GPU write memory. Still in trusted mode.
+  and went idle, with no SMMU or CP fault. **The GPU runs commands.**
+- 10/12/2026, step 10: a CP_MEM_WRITE of 0xc0ffee01 into the ring page: the CP took it (read pointer 13) and the
+  CPU read the word back from memory. **The GPU writes memory.** Still in trusted mode and on the 19.2 MHz crystal:
+  the GPU clock (its PLL), a memory bandwidth vote, the zap shader and interrupts come before any drawing.
+
+**Serial number.** `mkpayload.py` now puts a made-up serial (`VEUX00000000`) and an iPhone X's model number, region
+and regulatory model into the device tree. With it Settings > General > About opens and shows them, but takes a very
+long time to open (cause not known yet).
 
 iOS would still need a Metal driver for the GPU to draw.
 
