@@ -21,11 +21,11 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 | Display | Works; Auto-brightness doesn't |
 | Touch (Goodix GT9896) | Works |
 | Buttons (Power, Volume up, Volume down) | Work |
-| Wi-Fi, Bluetooth, Modem | Not working |
+| Wi-Fi, Bluetooth, Modem | Not working (In progress) |
 | Battery level, Charging | Battery level and charger state work; normal charging works, fast charging doesn't |
 | Camera | Not working |
 | Sound, Mic | Not working |
-| Haptics, sensors | Not working |
+| Haptics, sensors | Not working (In progress) |
 | Temperatures | Work |
 | Date and time | Work |
 | Torch | Works: press Volume up + Volume down together to turn it on or off (iOS has no torch button here) |
