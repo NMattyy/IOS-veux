@@ -239,3 +239,18 @@ reset on GPIO21, interrupt on GPIO22, power rails on GPIO51 and GPIO44.
   'sleepstate_see' = 0. The ADSP is up without the RPM proxy votes.
 - The kernel's IO mapping space was 8 MiB (io_submap): mapping the 2 MiB SMEM panicked
   ("kmem_alloc ... 2097152 ... failed with 3"); 256 MiB on veux (0054).
+- GLINK with the ADSP (0057, k30): VERSION features 0x7 (agreed 0x1); the ADSP opens IPCRTR, glink_ssr,
+  fastrpcglink-apps-dsp, LOOPBACK_CTL_LPASS, apr_audio_svc; QRTR v1 HELLO from node 5; 11 services, among
+  them 0x190 (sensors, port 0xe), 0x42 (servreg-notif), 0x2b (ssctl), 0x33, 0x18, 0xf, 0x301, 0x1004.
+- Sensors QMI (0058, k31): the "accel" SUID request was refused with QMI error 19 (argument too long): the
+  protobuf TLV needs its own 16-bit count (fixed in 0059).
+- Auto-lock: with Auto-Lock 1 minute the screen never dims. backboardd sends no dimming key to the backlight
+  and no display-off selector to the framebuffer while idle (0056, k30): iOS's idle timer never fires; the
+  display drivers are not the cause. Needs a look from userland (assertions, idle timer).
+- Modem firmware: modem_a is FAT16 (4096-byte sectors, 16 KiB clusters); /image/modem.mdt + modem.b00-b34
+  (95 MB), segments 0x8b800000-0x9b800000 = the mpss_wlan region; wlanmdsp.mbn, bdwlan.102/.104 there too.
+- RPM: ios-spes uses its message RAM FIFOs at 0x200 (to RPM) and 0x900 (from RPM), 0x6f8 bytes each: below
+  0x1000, the part that reads fine here. 0060 uses them without the table at 0x6f00.
+- GPU plan: ios-spes draws the iOS interface on its A610 with HackiOS's RedwoodGPU service (Linux msm DRM
+  requests as IOUserClient selectors), Mesa 25 freedreno through redwood-drm, and the EAGL bridge. The A619
+  is the same a6xx family: port RedwoodGPU onto veux_gpu.c, cross-build that userland on Linux with the SDK.
