@@ -229,3 +229,7 @@ reset on GPIO21, interrupt on GPIO22, power rails on GPIO51 and GPIO44.
 6. **The long first boot.** Symbolicated stack samples showed SpringBoard waiting for `lsd` to rebuild the
    LaunchServices database. Left alone for ~25 minutes, the boot reached the **lock screen**. Later boots on the same
    root get there without the wait.
+- RPM message RAM (0x045f0000): the GPU (CP_MEM_TO_MEM, SMMU stream in bypass) reads offsets 0x0 and 0xffc
+  like the CPU, and its read at 0x1000 is followed, some 30-60 s later, by the phone switching itself off,
+  as the CPU's reads did: the RAM above the first 4 KiB is closed to both bus masters (access control on
+  the RAM, not the CPU's path). Android's glink-rpm reads it, so something opens it that we do not do yet.
