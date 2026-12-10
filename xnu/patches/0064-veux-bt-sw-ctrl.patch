@@ -1,0 +1,26 @@
+diff --git a/bsd/dev/veux_bt.c b/bsd/dev/veux_bt.c
+--- a/bsd/dev/veux_bt.c
++++ b/bsd/dev/veux_bt.c
+@@ -602,9 +602,11 @@ bt_thread(void *arg, wait_result_t result)
+ 	bt_trace = false;
+ 	bt_step("power pulses");
+ 
+-	printf("VEUX BT: cts=%u rts=%u\n",
++	/* SW_CTRL (vendor DT qcom,bt-sw-ctrl-gpio = gpio69): the WCN3990 drives it high once its
++	 * supplies are up and it has booted; low all along means the chip has no power. */
++	printf("VEUX BT: cts=%u rts=%u sw_ctrl=%u (cfg %#x)\n",
+ 	    (bt_rd(st.gpio, BT_GPIO_CTS * 0x1000u + 4u) & 1u),
+-	    (bt_rd(st.gpio, BT_GPIO_RTS * 0x1000u + 4u) & 1u));
++	    (bt_rd(st.gpio, BT_GPIO_RTS * 0x1000u + 4u) & 1u), (bt_rd(st.gpio, 69u * 0x1000u + 4u) & 1u), bt_rd(st.gpio, 69u * 0x1000u));
+ 
+ 	/* QCN3990: 2400 baud, off pulse; 115200 baud, on pulse; resync RX. */
+ 	bt_set_baud(2400);
+@@ -619,6 +621,8 @@ bt_thread(void *arg, wait_result_t result)
+ 		goto out;
+ 	}
+ 	bt_wait(100);
++	printf("VEUX BT: after pulses: sw_ctrl=%u cts=%u\n", (bt_rd(st.gpio, 69u * 0x1000u + 4u) & 1u),
++	    (bt_rd(st.gpio, BT_GPIO_CTS * 0x1000u + 4u) & 1u));
+ 
+ 	bt_step("rx start");
+ 	bt_start_rx();
