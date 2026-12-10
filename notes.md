@@ -4,7 +4,27 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
-## 10/12/2026: GPU page tables and vibration (not tested yet)
+## 10/12/2026: vibration felt, Bluetooth answers, GPU page tables
+
+Seen on the phone (k37): the AW8624 motor buzzes at boot (`veuxvib=1`) and the Bluetooth chip powers on and
+answers its version request (`veuxrpmbt=1`). The GPU's page tables turn on without freezing (`veuxgpummu=1`) but
+the GPU could not yet fetch through them (fix 0068, on the phone as k38, log not read yet).
+
+Built, not yet on the phone (for the next test day):
+- iOS haptics. The iPhone X plays its vibrations as waveforms on an audio device, "Actuator" (its Taptic
+  Engine), when the device tree's `/product/haptics` says closed-loop. Three parts: xnu 0069 (`/dev/veux-haptic`:
+  16-bit samples at 48 kHz in, the motor on while the waveform is loud, at most 1.5 s at a time),
+  `tools/mkadt.py` (`/product/haptics`: closed-loop, supports-3rd-party-haptics), and
+  `userland/veuxaudio` (VeuxAudio.driver, a CoreAudio HAL plug-in with "Speaker", "Hawking" and "Actuator";
+  root built with `AUDIO=1`, which also leaves VirtualAudio on). Needs a new root image (userdata flash).
+  After hakios-malmo's iOS 16.5 port (pixelpixys/hakios-malmo, branch backup/pre-common-2026-11-24), which did
+  the same for an AW86927; our files are written anew. To test: long-press a Home Screen icon (a haptic tap),
+  then look for "veuxaudio:" and "VEUX VIB: play" in the log.
+- Bluetooth: the chip's version reply (soc 0x40020150, rom 0x201) and the files on the phone's `bluetooth`
+  partition (`apbtfw10.tlv`, `apnv10.bin`; also `crbtfw*`) point to the firmware to download next (EDL TLV
+  segments over the UART), not written yet.
+
+Test history:
 
 - 0062 (veuxgpummu=1): stage-1 tables in the GPU's context bank. 1 GiB identity blocks for
   0x0_8000_0000-0x3_ffff_ffff keep the bypass addresses; 4 KiB pages from GPU address
