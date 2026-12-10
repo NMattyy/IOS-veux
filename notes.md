@@ -60,7 +60,14 @@ the phone, one stage at a time (`ufslogsecs=1`):
 
 **Serial number.** `mkpayload.py` now puts a made-up serial (`VEUX00000000`) and an iPhone X's model number, region
 and regulatory model into the device tree. With it Settings > General > About opens and shows them, but takes a very
-long time to open (cause not known yet).
+long time to open. Two causes found so far:
+- `assetsd` (the Photos library) aborted on every start: tccd could not issue it its Photos sandbox extension
+  because our Sandbox policy refused to issue extensions. Patch 0038 issues the placeholder token `invalid`, which
+  Apple's own library accepts; with it `assetsd` builds its database and no longer aborts (seen on the phone).
+- About still waits: its main thread reads the Wi-Fi MAC address, and SystemConfiguration first waits for IOKit to
+  be quiet (`wait_for_IOKit_to_quiesce`). Some service of ours probably stays busy; patch 0042 logs which.
+- Settings also crashed once in Core Image, which tries to create an OpenGL ES context (no GPU driver) to draw
+  icons.
 
 iOS would still need a Metal driver for the GPU to draw.
 
