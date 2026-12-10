@@ -4,6 +4,26 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 10/12/2026: GPU page tables and vibration (not tested yet)
+
+- 0062 (veuxgpummu=1): stage-1 tables in the GPU's context bank. 1 GiB identity blocks for
+  0x0_8000_0000-0x3_ffff_ffff keep the bypass addresses; 4 KiB pages from GPU address
+  0x40_0000_0000 for programs' buffers (veux_gpu_map/unmap). Test: CP_MEM_WRITE to a page only
+  the tables know ("mmu test ... TRANSLATED").
+- 0063 (veuxvib=1): AW8624 vibration motor, i2c bit-banged on gpio0 SDA / gpio1 SCL, address 0x5a,
+  reset gpio2. Chip id 0x24, then one 300 ms buzz in continuous mode with the vendor DT parameters
+  (f0 0x802, drive level 0x6a). Written from the register map, not from the GPL driver's code.
+- k34 (0061): every RPM vote for the BT supplies and both RF clocks acked ("msg#"), but the WCN3990
+  still sent no byte after the power pulses. 0064 logs SW_CTRL (gpio69) to tell no power from UART.
+- k35 (0062+0063, veuxgpummu=1 veuxvib=1): SoC froze ~20 s after boot, last log line "stage 2 smmu
+  bypass write" (log flushed once a second, so the freezing step is unknown); the vibration (25 s)
+  never ran. 0065: each translation step logs and waits 1.5 s.
+- k36 (10/12/2026): froze ~12 s after the kernel started, before any "VEUX VIB" line: the
+  vibration driver wrote TLMM pin registers at 0x400000 + n*0x1000, but on Blair the pins start at
+  0x500000 (DT resource 0x400000 + REG_BASE 0x100000, as touch and gauge already use). The
+  Bluetooth driver had the same wrong base: its UART pins (61-64) were never muxed, which may be
+  why the WCN3990 never answered. 0067 fixes both.
+
 ## Wi-Fi, Bluetooth, GPS, motion sensors: what they hang on (research, 10/12/2026)
 
 Read from the phone's own vendor image (local, never committed) and device tree:
@@ -254,23 +274,3 @@ reset on GPIO21, interrupt on GPIO22, power rails on GPIO51 and GPIO44.
 - GPU plan: ios-spes draws the iOS interface on its A610 with HackiOS's RedwoodGPU service (Linux msm DRM
   requests as IOUserClient selectors), Mesa 25 freedreno through redwood-drm, and the EAGL bridge. The A619
   is the same a6xx family: port RedwoodGPU onto veux_gpu.c, cross-build that userland on Linux with the SDK.
-
-## 10/12/2026: GPU page tables and vibration (not tested yet)
-
-- 0062 (veuxgpummu=1): stage-1 tables in the GPU's context bank. 1 GiB identity blocks for
-  0x0_8000_0000-0x3_ffff_ffff keep the bypass addresses; 4 KiB pages from GPU address
-  0x40_0000_0000 for programs' buffers (veux_gpu_map/unmap). Test: CP_MEM_WRITE to a page only
-  the tables know ("mmu test ... TRANSLATED").
-- 0063 (veuxvib=1): AW8624 vibration motor, i2c bit-banged on gpio0 SDA / gpio1 SCL, address 0x5a,
-  reset gpio2. Chip id 0x24, then one 300 ms buzz in continuous mode with the vendor DT parameters
-  (f0 0x802, drive level 0x6a). Written from the register map, not from the GPL driver's code.
-- k34 (0061): every RPM vote for the BT supplies and both RF clocks acked ("msg#"), but the WCN3990
-  still sent no byte after the power pulses. 0064 logs SW_CTRL (gpio69) to tell no power from UART.
-- k35 (0062+0063, veuxgpummu=1 veuxvib=1): SoC froze ~20 s after boot, last log line "stage 2 smmu
-  bypass write" (log flushed once a second, so the freezing step is unknown); the vibration (25 s)
-  never ran. 0065: each translation step logs and waits 1.5 s.
-- k36 (10/12/2026): froze ~12 s after the kernel started, before any "VEUX VIB" line: the
-  vibration driver wrote TLMM pin registers at 0x400000 + n*0x1000, but on Blair the pins start at
-  0x500000 (DT resource 0x400000 + REG_BASE 0x100000, as touch and gauge already use). The
-  Bluetooth driver had the same wrong base: its UART pins (61-64) were never muxed, which may be
-  why the WCN3990 never answered. 0067 fixes both.
