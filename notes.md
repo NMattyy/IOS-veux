@@ -264,3 +264,8 @@ reset on GPIO21, interrupt on GPIO22, power rails on GPIO51 and GPIO44.
 - 0063 (veuxvib=1): AW8624 vibration motor, i2c bit-banged on gpio0 SDA / gpio1 SCL, address 0x5a,
   reset gpio2. Chip id 0x24, then one 300 ms buzz in continuous mode with the vendor DT parameters
   (f0 0x802, drive level 0x6a). Written from the register map, not from the GPL driver's code.
+- k34 (0061): every RPM vote for the BT supplies and both RF clocks acked ("msg#"), but the WCN3990
+  still sent no byte after the power pulses. 0064 logs SW_CTRL (gpio69) to tell no power from UART.
+- k35 (0062+0063, veuxgpummu=1 veuxvib=1): SoC froze ~20 s after boot, last log line "stage 2 smmu
+  bypass write" (log flushed once a second, so the freezing step is unknown); the vibration (25 s)
+  never ran. 0065: each translation step logs and waits 1.5 s.
