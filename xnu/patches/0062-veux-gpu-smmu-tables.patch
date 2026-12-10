@@ -1,0 +1,193 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -309,6 +309,168 @@ static void gpu_clk_try(vm_offset_t gpu, uint32_t *rb, uint64_t rb_pa);
+ static vm_offset_t gpu_cb_va;	/* the SMMU context bank the GPU's stream 0 goes through */
+ static vm_offset_t gpu_smmu;	/* the GPU SMMU's global registers */
+ static void gpu_cp_dump(vm_offset_t gpu, const char *when);
++
++/*
++ * Step 13 (boot-arg veuxgpummu=1): translation in the GPU's context bank, the first piece of what
++ * programs' buffers need (Mesa and HakiOS's Arcturus hand the GPU many scattered buffers; an
++ * IOSurface is not contiguous). AArch64 stage-1 tables, 4 KiB granule, 39-bit addresses (T0SZ 25,
++ * walk from level 1), table walks non-cacheable (the tables are pushed out of the cache after every
++ * change), memory attribute 0 = Normal non-cacheable (MAIR 0x44):
++ *   - identity 1 GiB blocks for 0x0_8000_0000-0x3_ffff_ffff (RAM and the reserved regions), so
++ *     everything that works with the SMMU in bypass keeps its addresses (GPU address = physical);
++ *   - 4 KiB pages from GPU address 0x40_0000_0000 (level 1 entry 256 -> one level 2 table ->
++ *     level 3 tables made on demand) for programs' buffers: veux_gpu_map().
++ * Context bank registers as Linux arm-smmu: SCTLR 0x0 (M|TRE|AFE|CFRE|CFIE), TCR2 0x10 (PASize
++ * 40 bits), TTBR0 0x20, TCR 0x30, MAIR0 0x38, FSR 0x58, FAR 0x60, TLBIALL 0x618, TLBSYNC 0x7f0,
++ * TLBSTATUS 0x7f4. A first test (after the ring's) writes through a 4 KiB page mapped only there.
++ */
++#define GMMU_USER_VA	0x4000000000ull
++#define GMMU_L3_MAX	64			/* 64 level 3 tables: 128 MiB of 4 KiB pages for now */
++static struct {
++	bool on;
++	uint64_t *l1, *l2, *l3[GMMU_L3_MAX];
++	uint64_t l1_pa, l2_pa, l3_pa[GMMU_L3_MAX];
++	vm_offset_t cb;
++} gmmu;
++
++static void
++gmmu_tlb_sync(void)
++{
++	gpu_wr(gmmu.cb, 0x618, 0);			/* TLBIALL */
++	gpu_wr(gmmu.cb, 0x7f0, 0);			/* TLBSYNC */
++	for (int i = 0; i < 100000 && (gpu_rd(gmmu.cb, 0x7f4) & 1u); i++) {
++		IODelay(1);
++	}
++}
++
++static bool
++gpu_mmu_enable(vm_offset_t cb)
++{
++	gmmu.cb = cb;
++	gmmu.l1 = (uint64_t *)gpu_contig(0x1000, &gmmu.l1_pa);
++	gmmu.l2 = (uint64_t *)gpu_contig(0x1000, &gmmu.l2_pa);
++	if (!gmmu.l1 || !gmmu.l2) {
++		printf("VEUX GPU: mmu: no memory for tables\n");
++		return false;
++	}
++	bzero(gmmu.l1, 0x1000);
++	bzero(gmmu.l2, 0x1000);
++	/* Block: AF (10), SH outer (2 << 8), AP[1:0] = 01 RW at any level (1 << 6), AttrIndx 0, type 01. */
++	for (uint64_t gb = 2; gb < 16; gb++) {
++		gmmu.l1[gb] = (gb << 30) | (1ull << 10) | (2ull << 8) | (1ull << 6) | 1ull;
++	}
++	gmmu.l1[GMMU_USER_VA >> 30] = gmmu.l2_pa | 3ull;	/* table */
++	flush_dcache((vm_offset_t)gmmu.l1, 0x1000, 0);
++	flush_dcache((vm_offset_t)gmmu.l2, 0x1000, 0);
++	__asm__ volatile("dsb sy" ::: "memory");
++	gpu_wr(cb, 0x0, 0);					/* SCTLR: off while programming */
++	gpu_wr(cb, 0x38, 0x44u);				/* MAIR0: attr0 Normal NC */
++	gpu_wr(cb, 0x3c, 0);
++	gpu_wr(cb, 0x10, 2u);					/* TCR2: PASize 40 bits */
++	gpu_wr(cb, 0x30, 25u | (1u << 23));			/* TCR: T0SZ 25, 4K, walks NC, EPD1 */
++	gpu_wr(cb, 0x20, (uint32_t)gmmu.l1_pa);			/* TTBR0, ASID 0 */
++	gpu_wr(cb, 0x24, (uint32_t)(gmmu.l1_pa >> 32));
++	gpu_wr(cb, 0x58, gpu_rd(cb, 0x58));			/* FSR: clear */
++	gmmu_tlb_sync();
++	gpu_wr(cb, 0x0, 0x67u);					/* SCTLR: M TRE AFE CFRE CFIE */
++	__asm__ volatile("dsb sy" ::: "memory");
++	uint32_t sctlr = gpu_rd(cb, 0x0), tcr = gpu_rd(cb, 0x30), lo = gpu_rd(cb, 0x20), hi = gpu_rd(cb, 0x24);
++	printf("VEUX GPU: mmu: SCTLR=%#x TCR=%#x TCR2=%#x MAIR0=%#x TTBR0=%#x%08x (tables at %#llx) FSR=%#x\n", sctlr, tcr,
++	    gpu_rd(cb, 0x10), gpu_rd(cb, 0x38), hi, lo, (unsigned long long)gmmu.l1_pa, gpu_rd(cb, 0x58));
++	if (!(sctlr & 1u) || ((uint64_t)hi << 32 | lo) != gmmu.l1_pa) {
++		printf("VEUX GPU: mmu: registers not taken; back to bypass\n");
++		gpu_wr(cb, 0x0, 0);
++		return false;
++	}
++	gmmu.on = true;
++	return true;
++}
++
++bool veux_gpu_map(uint64_t va, uint64_t pa, uint64_t size, bool read_only);
++uint32_t veux_gpu_submit(const uint64_t *addr, const uint32_t *words, uint32_t count);
++bool veux_gpu_wait(uint32_t seq, unsigned ms);
++bool veux_gpu_unmap(uint64_t va, uint64_t size);
++
++/* Map size bytes (4 KiB pages) at GPU address va, in the programs' range, to physical pa. */
++bool
++veux_gpu_map(uint64_t va, uint64_t pa, uint64_t size, bool read_only)
++{
++	if (!gmmu.on || (va & 0xfffu) || (pa & 0xfffu) || va < GMMU_USER_VA ||
++	    va + size > GMMU_USER_VA + (uint64_t)GMMU_L3_MAX * (2ull << 20)) {
++		return false;
++	}
++	for (uint64_t o = 0; o < size; o += 0x1000) {
++		uint64_t off = va + o - GMMU_USER_VA;
++		unsigned i2 = (unsigned)(off >> 21), i3 = (unsigned)((off >> 12) & 511u);
++		if (!gmmu.l3[i2]) {
++			gmmu.l3[i2] = (uint64_t *)gpu_contig(0x1000, &gmmu.l3_pa[i2]);
++			if (!gmmu.l3[i2]) {
++				return false;
++			}
++			bzero(gmmu.l3[i2], 0x1000);
++			flush_dcache((vm_offset_t)gmmu.l3[i2], 0x1000, 0);
++			gmmu.l2[i2] = gmmu.l3_pa[i2] | 3ull;
++			flush_dcache((vm_offset_t)&gmmu.l2[i2], 8, 0);
++		}
++		/* Page: AF, SH outer, AP 01 (RW) or 11 (RO), AttrIndx 0, type 11. */
++		gmmu.l3[i2][i3] = (pa + o) | (1ull << 10) | (2ull << 8) | ((read_only ? 3ull : 1ull) << 6) | 3ull;
++		flush_dcache((vm_offset_t)&gmmu.l3[i2][i3], 8, 0);
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	gmmu_tlb_sync();
++	return true;
++}
++
++bool
++veux_gpu_unmap(uint64_t va, uint64_t size)
++{
++	if (!gmmu.on || va < GMMU_USER_VA) {
++		return false;
++	}
++	for (uint64_t o = 0; o < size; o += 0x1000) {
++		uint64_t off = va + o - GMMU_USER_VA;
++		unsigned i2 = (unsigned)(off >> 21), i3 = (unsigned)((off >> 12) & 511u);
++		if (i2 < GMMU_L3_MAX && gmmu.l3[i2]) {
++			gmmu.l3[i2][i3] = 0;
++			flush_dcache((vm_offset_t)&gmmu.l3[i2][i3], 8, 0);
++		}
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	gmmu_tlb_sync();
++	return true;
++}
++
++/* The test: a page that only the tables know, written by the GPU through GMMU_USER_VA + 0x5000. */
++static void
++gpu_mmu_test(void)
++{
++	uint64_t ppa, ibpa;
++	uint32_t *page = (uint32_t *)gpu_contig(0x1000, &ppa);
++	uint32_t *ib = (uint32_t *)gpu_contig(0x1000, &ibpa);
++	if (!page || !ib) {
++		return;
++	}
++	bzero(page, 0x1000);
++	flush_dcache((vm_offset_t)page, 0x1000, 0);
++	uint64_t va = GMMU_USER_VA + 0x5000;
++	bool mapped = veux_gpu_map(va, ppa, 0x1000, false);
++	ib[0] = gpu_pkt7(0x3d, 3);		/* CP_MEM_WRITE */
++	ib[1] = (uint32_t)(va + 0x40);
++	ib[2] = (uint32_t)((va + 0x40) >> 32);
++	ib[3] = 0xc0ffee05u;
++	flush_dcache((vm_offset_t)ib, 0x1000, 0);
++	uint64_t a = ibpa;
++	uint32_t n = 4;
++	uint32_t seq = mapped ? veux_gpu_submit(&a, &n, 1) : 0;
++	bool ok = seq && veux_gpu_wait(seq, 100);
++	flush_dcache((vm_offset_t)page, 0x1000, 0);
++	uint32_t got = page[0x10];
++	printf("VEUX GPU: mmu test: map %s, submission %u %s, word at gpu %#llx (pa %#llx) = %#x (%s), FSR=%#x FAR=%#x%08x\n",
++	    mapped ? "ok" : "FAILED", seq, ok ? "done" : "NOT DONE", (unsigned long long)(va + 0x40),
++	    (unsigned long long)(ppa + 0x40), got, got == 0xc0ffee05u ? "TRANSLATED" : "not written",
++	    gpu_rd(gmmu.cb, 0x58), gpu_rd(gmmu.cb, 0x64), gpu_rd(gmmu.cb, 0x60));
++}
++
+ static void gpu_submit_setup(vm_offset_t gpu, uint32_t *rb, uint64_t rb_pa);
+ 
+ static void
+@@ -366,6 +528,11 @@ gpu_cp_try(vm_offset_t gpu)
+ 			printf("VEUX GPU: smmu writes not taken; CP not started\n");
+ 			return;
+ 		}
++		uint32_t mmu_on = 0;
++		PE_parse_boot_argn("veuxgpummu", &mmu_on, sizeof(mmu_on));
++		if (mmu_on == 1) {
++			(void)gpu_mmu_enable(cbb);
++		}
+ 	}
+ 	printf("VEUX GPU: secvid_trust=%#x sqe_cntl=%#x hw_fault=%#x status1=%#x\n",
+ 	    gpu_rd(gpu, 0xf400u * 4u), gpu_rd(gpu, 0x808u * 4u), gpu_rd(gpu, 0x821u * 4u), gpu_rd(gpu, 0x825u * 4u));
+@@ -933,6 +1100,8 @@ gpu_submit_setup(vm_offset_t gpu, uint32_t *rb, uint64_t rb_pa)
+ 	if (!ok) {
+ 		gs.ready = false;
+ 		gpu_cp_dump(gpu, "after command buffer");
++	} else if (gmmu.on) {
++		gpu_mmu_test();
+ 	}
+ }
+ 
