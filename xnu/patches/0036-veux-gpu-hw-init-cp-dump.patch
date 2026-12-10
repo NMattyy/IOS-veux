@@ -1,0 +1,111 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -298,6 +298,9 @@ gpu_stage(int n, const char *what)
+ 	return n < gpu_stop;
+ }
+ 
++static vm_offset_t gpu_cb_va;	/* the SMMU context bank the GPU's stream 0 goes through */
++static void gpu_cp_dump(vm_offset_t gpu, const char *when);
++
+ static void
+ gpu_cp_try(vm_offset_t gpu)
+ {
+@@ -331,6 +334,7 @@ gpu_cp_try(vm_offset_t gpu)
+ 		}
+ 		unsigned cb = ncb - 1u;
+ 		vm_offset_t cbb = smmu + npage * pg + cb * pg;
++		gpu_cb_va = cbb;
+ 		gpu_wr(smmu, 0x48, gpu_rd(smmu, 0x48));			/* sGFSR: write 1 to clear */
+ 		gpu_wr(cbb, 0x0, 0);					/* CB SCTLR: M = 0, translation off */
+ 		gpu_wr(cbb, 0x58, gpu_rd(cbb, 0x58));			/* CB FSR: clear */
+@@ -394,7 +398,7 @@ gpu_cp_try(vm_offset_t gpu)
+ 	 * no trusted memory range (RBBM_SECVID_TSB_*), and 64-bit addressing for every block. Without
+ 	 * CP_ADDR_MODE_CNTL the CP may use 32-bit addresses: our microcode at 0x1_xxxxxxxx would be
+ 	 * fetched from 0x0xxxxxxx, MMIO space, which could explain the SoC freezing at stage 5.
+-	 * Not done yet: a6xx_sptprac_enable() (GMU wrapper registers), clock gating, QoS, UCHE.
++	 * Not done: a6xx_sptprac_enable() (GMU wrapper registers), clock gating.
+ 	 */
+ 	static const uint32_t addr_mode[] = {0x0842, 0x0c01, 0x8601, 0x8e05, 0x9e01, 0xbe05, 0xa601, 0x9601,
+ 		                              0x0e00, 0xae01, 0xb601, 0xf810};
+@@ -413,6 +417,38 @@ gpu_cp_try(vm_offset_t gpu)
+ 	printf("VEUX GPU: holi init: GBIF_HALT=%#x GPR0_CNTL=%#x TSB_CNTL=%#x CP_ADDR_MODE=%#x UCHE_ADDR_MODE=%#x TSB_ADDR_MODE=%#x\n",
+ 	    gpu_rd(gpu, 0x3c45u * 4u), gpu_rd(gpu, 0x0018u * 4u), gpu_rd(gpu, 0xf803u * 4u), gpu_rd(gpu, 0x0842u * 4u),
+ 	    gpu_rd(gpu, 0x0e00u * 4u), gpu_rd(gpu, 0xf810u * 4u));
++	/*
++	 * Step 9. Step 8 on the phone (10/12/2026): the SQE started with no freeze (rbbm_status
++	 * 0xc00005, CP busy), but rptr stayed 0 after wptr 9 (CP_ME_INIT): the CP never took the
++	 * first packet. The rest of Linux's hw_init before CP_SQE_INSTR_BASE, for an A619 holi
++	 * (no apriv, gmem 512 KiB): QoS, UCHE ranges and ways, CP ROQ thresholds, CP_MEM_POOL_SIZE
++	 * (0 out of reset: the CP may have no room to queue the packet), prim FIFO, CP_AHB_CNTL,
++	 * hang detection, UCHE_CLIENT_PF. Not here: clock gating, perf counters, CP protect, UBWC.
++	 */
++	gpu_wr(gpu, 0x0010u * 4u, 0x3u);		/* RBBM_VBIF_CLIENT_QOS_CNTL */
++	gpu_wr(gpu, 0x050bu * 4u, 0xffffffffu);		/* RBBM_PERFCTR_GPU_BUSY_MASKED */
++	gpu_wr(gpu, 0x0e05u * 4u, 0xffffffc0u);		/* UCHE_WRITE_RANGE_MAX = 0x1_ffff_ffc0 */
++	gpu_wr(gpu, 0x0e06u * 4u, 0x1u);
++	gpu_wr(gpu, 0x0e09u * 4u, 0xfffff000u);		/* UCHE_TRAP_BASE = 0x1_ffff_f000 */
++	gpu_wr(gpu, 0x0e0au * 4u, 0x1u);
++	gpu_wr(gpu, 0x0e07u * 4u, 0xfffff000u);		/* UCHE_WRITE_THRU_BASE */
++	gpu_wr(gpu, 0x0e08u * 4u, 0x1u);
++	gpu_wr(gpu, 0x0e0bu * 4u, 0x100000u);		/* UCHE_GMEM_RANGE_MIN = 1 MiB */
++	gpu_wr(gpu, 0x0e0cu * 4u, 0);
++	gpu_wr(gpu, 0x0e0du * 4u, 0x100000u + 0x80000u - 1u);	/* UCHE_GMEM_RANGE_MAX: + 512 KiB */
++	gpu_wr(gpu, 0x0e0eu * 4u, 0);
++	gpu_wr(gpu, 0x0e18u * 4u, 0x804u);		/* UCHE_FILTER_CNTL */
++	gpu_wr(gpu, 0x0e17u * 4u, 0x4u);		/* UCHE_CACHE_WAYS */
++	gpu_wr(gpu, 0x08c2u * 4u, 0x010000c0u);		/* CP_ROQ_THRESHOLDS_2 */
++	gpu_wr(gpu, 0x08c1u * 4u, 0x8040362cu);		/* CP_ROQ_THRESHOLDS_1 */
++	gpu_wr(gpu, 0x08c3u * 4u, 128u);		/* CP_MEM_POOL_SIZE */
++	gpu_wr(gpu, 0x9e00u * 4u, 0x00180000u);		/* PC_DBG_ECO_CNTL: prim FIFO threshold (A618/A619) */
++	gpu_wr(gpu, 0x098du * 4u, 0x1u);		/* CP_AHB_CNTL: AHB default slave response ERROR */
++	gpu_wr(gpu, 0x001fu * 4u, (1u << 30) | 0x3fffffu);	/* RBBM_INTERFACE_HANG_INT_CNTL (A619) */
++	gpu_wr(gpu, 0x0e19u * 4u, (1u << 7) | 0x1u);	/* UCHE_CLIENT_PF */
++	__asm__ volatile("dsb sy" ::: "memory");
++	printf("VEUX GPU: hw init: MEM_POOL=%u ROQ=%#x/%#x UCHE_WAYS=%#x GMEM_MAX=%#x\n", gpu_rd(gpu, 0x08c3u * 4u),
++	    gpu_rd(gpu, 0x08c1u * 4u), gpu_rd(gpu, 0x08c2u * 4u), gpu_rd(gpu, 0x0e17u * 4u), gpu_rd(gpu, 0x0e0du * 4u));
+ 	if (!gpu_stage(41, "cp registers after holi init")) {
+ 		return;
+ 	}
+@@ -437,7 +473,7 @@ gpu_cp_try(vm_offset_t gpu)
+ 	gpu_wr(gpu, 0x831u * 4u, (uint32_t)((uint64_t)sqe_pa >> 32));
+ 	gpu_wr(gpu, 0x800u * 4u, (uint32_t)rb_pa);		/* CP_RB_BASE */
+ 	gpu_wr(gpu, 0x801u * 4u, (uint32_t)((uint64_t)rb_pa >> 32));
+-	gpu_wr(gpu, 0x802u * 4u, 9u | (2u << 8) | (1u << 27));	/* CP_RB_CNTL */
++	gpu_wr(gpu, 0x802u * 4u, 9u | (1u << 8) | (1u << 27));	/* CP_RB_CNTL: 4 KiB, BLKSZ 16 bytes as Linux, NO_UPDATE */
+ 	if (!gpu_stage(5, "sqe start")) {
+ 		return;
+ 	}
+@@ -455,6 +491,9 @@ gpu_cp_try(vm_offset_t gpu)
+ 		    20u * (i + 1), gpu_rd(gpu, 0x806u * 4u), gpu_rd(gpu, 0x807u * 4u), gpu_rd(gpu, 0x821u * 4u),
+ 		    gpu_rd(gpu, 0x825u * 4u), gpu_rd(gpu, 0x840), gpu_rd(gpu, 0x201u * 4u));
+ 	}
++	gpu_cp_dump(gpu, "+100ms");
++	IODelay(500000);
++	gpu_cp_dump(gpu, "+600ms");
+ 	if (smmu) {
+ 		printf("VEUX GPU: smmu after: sGFSR=%#x sGFSYNR0=%#x sGFSYNR1=%#x\n", gpu_rd(smmu, 0x48),
+ 		    gpu_rd(smmu, 0x50), gpu_rd(smmu, 0x54));
+@@ -467,6 +506,22 @@ gpu_cp_try(vm_offset_t gpu)
+ 	}
+ }
+ 
++/* CP state for a stuck ring: SQE program counter and stack (CP_SQE_STAT, as Linux's a6xx crash
++ * dump reads it), interrupt status, the context bank's fault status. */
++static void
++gpu_cp_dump(vm_offset_t gpu, const char *when)
++{
++	uint32_t st[8];
++	for (unsigned i = 0; i < 8; i++) {
++		gpu_wr(gpu, 0x908u * 4u, i);			/* CP_SQE_STAT_ADDR */
++		st[i] = gpu_rd(gpu, 0x909u * 4u);		/* CP_SQE_STAT_DATA */
++	}
++	printf("VEUX GPU: cp %s: sqe_stat %#x %#x %#x %#x %#x %#x %#x %#x cp_int=%#x rbbm_status3=%#x cb_fsr=%#x cb_far=%#x%08x\n",
++	    when, st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], gpu_rd(gpu, 0x823u * 4u),
++	    gpu_rd(gpu, 0x213u * 4u), gpu_cb_va ? gpu_rd(gpu_cb_va, 0x58) : 0u,
++	    gpu_cb_va ? gpu_rd(gpu_cb_va, 0x64) : 0u, gpu_cb_va ? gpu_rd(gpu_cb_va, 0x60) : 0u);
++}
++
+ static void
+ gpu_cp_thread(void *arg __unused, wait_result_t wr __unused)
+ {
