@@ -1,0 +1,128 @@
+diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+--- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
++++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+@@ -422,33 +422,90 @@ AppleARMBacklight::publish(uint32_t level)
+ 	OSSafeReleaseNULL(p);
+ }
+ 
++/*
++ * Auto-lock never dims or turns off the screen (user report, 10/12/2026: Auto-Lock 1 minute, the
++ * screen stays the same). backboardd's dimming may come as backlight keys this driver ignores: log
++ * every key the first time it is seen, and every value of the keys that look like dimming
++ * (Factor, Dim, Fade, Idle, Power), so the next log shows what iOS sends.
++ */
++static void
++veux_bl_describe(const char *who, const char *key, OSObject *o)
++{
++	OSNumber *n = OSDynamicCast(OSNumber, o);
++	OSBoolean *bo = OSDynamicCast(OSBoolean, o);
++	OSDictionary *dd = OSDynamicCast(OSDictionary, o);
++	OSData *da = OSDynamicCast(OSData, o);
++	if (n) {
++		IOLog("VEUX BL: %s key %s = %llu (%u bits)\n", who, key, n->unsigned64BitValue(), n->numberOfBits());
++	} else if (bo) {
++		IOLog("VEUX BL: %s key %s = %s\n", who, key, bo->isTrue() ? "true" : "false");
++	} else if (dd) {
++		IOLog("VEUX BL: %s key %s = dictionary of %u\n", who, key, dd->getCount());
++		OSCollectionIterator *it = OSCollectionIterator::withCollection(dd);
++		OSSymbol *k;
++		while (it && (k = OSDynamicCast(OSSymbol, it->getNextObject())) != NULL) {
++			char sub[96];
++			snprintf(sub, sizeof(sub), "%s.%s", key, k->getCStringNoCopy());
++			OSObject *v = dd->getObject(k);
++			if (!OSDynamicCast(OSDictionary, v)) {
++				veux_bl_describe(who, sub, v);
++			}
++		}
++		OSSafeReleaseNULL(it);
++	} else if (da) {
++		IOLog("VEUX BL: %s key %s = data of %u bytes\n", who, key, da->getLength());
++	} else {
++		IOLog("VEUX BL: %s key %s = %s\n", who, key, o ? o->getMetaClass()->getClassName() : "null");
++	}
++}
++
++static bool
++veux_bl_dimming_key(const char *k)
++{
++	static const char *const words[] = {"Factor", "Dim", "Fade", "Idle", "Power", "factor", "dim", "fade", "idle", "power"};
++	for (unsigned i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
++		if (strnstr(k, words[i], 64)) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ IOReturn
+ AppleARMBacklight::setProperties(OSObject *properties)
+ {
+ 	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+-	OSNumber *b = d ? OSDynamicCast(OSNumber, d->getObject("brightness")) : NULL;
+-	static uint32_t logs;
+-	if (b == NULL) {
+-		if (d && logs++ < 16) {
+-			char name[32];
+-			char key[48] = "?";
+-			proc_selfname(name, sizeof(name));
+-			OSCollectionIterator *it = OSCollectionIterator::withCollection(d);
+-			OSSymbol *k = it ? OSDynamicCast(OSSymbol, it->getNextObject()) : NULL;
+-			if (k) {
+-				strlcpy(key, k->getCStringNoCopy(), sizeof(key));
+-			}
+-			OSSafeReleaseNULL(it);
+-			IOLog("VEUX BL: %s sets backlight properties without brightness (%u keys, first %s)\n",
+-			    name, d->getCount(), key);
++	if (d == NULL) {
++		return kIOReturnBadArgument;
++	}
++	static char seen[48][48];
++	static unsigned nseen, dimlogs, brightlogs;
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	OSCollectionIterator *it = OSCollectionIterator::withCollection(d);
++	OSSymbol *k;
++	while (it && (k = OSDynamicCast(OSSymbol, it->getNextObject())) != NULL) {
++		const char *ks = k->getCStringNoCopy();
++		bool known = false;
++		for (unsigned i = 0; i < nseen && !known; i++) {
++			known = strncmp(seen[i], ks, sizeof(seen[i])) == 0;
++		}
++		if (!known && nseen < 48) {
++			strlcpy(seen[nseen++], ks, sizeof(seen[0]));
+ 		}
+-		return d ? kIOReturnSuccess : kIOReturnBadArgument;
++		if (!known || (veux_bl_dimming_key(ks) && dimlogs++ < 200)) {
++			veux_bl_describe(name, ks, d->getObject(k));
++		}
++	}
++	OSSafeReleaseNULL(it);
++
++	OSNumber *b = OSDynamicCast(OSNumber, d->getObject("brightness"));
++	if (b == NULL) {
++		return kIOReturnSuccess;
+ 	}
+ 	int32_t v = (int32_t)b->unsigned32BitValue();
+ 	uint32_t level = v < 0 ? 0 : (uint32_t)v > VEUX_BL_MAX ? VEUX_BL_MAX : (uint32_t)v;
+-	if (logs++ < 16) {
+-		char name[32];
+-		proc_selfname(name, sizeof(name));
++	if (brightlogs++ < 64 || level < 64) {
+ 		IOLog("VEUX BL: %s sets backlight brightness %u -> panel %#x\n", name, level, veux_bl_curve(level));
+ 	}
+ 	fFB->blSet(veux_bl_curve(level));
+@@ -955,10 +1012,11 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		}
+ 		char name[32];
+ 		proc_selfname(name, sizeof(name));
+-		if (veux_verbose() || ret != kIOReturnSuccess)
+-		IOLog("VEUX FB: %s sel %u in %u/%u out %u/%u -> 0x%x\n", name, selector,
++		/* Once per selector, always: the auto-lock dimming may use one this driver ignores. */
++		IOLog("VEUX FB: %s sel %u in %u/%u out %u/%u -> 0x%x (first input %llu)\n", name, selector,
+ 		    args->scalarInputCount, args->structureInputSize,
+-		    args->scalarOutputCount, args->structureOutputSize, ret);
++		    args->scalarOutputCount, args->structureOutputSize, ret,
++		    args->scalarInputCount ? (unsigned long long)args->scalarInput[0] : 0ULL);
+ 	}
+ 	return ret;
+ }
