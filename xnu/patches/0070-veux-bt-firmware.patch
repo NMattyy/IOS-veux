@@ -1,0 +1,317 @@
+diff --git a/bsd/dev/veux_bt.c b/bsd/dev/veux_bt.c
+--- a/bsd/dev/veux_bt.c
++++ b/bsd/dev/veux_bt.c
+@@ -187,6 +187,10 @@ static struct {
+ 	unsigned h4_len;
+ 	uint8_t h4_expect;
+ 	bool h4_have_event;
++	/* every complete HCI event: its code, its parameters (first 60 bytes) and a counter */
++	uint32_t ev_count;
++	bool quiet;		/* during the download: no line per vendor event */
++	uint8_t ev_code, ev_len, ev[60];
+ } st;
+ static int bt_sleep_chan;
+ 
+@@ -468,6 +472,23 @@ bt_start_rx(void)
+ 	bt_wr(se, SE_GENI_S_CMD0, s_cmd);
+ }
+ 
++/* The event in h4_buf is complete: keep a copy for whoever waits on a command's answer. */
++static void
++bt_event_done(void)
++{
++	unsigned n = st.h4_buf[2];
++	if (n > sizeof(st.ev)) {
++		n = sizeof(st.ev);
++	}
++	if (n > sizeof(st.h4_buf) - 3u) {
++		n = sizeof(st.h4_buf) - 3u;
++	}
++	st.ev_code = st.h4_buf[1];
++	st.ev_len = st.h4_buf[2];
++	memcpy(st.ev, st.h4_buf + 3, n);
++	__atomic_add_fetch(&st.ev_count, 1, __ATOMIC_RELEASE);
++}
++
+ static void
+ bt_rx_drain(bool drop)
+ {
+@@ -505,22 +526,28 @@ bt_rx_drain(bool drop)
+ 				st.h4_expect = 1;
+ 			}
+ 			break;
+-		case 1: /* event code */
++		case 1: /* event code: every event is kept (st.ev); vendor ones also parsed below */
+ 			st.h4_buf[st.h4_len++] = b;
+-			if (b == HCI_EV_VENDOR) {
+-				st.h4_have_event = true;
+-				st.h4_expect = 2;
+-			} else {
+-				st.h4_expect = 0;
+-			}
++			st.h4_have_event = b == HCI_EV_VENDOR;
++			st.h4_expect = 2;
+ 			break;
+ 		case 2: /* length */
+ 			st.h4_buf[st.h4_len++] = b;
+ 			st.h4_expect = 3;
++			if (b == 0) {
++				bt_event_done();
++				st.h4_expect = 0;
++			}
+ 			break;
+ 		case 3: /* payload */
+-			st.h4_buf[st.h4_len++] = b;
+-			if (st.h4_have_event && st.h4_len >= 3u + st.h4_buf[2]) {
++			if (st.h4_len < sizeof(st.h4_buf)) {
++				st.h4_buf[st.h4_len] = b;
++			}
++			st.h4_len++;
++			if (st.h4_len >= 3u + st.h4_buf[2]) {
++				bt_event_done();
++			}
++			if (st.h4_have_event && st.h4_len >= 3u + st.h4_buf[2] && st.h4_len <= sizeof(st.h4_buf)) {
+ 				const uint8_t *pl = st.h4_buf + 3;
+ 				if (pl[0] == EDL_CMD_REQ_RES_EVT &&
+ 				    pl[1] == EDL_APP_VER_RES_EVT &&
+@@ -542,21 +569,228 @@ bt_rx_drain(bool drop)
+ 					    "product=0x%08x patch=%u rom=%u soc=0x%08x\n",
+ 					    pl[0], pl[1], st.product_id, st.patch_ver,
+ 					    st.rom_ver, st.soc_id);
+-				} else {
++				} else if (!st.quiet) {
+ 					printf("VEUX BT: vendor event cresp=%u rtype=%u len=%u\n",
+ 					    pl[0], pl[1], st.h4_buf[2]);
+-					st.edl_seen = true;
+ 				}
++				st.edl_seen = true;
+ 				st.h4_expect = 0;
+ 				st.h4_have_event = false;
+-			} else if (st.h4_len >= sizeof(st.h4_buf)) {
+-				st.h4_expect = 0;
++			} else if (st.h4_len >= 3u + st.h4_buf[2]) {
++				st.h4_expect = 0;	/* another event, or a vendor one longer than the buffer */
++				st.h4_have_event = false;
+ 			}
+ 			break;
+ 		}
+ 	}
+ }
+ 
++
++/*
++ * Firmware download (boot-arg veuxbtfw=1), as Qualcomm's controllers take it over the UART in their
++ * download mode ("EDL"), the way Linux's btqca sends it; written from that behaviour, not its code.
++ * The phone's own files, read only from its bluetooth_a partition (FAT16): the ROM patch
++ * apbtfwNN.tlv, then the configuration apnvNN.bin (both in /image), NN = (soc >> 4 & 0xf0) | (soc & 0xf) from the
++ * version reply (soc 0x40020150 on the phone: NN = 10). Each file goes whole, in segments of at most
++ * 243 bytes, each one HCI vendor command 0xfc00 with parameters {0x1e, segment length, bytes}. The
++ * chip answers each with a vendor event {cresp 0, rtype 4, status}, unless the patch's header says
++ * not to (its download mode, byte 14: 1 no vendor event, 2 no command complete, 3 neither); a
++ * status other than 0 stops the download. In the configuration, before it is sent: its UART tag set to
++ * 115200 and no in-band sleep (bt_nvm_fix). Then HCI_Reset and HCI_Read_Local_Version_Information: answered = the firmware runs.
++ * The BD address is never read or logged.
++ */
++#define BT_FW_MAX	(256u * 1024u)
++static uint8_t bt_fw[BT_FW_MAX];
++int veux_fat_open(const char *part);
++int veux_fat_lookup(const char *path, uint32_t *cluster, uint32_t *size);
++int veux_fat_read(uint32_t cluster, uint32_t size, uint32_t off, void *dst, uint32_t len);
++
++static uint32_t
++bt_fw_load(const char *name)
++{
++	uint32_t cl = 0, size = 0;
++	int err = veux_fat_lookup(name, &cl, &size);
++	if (err || size == 0 || size > BT_FW_MAX) {
++		printf("VEUX BT: %s: %s (%d, %u bytes)\n", name, err ? "not found" : "bad size", err, size);
++		return 0;
++	}
++	err = veux_fat_read(cl, size, 0, bt_fw, size);
++	if (err) {
++		printf("VEUX BT: %s: read error %d\n", name, err);
++		return 0;
++	}
++	return size;
++}
++
++/* Wait up to ms for an event after count `before`; true if one came. */
++static bool
++bt_event_wait(uint32_t before, unsigned ms)
++{
++	for (unsigned t = 0; t < ms; t += 2) {
++		bt_rx_drain(false);
++		if (__atomic_load_n(&st.ev_count, __ATOMIC_ACQUIRE) != before) {
++			return true;
++		}
++		delay(2000);
++	}
++	return false;
++}
++
++/* Send one HCI command (opcode, parameters) and wait for its first answer. */
++static bool
++bt_hci(uint16_t opcode, const uint8_t *par, uint8_t n, unsigned ms)
++{
++	uint8_t cmd[4 + 255];
++	cmd[0] = H4_CMD;
++	cmd[1] = (uint8_t)opcode;
++	cmd[2] = (uint8_t)(opcode >> 8);
++	cmd[3] = n;
++	if (n) {
++		memcpy(cmd + 4, par, n);
++	}
++	uint32_t before = __atomic_load_n(&st.ev_count, __ATOMIC_ACQUIRE);
++	if (!bt_tx(cmd, 4u + n)) {
++		return false;
++	}
++	return ms == 0 || bt_event_wait(before, ms);
++}
++
++static bool
++bt_fw_send(const char *what, uint32_t size, uint8_t mode)
++{
++	unsigned segs = 0, vse = 0, cc = 0, silent = 0;
++	for (uint32_t off = 0; off < size; off += 243u) {
++		uint8_t n = (uint8_t)(size - off > 243u ? 243u : size - off);
++		uint8_t par[2 + 243];
++		par[0] = 0x1e;		/* EDL_PATCH_TLV_REQ_CMD */
++		par[1] = n;
++		memcpy(par + 2, bt_fw + off, n);
++		uint32_t before = __atomic_load_n(&st.ev_count, __ATOMIC_ACQUIRE);
++		if (!bt_hci(0xfc00, par, (uint8_t)(n + 2u), 0)) {
++			printf("VEUX BT: %s: segment %u not sent\n", what, segs);
++			return false;
++		}
++		segs++;
++		/* mode 1 or 3: no vendor event comes; still drain what does */
++		if (!bt_event_wait(before, (mode == 1 || mode == 3) ? 10u : 300u)) {
++			silent++;
++			continue;
++		}
++		if (st.ev_code == HCI_EV_VENDOR) {
++			vse++;
++			if (st.ev_len >= 3 && (st.ev[0] != 0x00 || st.ev[1] != 0x04 || st.ev[2] != 0)) {
++				printf("VEUX BT: %s: segment %u (offset %u) refused: cresp %#x rtype %#x status %#x\n", what,
++				    segs, off, st.ev[0], st.ev[1], st.ev[2]);
++				return false;
++			}
++		} else if (st.ev_code == 0x0e) {
++			cc++;
++		}
++		/* a command complete may follow the vendor event: take it now */
++		uint32_t b2 = __atomic_load_n(&st.ev_count, __ATOMIC_ACQUIRE);
++		if (bt_event_wait(b2, 4) && st.ev_code == 0x0e) {
++			cc++;
++		}
++	}
++	printf("VEUX BT: %s: %u bytes in %u segments sent (mode %u): %u vendor events, %u command completes, %u unanswered\n",
++	    what, size, segs, mode, vse, cc, silent);
++	return true;
++}
++
++/*
++ * The configuration's UART tag (17): {flags, ?, speed code, ...}, 12-byte tag header (id, length, 8
++ * reserved zero bytes). The phone's apnv10.bin is a type-4 file (an extra 22-byte header before the
++ * tags; its other entries are not all in that one layout), so the tag is found by its own pattern
++ * rather than by walking. On the phone's file its data starts 82 01 11: bit 7 of the first byte is the
++ * chip's in-band sleep (which needs the HCI_IBS wake protocol: turned off here), the third the speed
++ * code (0x11 = 3.2 Mbps; set to 0 = 115200, the speed this driver keeps).
++ */
++static void
++bt_nvm_fix(uint32_t size)
++{
++	for (uint32_t off = 4; off + 12u + 3u <= size; off++) {
++		const uint8_t *h = bt_fw + off;
++		uint16_t len = (uint16_t)(h[2] | h[3] << 8);
++		if (h[0] != 17 || h[1] != 0 || len < 3 || len > 32 || off + 12u + len > size) {
++			continue;
++		}
++		bool zero = true;
++		for (unsigned k = 4; k < 12; k++) {
++			zero &= h[k] == 0;
++		}
++		if (!zero) {
++			continue;
++		}
++		uint8_t *data = bt_fw + off + 12;
++		printf("VEUX BT: nvm uart tag at %u: flags %#x -> %#x (in-band sleep off), speed code %#x -> 0 (115200)\n",
++		    off, data[0], data[0] & 0x7fu, data[2]);
++		data[0] &= 0x7fu;
++		data[2] = 0;
++		return;
++	}
++	printf("VEUX BT: nvm: no uart tag found; sent unchanged (the chip may change its speed)\n");
++}
++
++static void
++bt_firmware(void)
++{
++	int on = 0;
++	(void)PE_parse_boot_argn("veuxbtfw", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	if (!st.edl_ok) {
++		printf("VEUX BT: firmware: no version reply, not downloading\n");
++		return;
++	}
++	unsigned nn = ((st.soc_id >> 4) & 0xf0u) | (st.soc_id & 0xfu);
++	char patch[32], nvm[32];
++	snprintf(patch, sizeof(patch), "image/apbtfw%02x.tlv", nn);
++	snprintf(nvm, sizeof(nvm), "image/apnv%02x.bin", nn);
++	if (veux_fat_open("bluetooth_a")) {
++		return;
++	}
++	st.quiet = true;
++	uint32_t size = bt_fw_load(patch);
++	if (size < 16 || bt_fw[0] != 1) {
++		printf("VEUX BT: %s: not a ROM patch TLV (type %u, %u bytes)\n", patch, size ? bt_fw[0] : 0, size);
++		st.quiet = false;
++		return;
++	}
++	uint8_t mode = bt_fw[14];
++	printf("VEUX BT: %s: %u bytes, patch version %u, rom build %#x, download mode %u\n", patch, size,
++	    bt_fw[20] | bt_fw[21] << 8, bt_fw[18] | bt_fw[19] << 8, mode);
++	if (!bt_fw_send(patch, size, mode)) {
++		st.quiet = false;
++		return;
++	}
++	bt_wait(100);
++	size = bt_fw_load(nvm);
++	if (size < 8 || (bt_fw[0] != 2 && bt_fw[0] != 4)) {
++		printf("VEUX BT: %s: not a configuration TLV (type %u, %u bytes)\n", nvm, size ? bt_fw[0] : 0, size);
++		st.quiet = false;
++		return;
++	}
++	bt_nvm_fix(size);
++	bool ok = bt_fw_send(nvm, size, 0);
++	st.quiet = false;
++	if (!ok) {
++		return;
++	}
++	bt_wait(200);
++	bool reset = bt_hci(0x0c03, NULL, 0, 1000);	/* HCI_Reset */
++	printf("VEUX BT: HCI_Reset: %s (event %#x, %u bytes: status %#x)\n", reset ? "answered" : "NO answer", st.ev_code,
++	    st.ev_len, st.ev_len >= 4 ? st.ev[3] : 0xffu);
++	bool ver = bt_hci(0x1001, NULL, 0, 1000);	/* HCI_Read_Local_Version_Information */
++	if (ver && st.ev_code == 0x0e && st.ev_len >= 12) {
++		printf("VEUX BT: firmware runs: HCI version %u, revision %#x, LMP version %u, manufacturer %u, subversion %#x\n",
++		    st.ev[4], st.ev[5] | st.ev[6] << 8, st.ev[7], st.ev[8] | st.ev[9] << 8, st.ev[10] | st.ev[11] << 8);
++	} else {
++		printf("VEUX BT: Read_Local_Version: %s (event %#x, %u bytes)\n", ver ? "odd answer" : "NO answer", st.ev_code,
++		    st.ev_len);
++	}
++}
++
+ static void
+ bt_thread(void *arg, wait_result_t result)
+ {
+@@ -639,6 +873,7 @@ bt_thread(void *arg, wait_result_t result)
+ 	}
+ 	printf("VEUX BT: EDL response %s (rx bytes %llu)\n",
+ 	    st.edl_seen ? "received" : "none", st.rx_bytes);
++	bt_firmware();
+ 
+ 	while (!st.dead) {
+ 		bt_rx_drain(false);

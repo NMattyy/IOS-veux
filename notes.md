@@ -23,9 +23,11 @@ Built, not yet on the phone (for the next test day):
   After hakios-malmo's iOS 16.5 port (pixelpixys/hakios-malmo, branch backup/pre-common-2026-11-24), which did
   the same for an AW86927; our files are written anew. To test: long-press a Home Screen icon (a haptic tap),
   then look for "veuxaudio:" and "VEUX VIB: play" in the log.
-- Bluetooth: the chip's version reply (soc 0x40020150, rom 0x201) and the files on the phone's `bluetooth`
-  partition (`apbtfw10.tlv`, `apnv10.bin`; also `crbtfw*`) point to the firmware to download next (EDL TLV
-  segments over the UART), not written yet.
+- Bluetooth firmware download (xnu 0070, `veuxbtfw=1`): from the phone's `bluetooth_a` partition (read only,
+  `image/apbtfw10.tlv`: ROM patch, product 10, download mode 3 = the chip answers no segment; `image/apnv10.bin`:
+  configuration, a type-4 file), in 243-byte EDL segments over the UART at 115200. In the configuration only the
+  UART tag (17) is changed: speed 3.2 Mbps -> 115200, in-band sleep off. Then HCI Reset and
+  Read_Local_Version ("VEUX BT: firmware runs: ..."). The BD address is never read.
 
 Test history:
 
