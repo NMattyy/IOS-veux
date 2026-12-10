@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Apply the VEUX bring-up changes to an iOS root made by tools/mkiosroot.sh.
 
-  sudo veux-root-tweaks.py [--system-apps] [--torch LIBVEUXTORCH] [--gputest VEUXGPUTEST] MOUNTED_ROOT
+  sudo veux-root-tweaks.py [--system-apps] [--torch LIBVEUXTORCH] [--gputest VEUXGPUTEST]
+                          [--audio VEUXAUDIO_DRIVER] MOUNTED_ROOT
 
 MOUNTED_ROOT is the HFS+ image mounted read-write (Linux: run
 `fsck.hfsplus -fy` on the image, then `mount -t hfsplus -o loop,force`).
@@ -16,7 +17,12 @@ screen (image versions v8-v14 in abujcec/ios-port-veux NOTES.md):
                   (on iOS they live on the data volume)
   migration       LastSystemVersion so DataMigration does not run for an hour
                   on every boot
-  audio           VirtualAudio HAL plug-in disabled (mediaserverd crash)
+  audio           VirtualAudio HAL plug-in disabled (mediaserverd crash with no audio
+                  device at all); with --audio DIR instead: VeuxAudio.driver
+                  (userland/veuxaudio: the iPhone X's "Speaker", "Hawking" and
+                  "Actuator") put in /System/Library/Audio/Plug-Ins/HAL and
+                  VirtualAudio left on, so iOS plays its haptics on the Actuator
+                  (-> /dev/veux-haptic -> the AW8624 motor)
   MediaToolbox    StartRecorderServer=false (camera filter prewarm calls a
                   NULL OpenGL function without a GPU -> mediaserverd crash loop)
   SpringBoard     BKNoWatchdogs (one slow CPU path, no scene-create watchdog
@@ -120,10 +126,27 @@ def activation(root):
     print('data ark', d)
 
 
-def audio(root):
+def audio(root, driver=None):
     src = os.path.join(root, 'Library/Audio/Plug-Ins/HAL/VirtualAudio.plugin')
     dst_dir = os.path.join(root, 'Library/Audio/Plug-Ins/HAL.disabled')
-    if os.path.exists(src):
+    if driver:
+        hal = os.path.join(root, 'System/Library/Audio/Plug-Ins/HAL')
+        os.makedirs(hal, exist_ok=True)
+        dst = os.path.join(hal, os.path.basename(driver.rstrip('/')))
+        if os.path.exists(dst):
+            shutil.rmtree(dst)
+        shutil.copytree(driver, dst)
+        for d, dirs, files in os.walk(dst):
+            os.chown(d, 0, 0)
+            os.chmod(d, 0o755)
+            for f in files:
+                os.chown(os.path.join(d, f), 0, 0)
+                os.chmod(os.path.join(d, f), 0o755 if f == 'VeuxAudio' else 0o644)
+        disabled = os.path.join(dst_dir, 'VirtualAudio.plugin')
+        if os.path.exists(disabled) and not os.path.exists(src):
+            shutil.move(disabled, os.path.dirname(src))
+        print(f'audio: {os.path.basename(dst)} installed, VirtualAudio left on')
+    elif os.path.exists(src):
         os.makedirs(dst_dir, exist_ok=True)
         shutil.move(src, dst_dir)
         print('VirtualAudio.plugin disabled')
@@ -198,6 +221,11 @@ def main():
         i = args.index('--torch')
         torch_lib = args[i + 1]
         del args[i:i + 2]
+    audio_driver = None
+    if '--audio' in args:
+        i = args.index('--audio')
+        audio_driver = args[i + 1]
+        del args[i:i + 2]
     gputest_bin = None
     if '--gputest' in args:
         i = args.index('--gputest')
@@ -209,7 +237,7 @@ def main():
     launchd(root)
     containers(root)
     activation(root)
-    audio(root)
+    audio(root, audio_driver)
     if system_apps:
         staged_apps(root)
     if torch_lib:
