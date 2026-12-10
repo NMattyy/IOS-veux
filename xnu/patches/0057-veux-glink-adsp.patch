@@ -1,0 +1,503 @@
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+--- a/bsd/dev/veux_smem.c
++++ b/bsd/dev/veux_smem.c
+@@ -242,6 +242,8 @@ ipcc_kick(uint16_t client, uint16_t signal)
+ 	}
+ }
+ 
++static void veux_glink_run(uint32_t part, uint16_t client, unsigned seconds);
++
+ void
+ veux_smp2p_adsp(void)
+ {
+@@ -297,6 +299,490 @@ veux_smp2p_adsp(void)
+ 			printf("VEUX SMP2P: our flags %#x\n", rd32(out + 16));
+ 		}
+ 		IOSleep(1000);
++		if (in && t >= 3) {
++			break;
++		}
++	}
++	/* slave-kernel bit 1 is the ready bit: the ADSP talks GLINK from here (IPCC client 3, signal 0). */
++	veux_glink_run(part, 3, 90);
++}
++
++/*
++ * Step 3: GLINK over SMEM with the ADSP, then QRTR on its "IPCRTR" channel. Polled, no interrupts.
++ * Ported from ios-spes's SpesModem.cpp (itself after topaz-woa's Glink.c and Linux's
++ * qcom_glink_smem.c / qcom_glink_native.c / net/qrtr): descriptor item 478 (32 bytes: our TX tail,
++ * head, our RX tail, head), our TX FIFO item 479 (16 KiB), the remote's TX FIFO item 480. Vendor DT
++ * qcom,glink/adsp: remote pid 2, doorbell IPCC client 3 signal 0; the IPCRTR channel's QMI services
++ * include 0x190 (sensors). SMEM is device memory here: byte copies, no memcpy.
++ */
++#define GL_DESC		478
++#define GL_FIFO_TX	479
++#define GL_FIFO_RX	480
++#define GL_TX_SIZE	0x4000u
++#define GL_INTENTS	8
++#define GL_INTENT_SIZE	0x4400u
++#define GL_LCID		1
++
++struct gl_msg { uint16_t cmd, p1; uint32_t p2; } __attribute__((packed));
++
++static struct {
++	uint16_t client;
++	uint32_t desc, tx, rx, rx_len, rcid, features, next_intent, rx_msgs, tx_msgs, drops;
++	bool remote_open, open_sent, open_acked, intents_sent, intent_req_sent;
++	struct { uint32_t id, size; bool used; } ri[64];
++	unsigned ri_count;
++	uint8_t asm_buf[GL_INTENT_SIZE];
++	uint32_t asm_len;
++	uint32_t q_ver, q_node;
++	bool q_hello_sent, q_hello_rx;
++	unsigned ms, services;
++} gl;
++
++static void
++sm_rd(uint32_t off, void *dst, uint32_t n)
++{
++	for (uint32_t i = 0; i < n; i++) {
++		((uint8_t *)dst)[i] = *(volatile uint8_t *)(smem + off + i);
++	}
++}
++
++static void
++sm_wr(uint32_t off, const void *src, uint32_t n)
++{
++	for (uint32_t i = 0; i < n; i++) {
++		*(volatile uint8_t *)(smem + off + i) = ((const uint8_t *)src)[i];
++	}
++}
++
++static uint32_t
++gl_rx_avail(void)
++{
++	uint32_t h = rd32(gl.desc + 12), t = rd32(gl.desc + 8);
++	return h >= t ? h - t : gl.rx_len - t + h;
++}
++
++static void
++gl_rx_peek(uint32_t off, void *dst, uint32_t n)
++{
++	uint32_t t = rd32(gl.desc + 8) + off;
++	if (t >= gl.rx_len) {
++		t -= gl.rx_len;
++	}
++	uint32_t n1 = n < gl.rx_len - t ? n : gl.rx_len - t;
++	__asm__ volatile("dmb ld" ::: "memory");
++	sm_rd(gl.rx + t, dst, n1);
++	if (n > n1) {
++		sm_rd(gl.rx, (uint8_t *)dst + n1, n - n1);
++	}
++}
++
++static void
++gl_rx_advance(uint32_t n)
++{
++	uint32_t t = rd32(gl.desc + 8) + n;
++	if (t >= gl.rx_len) {
++		t -= gl.rx_len;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	wr32(gl.desc + 8, t);
++}
++
++static uint32_t
++gl_tx_put(uint32_t head, const void *src, uint32_t n)
++{
++	uint32_t n1 = n < GL_TX_SIZE - head ? n : GL_TX_SIZE - head;
++	sm_wr(gl.tx + head, src, n1);
++	if (n > n1) {
++		sm_wr(gl.tx, (const uint8_t *)src + n1, n - n1);
++	}
++	head += n;
++	return head >= GL_TX_SIZE ? head - GL_TX_SIZE : head;
++}
++
++static bool
++gl_tx(const void *hdr, uint32_t hlen, const void *data, uint32_t dlen)
++{
++	uint32_t head = 0, tail = 0, avail = 0;
++	int n;
++	for (n = 0; n < 1000; n++) {
++		head = rd32(gl.desc + 4);
++		tail = rd32(gl.desc + 0);
++		avail = tail <= head ? GL_TX_SIZE - head + tail : tail - head;
++		avail = avail < 16 ? 0 : avail - 16;
++		if (avail >= ((hlen + dlen + 7) & ~7u)) {
++			break;
++		}
++		IODelay(100);
++	}
++	if (n == 1000) {
++		printf("VEUX GLINK: TX FIFO full (head %#x tail %#x)\n", head, tail);
++		return false;
++	}
++	head = gl_tx_put(head, hdr, hlen);
++	if (dlen) {
++		head = gl_tx_put(head, data, dlen);
++	}
++	head = (head + 7) & ~7u;
++	if (head >= GL_TX_SIZE) {
++		head -= GL_TX_SIZE;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	wr32(gl.desc + 4, head);
++	ipcc_kick(gl.client, 0);
++	gl.tx_msgs++;
++	return true;
++}
++
++static void
++gl_cmd(uint16_t cmd, uint16_t p1, uint32_t p2)
++{
++	struct gl_msg m = { cmd, p1, p2 };
++	gl_tx(&m, sizeof(m), NULL, 0);
++}
++
++static void
++gl_open(void)
++{
++	struct { struct gl_msg m; char name[8]; } __attribute__((packed)) req = { { 2, GL_LCID, 7 }, "IPCRTR" };
++	gl_tx(&req, sizeof(req), NULL, 0);
++	gl.open_sent = true;
++}
++
++static void
++gl_intents(uint32_t count, uint32_t size)
++{
++	struct { struct gl_msg m; uint32_t pair[2 * GL_INTENTS]; } __attribute__((packed)) m;
++	bzero(&m, sizeof(m));
++	m.m.cmd = 5;
++	m.m.p1 = GL_LCID;
++	m.m.p2 = count;
++	for (uint32_t i = 0; i < count && i < GL_INTENTS; i++) {
++		m.pair[2 * i] = size;
++		m.pair[2 * i + 1] = gl.next_intent++;
++	}
++	gl_tx(&m, (uint32_t)sizeof(struct gl_msg) + 8u * count, NULL, 0);
++}
++
++static bool
++gl_up(void)
++{
++	return gl.remote_open && gl.open_acked;
++}
++
++/* One QRTR packet to the remote, if it has a free RX intent; else ask for one. */
++static bool
++gl_send(const void *data, uint32_t len)
++{
++	unsigned i;
++	for (i = 0; i < gl.ri_count; i++) {
++		if (!gl.ri[i].used && gl.ri[i].size >= len) {
++			break;
++		}
++	}
++	if (i == gl.ri_count) {
++		if (!gl.intent_req_sent) {
++			gl_cmd(7, GL_LCID, len);
++			gl.intent_req_sent = true;
++		}
++		gl.drops++;
++		return false;
++	}
++	struct { struct gl_msg m; uint32_t chunk, left; } __attribute__((packed)) h = { { 9, GL_LCID, gl.ri[i].id }, len, 0 };
++	gl.ri[i].used = true;
++	return gl_tx(&h, sizeof(h), data, len);
++}
++
++#define QRTR_PORT_CTRL	0xfffffffeu
++#define QRTR_NODE_APPS	1u
++
++static bool
++qrtr_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port, const void *payload, uint32_t len)
++{
++	uint8_t buf[32 + 256];
++	if (len > 256) {
++		return false;
++	}
++	bzero(buf, sizeof(buf));
++	uint32_t n;
++	if (gl.q_ver == 2) {
++		buf[0] = 2;
++		buf[1] = (uint8_t)type;
++		buf[2] = type == 1 ? 1 : 0;
++		*(uint32_t *)(buf + 4) = len;
++		*(uint16_t *)(buf + 8) = QRTR_NODE_APPS;
++		*(uint16_t *)(buf + 10) = (uint16_t)src_port;
++		*(uint16_t *)(buf + 12) = (uint16_t)dst_node;
++		*(uint16_t *)(buf + 14) = (uint16_t)dst_port;
++		n = 16;
++	} else {
++		uint32_t *h = (uint32_t *)buf;
++		h[0] = 1; h[1] = type; h[2] = QRTR_NODE_APPS; h[3] = src_port;
++		h[4] = type == 1 ? 1 : 0; h[5] = len; h[6] = dst_node; h[7] = dst_port;
++		n = 32;
++	}
++	memcpy(buf + n, payload, len);
++	return gl_send(buf, (n + len + 3) & ~3u);
++}
++
++static void
++qrtr_rx(const uint8_t *p, uint32_t len)
++{
++	uint32_t type, src_node, src_port, dst_port, size, hlen, confirm;
++	if (len >= 32 && *(const uint32_t *)p == 1) {
++		const uint32_t *h = (const uint32_t *)p;
++		type = h[1]; src_node = h[2]; src_port = h[3]; confirm = h[4]; size = h[5]; dst_port = h[7];
++		hlen = 32;
++		gl.q_ver = 1;
++	} else if (len >= 16 && p[0] == 2) {
++		type = p[1]; confirm = p[2] & 1; size = *(const uint32_t *)(p + 4);
++		src_node = *(const uint16_t *)(p + 8); src_port = *(const uint16_t *)(p + 10);
++		dst_port = *(const uint16_t *)(p + 14);
++		src_port = src_port == 0xfffe ? QRTR_PORT_CTRL : src_port;
++		dst_port = dst_port == 0xfffe ? QRTR_PORT_CTRL : dst_port;
++		hlen = 16u + p[3] * 4u;
++		gl.q_ver = 2;
++	} else {
++		printf("VEUX QRTR: t=%u ms: bad packet, %u bytes\n", gl.ms, len);
++		return;
++	}
++	const uint32_t *c = (const uint32_t *)(p + hlen);
++	switch (type) {
++	case 2:	/* HELLO */
++		gl.q_node = src_node;
++		gl.q_hello_rx = true;
++		gl.q_hello_sent = false;
++		printf("VEUX QRTR: t=%u ms: v%u HELLO from node %u\n", gl.ms, gl.q_ver, src_node);
++		break;
++	case 4:	/* NEW_SERVER: service, instance, node, port */
++		if (hlen + 20 <= len && c[1] != 0) {
++			gl.services++;
++			printf("VEUX QRTR: t=%u ms: service %#x instance %#x at node %u port %#x%s\n", gl.ms, c[1], c[2], c[3],
++			    c[4], c[1] == 0x190 ? " (sensors)" : "");
++		}
++		break;
++	case 1:	/* DATA */
++		if (confirm) {
++			uint32_t r[5] = { 7, QRTR_NODE_APPS, dst_port, 0, 0 };
++			qrtr_send(7, dst_port, src_node, src_port, r, sizeof(r));
++		}
++		printf("VEUX QRTR: t=%u ms: data %u bytes from %u:%#x to port %#x\n", gl.ms, size, src_node, src_port, dst_port);
++		break;
++	default:
++		printf("VEUX QRTR: t=%u ms: control type %u from node %u\n", gl.ms, type, src_node);
++		break;
++	}
++}
++
++static bool
++gl_rx_one(void)
++{
++	struct gl_msg m;
++	uint32_t avail = gl_rx_avail(), n;
++	if (avail < sizeof(m)) {
++		return false;
++	}
++	gl_rx_peek(0, &m, sizeof(m));
++	gl.rx_msgs++;
++	switch (m.cmd) {
++	case 0:	/* VERSION */
++		gl_rx_advance(8);
++		printf("VEUX GLINK: t=%u ms: VERSION %u features %#x\n", gl.ms, m.p1, m.p2);
++		if (m.p1 != 0) {
++			gl.features &= m.p2;
++			gl_cmd(1, 1, gl.features);
++		}
++		break;
++	case 1:	/* VERSION_ACK */
++		gl_rx_advance(8);
++		printf("VEUX GLINK: t=%u ms: VERSION_ACK %u features %#x\n", gl.ms, m.p1, m.p2);
++		if (m.p1 != 0 && m.p2 != gl.features) {
++			gl.features &= m.p2;
++			gl_cmd(0, 1, gl.features);
++		}
++		break;
++	case 2: {	/* OPEN */
++		char name[33];
++		bzero(name, sizeof(name));
++		n = (8u + (m.p2 & 0xffff) + 7u) & ~7u;
++		if (avail < n) {
++			return false;
++		}
++		gl_rx_peek(8, name, (m.p2 & 0xffff) < 32 ? (m.p2 & 0xffff) : 32);
++		gl_rx_advance(n);
++		printf("VEUX GLINK: t=%u ms: remote OPEN \"%s\" rcid %u\n", gl.ms, name, m.p1);
++		if (strcmp(name, "IPCRTR") == 0) {
++			gl.rcid = m.p1;
++			gl.remote_open = true;
++			gl_cmd(4, (uint16_t)gl.rcid, 0);
++			if (!gl.open_sent) {
++				gl_open();
++			}
++		}
++		break;
++	}
++	case 4:	/* OPEN_ACK */
++		gl_rx_advance(8);
++		printf("VEUX GLINK: t=%u ms: OPEN_ACK lcid %u\n", gl.ms, m.p1);
++		if (m.p1 == GL_LCID) {
++			gl.open_acked = true;
++		}
++		break;
++	case 3:	/* CLOSE */
++		gl_rx_advance(8);
++		printf("VEUX GLINK: t=%u ms: remote CLOSE rcid %u\n", gl.ms, m.p1);
++		gl_cmd(11, m.p1, 0);
++		if (m.p1 == gl.rcid) {
++			gl.remote_open = false;
++		}
++		break;
++	case 5:	/* INTENT */
++		n = (8u + 8u * m.p2 + 7u) & ~7u;
++		if (m.p2 > 64 || avail < n) {
++			return false;
++		}
++		for (uint32_t i = 0; i < m.p2; i++) {
++			uint32_t pair[2];
++			gl_rx_peek(8 + 8 * i, pair, 8);
++			if (m.p1 == gl.rcid && gl.ri_count < 64) {
++				gl.ri[gl.ri_count].size = pair[0];
++				gl.ri[gl.ri_count].id = pair[1];
++				gl.ri[gl.ri_count].used = false;
++				gl.ri_count++;
++			}
++		}
++		gl_rx_advance(n);
++		gl.intent_req_sent = false;
++		break;
++	case 6:		/* RX_DONE */
++	case 14:	/* RX_DONE_W_REUSE */
++		gl_rx_advance(8);
++		for (unsigned i = 0; i < gl.ri_count; i++) {
++			if (gl.ri[i].id == m.p2) {
++				if (m.cmd == 14) {
++					gl.ri[i].used = false;
++				} else {
++					gl.ri[i] = gl.ri[--gl.ri_count];
++				}
++				break;
++			}
++		}
++		break;
++	case 7:	/* RX_INTENT_REQ */
++		gl_rx_advance(8);
++		gl_intents(1, m.p2 > GL_INTENT_SIZE ? m.p2 : GL_INTENT_SIZE);
++		gl_cmd(8, GL_LCID, 1);
++		break;
++	case 8:	/* RX_INTENT_REQ_ACK */
++		gl_rx_advance(8);
++		if (m.p2 == 0) {
++			gl.intent_req_sent = false;
++		}
++		break;
++	case 11:	/* CLOSE_ACK */
++	case 15:	/* SIGNALS */
++		gl_rx_advance(8);
++		break;
++	case 13:	/* READ_NOTIF */
++		gl_rx_advance(8);
++		ipcc_kick(gl.client, 0);
++		break;
++	case 9:		/* TX_DATA */
++	case 12: {	/* TX_DATA_CONT */
++		uint32_t hdr[2];
++		if (avail < 16) {
++			return false;
++		}
++		gl_rx_peek(8, hdr, 8);
++		if (hdr[0] > GL_INTENT_SIZE) {
++			printf("VEUX GLINK: t=%u ms: chunk of %u bytes, RX stopped\n", gl.ms, hdr[0]);
++			gl.rx = 0;
++			return false;
++		}
++		n = (16u + hdr[0] + 7u) & ~7u;
++		if (avail < n) {
++			return false;
++		}
++		if (m.cmd == 9) {
++			gl.asm_len = 0;
++		}
++		if (gl.asm_len + hdr[0] <= sizeof(gl.asm_buf)) {
++			gl_rx_peek(16, gl.asm_buf + gl.asm_len, hdr[0]);
++			gl.asm_len += hdr[0];
++		}
++		gl_rx_advance(n);
++		if (hdr[1] == 0) {
++			if (m.p1 == gl.rcid) {
++				qrtr_rx(gl.asm_buf, gl.asm_len);
++			}
++			if (gl.features & 1) {
++				gl_cmd(14, GL_LCID, m.p2);
++			} else {
++				gl_cmd(6, GL_LCID, m.p2);
++				gl_intents(1, GL_INTENT_SIZE);
++			}
++		}
++		break;
++	}
++	default:
++		printf("VEUX GLINK: t=%u ms: unknown command %u (%#x %#x), RX stopped\n", gl.ms, m.cmd, m.p1, m.p2);
++		gl.rx = 0;
++		return false;
++	}
++	return true;
++}
++
++static void
++veux_glink_run(uint32_t part, uint16_t client, unsigned seconds)
++{
++	bzero(&gl, sizeof(gl));
++	gl.client = client;
++	gl.features = 1;	/* INTENT_REUSE */
++	gl.next_intent = 1;
++	gl.q_ver = 1;
++	gl.q_node = 0xffffffffu;
++	bool existed = smem_find(part, GL_DESC, NULL) != 0;
++	gl.desc = smem_alloc(part, GL_DESC, 32);
++	gl.tx = smem_alloc(part, GL_FIFO_TX, GL_TX_SIZE);
++	if (!gl.desc || !gl.tx) {
++		printf("VEUX GLINK: SMEM items not allocated (desc %#x tx %#x)\n", gl.desc, gl.tx);
++		return;
++	}
++	printf("VEUX GLINK: descriptor %s at %#x, our TX FIFO at %#x\n", existed ? "made by the remote" : "ours",
++	    gl.desc, gl.tx);
++	wr32(gl.desc + 8, 0);
++	wr32(gl.desc + 4, 0);
++	__asm__ volatile("dsb sy" ::: "memory");
++	gl_cmd(0, 1, gl.features);
++	for (gl.ms = 0; gl.ms < seconds * 1000u; gl.ms++) {
++		if (!gl.rx && gl.rx_msgs == 0) {
++			uint32_t sz = 0;
++			gl.rx = smem_find(part, GL_FIFO_RX, &sz);
++			if (gl.rx) {
++				gl.rx_len = sz;
++				printf("VEUX GLINK: t=%u ms: remote TX FIFO, %u bytes\n", gl.ms, sz);
++			}
++		}
++		for (int i = 0; i < 64 && gl.rx && gl_rx_one(); i++) {
++		}
++		if (gl_up() && !gl.intents_sent) {
++			gl_intents(GL_INTENTS, GL_INTENT_SIZE);
++			gl.intents_sent = true;
++			printf("VEUX GLINK: t=%u ms: IPCRTR open both ways\n", gl.ms);
++		}
++		if (gl_up() && !gl.q_hello_sent) {
++			uint32_t c[5] = { 2, 0, 0, 0, 0 };
++			if (qrtr_send(2, QRTR_PORT_CTRL, gl.q_node, QRTR_PORT_CTRL, c, sizeof(c))) {
++				gl.q_hello_sent = true;
++				printf("VEUX QRTR: t=%u ms: sent HELLO to node %#x\n", gl.ms, gl.q_node);
++			}
++		}
++		if (gl.ms == 2000 && !gl.open_sent && gl.rx) {
++			printf("VEUX GLINK: t=%u ms: the remote did not open IPCRTR, opening it\n", gl.ms);
++			gl_open();
++		}
++		IOSleep(1);
+ 	}
++	printf("VEUX GLINK: after %u s: rx %u msgs, tx %u, IPCRTR %s, remote intents %u, waits %u; qrtr hello %u, %u services\n",
++	    seconds, gl.rx_msgs, gl.tx_msgs, gl_up() ? "UP" : "down", gl.ri_count, gl.drops, gl.q_hello_rx, gl.services);
+ }
+ #endif /* ARM64_BOARD_CONFIG_VEUX */
