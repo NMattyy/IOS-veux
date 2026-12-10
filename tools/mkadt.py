@@ -248,7 +248,13 @@ def build(seed=None, qemu=False, highmem=False):
     ])
 
     product_props = d22ap_product()
-    product = [node('product', [ph()] + product_props)] if product_props else []
+    # /product/haptics: the iPhone X's two flags (closed-loop, supports-3rd-party-haptics). With
+    # closed-loop, MobileGestalt's DeviceSupportsClosedLoopHaptics is true and iOS plays its
+    # vibrations and feedbacks as waveforms on the audio device "Actuator" (our HAL plug-in, whose
+    # samples go to /dev/veux-haptic and the AW8624 motor); without it, it looks for an old-style
+    # vibrator that the iPhone X never had. After hakios-malmo's iOS 16.5 port (its mkidentity.py).
+    haptics = node('haptics', [ph(), ('closed-loop', u32(1)), ('supports-3rd-party-haptics', u32(1))])
+    product = [node('product', [ph()] + product_props, [haptics])] if product_props else []
 
     # Panic log region. /pram reg = <phys size>; it sits just above the
     # dram-size we expose, so XNU maps it but never allocates into it.
