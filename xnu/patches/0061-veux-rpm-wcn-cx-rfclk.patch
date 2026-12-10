@@ -1,0 +1,28 @@
+diff --git a/bsd/dev/veux_rpmglink.c b/bsd/dev/veux_rpmglink.c
+--- a/bsd/dev/veux_rpmglink.c
++++ b/bsd/dev/veux_rpmglink.c
+@@ -292,6 +292,14 @@ rpm_thread(void *arg __unused, wait_result_t wr __unused)
+ 		{ 0x616f646cu, 2, 1304000, "ldoa2 (BT core)" },
+ 		{ 0x616f646cu, 16, 1700000, "ldoa16 (BT xtal)" },
+ 		{ 0x616f646cu, 23, 3000000, "ldoa23 (BT pa)" },
++		/*
++		 * The WCN3990's digital core rail and its second 3 V chain: in the vendor DT on the Wi-Fi node
++		 * (qcom,icnss: vdd-cx-mx = pmr735a ldoe2 at 0.64 V, vdd-3.3-ch1 = ldoa21), which Android powers at
++		 * boot, so the Bluetooth node does not list them. On the phone (10/12/2026) the five Bluetooth
++		 * supplies alone were acked and the chip stayed silent.
++		 */
++		{ 0x656f646cu, 2, 640000, "ldoe2 (WCN cx-mx)" },
++		{ 0x616f646cu, 21, 3000000, "ldoa21 (WCN ch1)" },
+ 	};
+ 	bool all = true;
+ 	for (unsigned i = 0; i < sizeof(sup) / sizeof(sup[0]); i++) {
+@@ -299,6 +307,9 @@ rpm_thread(void *arg __unused, wait_result_t wr __unused)
+ 		all &= rpm_set(sup[i].type, sup[i].id, 0x6e657773u /* "swen" */, 1, sup[i].name);
+ 		IOSleep(5);
+ 	}
++	/* The RF reference clock buffers (clka 4 = rf_clk1, 5 = rf_clk2), which feed the WCN chip's XO. */
++	all &= rpm_set(0x616b6c63u /* "clka" */, 4, 0x62616e45u /* "Enab" */, 1, "rf_clk1");
++	all &= rpm_set(0x616b6c63u, 5, 0x62616e45u, 1, "rf_clk2");
+ 	bt_ready = all;
+ 	printf("VEUX RPM: Bluetooth supplies %s\n", all ? "on (acked)" : "NOT all acked");
+ }
