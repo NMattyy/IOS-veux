@@ -1,0 +1,360 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -119,6 +119,7 @@ bsd/dev/veux_rpm.c			standard
+ bsd/dev/veux_scm.c			standard
+ bsd/dev/veux_smem.c			standard
+ bsd/dev/veux_fat.c			standard
++bsd/dev/veux_rpmglink.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -77,6 +77,7 @@ void veux_rpm_probe(void);
+ void veux_scm_probe(void);
+ void veux_adsp_start(void);
+ void veux_modem_start(void);
++void veux_rpm_bt_start(void);
+ int veux_spmi_init(void);
+ int veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ extern int veux_spmi_last_error;
+@@ -971,6 +972,7 @@ veux_gpu_init(void)
+ 	(void)PE_parse_boot_argn("veuxgpu", &on, sizeof(on));
+ 	gpu_mode = on;
+ 	veux_scm_probe();	/* TrustZone's PAS: zap shader, ADSP, modem (read-only questions) */
++	veux_rpm_bt_start();	/* veuxrpmbt=1: the Bluetooth supplies through the RPM, 30 s after boot */
+ 	veux_modem_start();	/* veuxmodem=1: the modem through TrustZone, 180 s after boot */
+ 	veux_adsp_start();	/* veuxadsp=1: the ADSP through TrustZone, 30 s after boot */
+ 	veux_rpm_probe();	/* the GX rail will be requested from the RPM */
+diff --git a/bsd/dev/veux_rpmglink.c b/bsd/dev/veux_rpmglink.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_rpmglink.c
+@@ -0,0 +1,325 @@
++/*
++ * veux: requests to the RPM (resource power manager) over GLINK in its message RAM (vendor DT
++ * memory@045f0000, 0x7000; rpm-glink doorbell IPCC client 0 signal 0), boot-arg veuxrpmbt=1.
++ *
++ * On this phone any access to the message RAM from offset 0x1000 up, by the CPU or the GPU, switches
++ * the phone off a minute later (notes.md, 10/12/2026); offsets 0x0-0xffc read fine. Linux finds the
++ * two FIFOs through the table at 0x6f00, which is in the forbidden part. ios-spes (SM6225, the same
++ * 0x7000 message RAM) found them at 0x200 (APPS -> RPM) and 0x900 (RPM -> APPS), each a tail word, a
++ * head word and 0x6f8 bytes of data: all below 0x1000. They are used without the table, after
++ * checking that both indexes look like FIFO indexes. Port of ios-spes 0098 (spes_rpm_* and the
++ * rpm_requests vote) and Linux qcom_glink_rpm.c / qcom_smd-regulator.c.
++ *
++ * Then the Bluetooth chip's supplies (vendor DT bt_wcn3990, minimum voltages of its
++ * qcom,bt-vdd-*-config, what Android asks): smpa5 0.984 V, ldoa9 1.7 V (I/O), ldoa2 1.304 V (core),
++ * ldoa16 1.7 V (XTAL), ldoa23 3.0 V (PA). Each: "uv" then "swen" = 1. Logged "VEUX RPM:".
++ */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <string.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void IOSleep(unsigned int milliseconds);
++extern void IODelay(unsigned microseconds);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++void veux_rpm_bt_start(void);
++bool veux_rpm_bt_ready(void);
++
++#define TX_OFF	0x200u
++#define RX_OFF	0x900u
++#define FIFO_SZ	0x6f8u
++
++static vm_offset_t ram, ipcc;
++static bool bt_ready;
++
++struct rmsg { uint16_t cmd, p1; uint32_t p2; } __attribute__((packed));
++
++static uint32_t
++r32(uint32_t off)
++{
++	if (off >= 0x1000u) {	/* never: see above */
++		panic("VEUX RPM: read at %#x", off);
++	}
++	return *(volatile uint32_t *)(ram + off);
++}
++
++static void
++w32(uint32_t off, uint32_t v)
++{
++	if (off >= 0x1000u) {
++		panic("VEUX RPM: write at %#x", off);
++	}
++	*(volatile uint32_t *)(ram + off) = v;
++}
++
++static void
++kick(void)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(ipcc + 0x0c) = 0;	/* IPCC_REG_SEND_ID: client 0, signal 0 */
++}
++
++static void
++tx(const void *data, uint32_t len)
++{
++	uint32_t head = r32(TX_OFF + 4), aligned = (len + 7u) & ~7u;
++	const uint8_t *s = data;
++	for (uint32_t i = 0; i < aligned; i += 4) {
++		uint32_t w = 0;
++		for (uint32_t b = 0; b < 4 && i + b < len; b++) {
++			w |= (uint32_t)s[i + b] << (8 * b);
++		}
++		w32(TX_OFF + 8 + head, w);
++		head += 4;
++		if (head >= FIFO_SZ) {
++			head = 0;
++		}
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	w32(TX_OFF + 4, head);
++	kick();
++}
++
++static uint32_t
++rx_avail(void)
++{
++	uint32_t t = r32(RX_OFF), h = r32(RX_OFF + 4);
++	return h >= t ? h - t : FIFO_SZ - t + h;
++}
++
++static void
++rx_peek(uint32_t rel, void *dst, uint32_t len)
++{
++	uint32_t pos = r32(RX_OFF) + rel;
++	while (pos >= FIFO_SZ) {
++		pos -= FIFO_SZ;
++	}
++	uint8_t *o = dst;
++	for (uint32_t i = 0; i < len; i += 4) {
++		uint32_t w = r32(RX_OFF + 8 + pos);
++		for (uint32_t b = 0; b < 4 && i + b < len; b++) {
++			o[i + b] = (uint8_t)(w >> (8 * b));
++		}
++		pos += 4;
++		if (pos >= FIFO_SZ) {
++			pos = 0;
++		}
++	}
++}
++
++static void
++rx_advance(uint32_t n)
++{
++	uint32_t t = r32(RX_OFF) + n;
++	while (t >= FIFO_SZ) {
++		t -= FIFO_SZ;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	w32(RX_OFF, t);
++}
++
++/* Next message within ms milliseconds; data payload (TX_DATA) into pl. */
++static bool
++rx_next(struct rmsg *m, void *pl, uint32_t plmax, uint32_t *pllen, unsigned ms)
++{
++	for (unsigned t = 0; t <= ms; t++) {
++		uint32_t avail = rx_avail();
++		if (avail >= 8) {
++			rx_peek(0, m, 8);
++			if (m->cmd == 9 || m->cmd == 12) {
++				uint32_t dh[2];
++				if (avail < 16) {
++					goto wait;
++				}
++				rx_peek(8, dh, 8);
++				if (dh[0] == 0 || dh[0] > FIFO_SZ) {
++					printf("VEUX RPM: bad chunk size %#x\n", dh[0]);
++					rx_advance(8);
++					return false;
++				}
++				uint32_t al = (dh[0] + 7u) & ~7u;
++				if (avail < 16 + al) {
++					goto wait;
++				}
++				uint32_t n = dh[0] < plmax ? dh[0] : plmax;
++				if (pl) {
++					rx_peek(16, pl, n);
++				}
++				if (pllen) {
++					*pllen = n;
++				}
++				rx_advance(16 + al);
++				return true;
++			}
++			if (m->cmd == 2) {
++				uint32_t al = ((m->p2 & 0xffff) + 7u) & ~7u;
++				if (avail < 8 + al) {
++					goto wait;
++				}
++				char name[33];
++				bzero(name, sizeof(name));
++				rx_peek(8, name, (m->p2 & 0xffff) < 32 ? (m->p2 & 0xffff) : 32);
++				printf("VEUX RPM: remote OPEN \"%s\" rcid %u\n", name, m->p1);
++				rx_advance(8 + al);
++				if (pllen) {
++					*pllen = 0;
++				}
++				return true;
++			}
++			rx_advance(8);
++			if (pllen) {
++				*pllen = 0;
++			}
++			return true;
++		}
++wait:
++		IOSleep(1);
++	}
++	return false;
++}
++
++static uint32_t msg_id;
++
++/* One rpm_requests message: resource type/id, active set, KVPs (key, 4-byte value). Waits for the ack. */
++static bool
++rpm_set(uint32_t type, uint32_t id, uint32_t key, uint32_t value, const char *what)
++{
++	struct {
++		struct rmsg g;
++		uint32_t chunk, left;
++		uint32_t service, req_len;
++		uint32_t msg_id, set, type, id, data_len;
++		uint32_t key, size, value;
++	} __attribute__((packed)) r;
++	bzero(&r, sizeof(r));
++	r.g.cmd = 9;
++	r.g.p1 = 1;
++	r.chunk = 40;
++	r.service = 0x00716572u;	/* "req" */
++	r.req_len = 32;
++	r.msg_id = ++msg_id;
++	r.set = 0;			/* active */
++	r.type = type;
++	r.id = id;
++	r.data_len = 12;
++	r.key = key;
++	r.size = 4;
++	r.value = value;
++	tx(&r, sizeof(r));
++	struct rmsg m;
++	uint32_t ack[8], n = 0;
++	for (int i = 0; i < 20; i++) {
++		if (rx_next(&m, ack, sizeof(ack), &n, 50) && m.cmd == 9) {
++			/* ack: service "msg", length, then msg id and an error string if any */
++			printf("VEUX RPM: %s: ack %u bytes [%#x %#x %#x %#x]\n", what, n, ack[0], ack[1], n > 8 ? ack[2] : 0,
++			    n > 12 ? ack[3] : 0);
++			return true;
++		}
++	}
++	printf("VEUX RPM: %s: no ack\n", what);
++	return false;
++}
++
++static void
++rpm_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	IOSleep(30000);
++	ram = ml_io_map(0x045f0000u, 0x1000u);	/* only the first 4 KiB, on purpose */
++	ipcc = ml_io_map(0x00208000u, 0x1000u);
++	if (!ram || !ipcc) {
++		return;
++	}
++	uint32_t tt = r32(TX_OFF), th = r32(TX_OFF + 4), rt = r32(RX_OFF), rh = r32(RX_OFF + 4);
++	printf("VEUX RPM: FIFO indexes: to RPM tail %#x head %#x, from RPM tail %#x head %#x\n", tt, th, rt, rh);
++	if (tt >= FIFO_SZ || th >= FIFO_SZ || rt >= FIFO_SZ || rh >= FIFO_SZ || ((tt | th | rt | rh) & 3u)) {
++		printf("VEUX RPM: these are not FIFO indexes here: stopping\n");
++		return;
++	}
++	/* Whatever the bootloader left unread is stale: drop it. */
++	w32(RX_OFF, rh);
++	struct rmsg v = { 0, 1, 0 };	/* VERSION 1, no features */
++	tx(&v, 8);
++	bool their_ack = false, our_version_acked = false, opened = false;
++	uint16_t rcid = 0;
++	struct rmsg m;
++	for (int i = 0; i < 100 && !(our_version_acked && their_ack); i++) {
++		if (!rx_next(&m, NULL, 0, NULL, 50)) {
++			continue;
++		}
++		printf("VEUX RPM: rx cmd %u p1 %u p2 %#x\n", m.cmd, m.p1, m.p2);
++		if (m.cmd == 0) {
++			struct rmsg a = { 1, m.p1, 0 };
++			tx(&a, 8);
++			their_ack = true;
++		} else if (m.cmd == 1) {
++			our_version_acked = true;
++			their_ack = true;	/* an ack is enough to go on */
++		}
++	}
++	if (!our_version_acked) {
++		printf("VEUX RPM: no VERSION_ACK: stopping\n");
++		return;
++	}
++	struct { struct rmsg g; char name[16]; } __attribute__((packed)) o = { { 2, 1, 13 }, "rpm_requests" };
++	tx(&o, sizeof(o));
++	for (int i = 0; i < 100 && !(opened && rcid); i++) {
++		if (!rx_next(&m, NULL, 0, NULL, 50)) {
++			continue;
++		}
++		if (m.cmd == 4 && m.p1 == 1) {
++			opened = true;
++		} else if (m.cmd == 2) {
++			rcid = m.p1;
++			struct rmsg a = { 4, m.p1, 0 };
++			tx(&a, 8);
++		} else {
++			printf("VEUX RPM: rx cmd %u p1 %u p2 %#x\n", m.cmd, m.p1, m.p2);
++		}
++	}
++	if (!opened || !rcid) {
++		printf("VEUX RPM: rpm_requests not open (ack %d, rcid %u): stopping\n", opened, rcid);
++		return;
++	}
++	printf("VEUX RPM: rpm_requests open (rcid %u)\n", rcid);
++	static const struct { uint32_t type, id, uv; const char *name; } sup[] = {
++		{ 0x61706d73u, 5, 984000, "smpa5 (BT smps)" },
++		{ 0x616f646cu, 9, 1700000, "ldoa9 (BT io)" },
++		{ 0x616f646cu, 2, 1304000, "ldoa2 (BT core)" },
++		{ 0x616f646cu, 16, 1700000, "ldoa16 (BT xtal)" },
++		{ 0x616f646cu, 23, 3000000, "ldoa23 (BT pa)" },
++	};
++	bool all = true;
++	for (unsigned i = 0; i < sizeof(sup) / sizeof(sup[0]); i++) {
++		all &= rpm_set(sup[i].type, sup[i].id, 0x00007675u /* "uv" */, sup[i].uv, sup[i].name);
++		all &= rpm_set(sup[i].type, sup[i].id, 0x6e657773u /* "swen" */, 1, sup[i].name);
++		IOSleep(5);
++	}
++	bt_ready = all;
++	printf("VEUX RPM: Bluetooth supplies %s\n", all ? "on (acked)" : "NOT all acked");
++}
++
++bool
++veux_rpm_bt_ready(void)
++{
++	return bt_ready;
++}
++
++void
++veux_rpm_bt_start(void)
++{
++	int on = 0;
++	(void)PE_parse_boot_argn("veuxrpmbt", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	thread_t t;
++	if (kernel_thread_start(rpm_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */
