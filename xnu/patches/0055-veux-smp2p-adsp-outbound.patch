@@ -1,0 +1,231 @@
+diff --git a/bsd/dev/veux_scm.c b/bsd/dev/veux_scm.c
+--- a/bsd/dev/veux_scm.c
++++ b/bsd/dev/veux_scm.c
+@@ -278,6 +278,7 @@ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ void veux_adsp_start(void);
+ void veux_smem_dump(const char *when);
++void veux_smp2p_adsp(void);
+ 
+ static void
+ adsp_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -297,9 +298,10 @@ adsp_thread(void *arg __unused, wait_result_t wr __unused)
+ 	IOSleep(3000);
+ 	bool ok = veux_pas_load("adsp", 1, (const uint8_t *)fw, fwsize, 0x86700000ull, 0x2c00000u);
+ 	printf("VEUX PAS: adsp %s\n", ok ? "started by TrustZone" : "NOT started");
+-	for (int i = 0; i < 3 && ok; i++) {
+-		IOSleep(10000);
+-		veux_smem_dump("after adsp");
++	/* On the phone (10/12/2026) the ADSP then made its SMP2P item 443 with no entries: answer it. */
++	if (ok) {
++		IOSleep(2000);
++		veux_smp2p_adsp();
+ 	}
+ }
+ 
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+--- a/bsd/dev/veux_smem.c
++++ b/bsd/dev/veux_smem.c
+@@ -101,4 +101,202 @@ veux_smem_dump(const char *when)
+ 		}
+ 	}
+ }
++
++/*
++ * Step 2: our side of the ADSP's SMP2P edge (vendor DT qcom,smp2p-adsp: qcom,smem = <443 429>, inbound
++ * first; local pid 0, remote pid 2; doorbell IPCC client 3 signal 2). On the phone (10/12/2026) the
++ * ADSP, once started, made its item 443 (2 -> 0) with no entries. Linux's smp2p.c allocates the
++ * outbound item (429) in the APPS-ADSP partition, writes its header (16 entries), validates it by
++ * writing the version last, adds the "master-kernel" entry (qcom_q6v5's stop bit) and rings the
++ * doorbell. SMEM allocation as Linux's qcom_smem_alloc_private, under hardware mutex 3 (TCSR mutex,
++ * 0x340000 + 3 * 0x1000; APPS takes it by writing its id 1 and reading it back).
++ */
++extern void IODelay(unsigned microseconds);
++extern void IOSleep(unsigned int milliseconds);
++void veux_smp2p_adsp(void);
++
++static void
++wr32(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(smem + off) = v;
++}
++
++static void
++wr16(uint32_t off, uint16_t v)
++{
++	*(volatile uint16_t *)(smem + off) = v;
++}
++
++static vm_offset_t smem_mutex;
++
++static bool
++smem_lock(void)
++{
++	if (!smem_mutex) {
++		smem_mutex = ml_io_map(0x00340000u + 3u * 0x1000u, 0x1000);
++		if (!smem_mutex) {
++			return false;
++		}
++	}
++	for (unsigned t = 0; t < 100000; t++) {
++		*(volatile uint32_t *)smem_mutex = 1u;
++		__asm__ volatile("dsb sy" ::: "memory");
++		if (*(volatile uint32_t *)smem_mutex == 1u) {
++			return true;
++		}
++		IODelay(10);
++	}
++	printf("VEUX SMEM: hardware mutex 3 held by %#x\n", *(volatile uint32_t *)smem_mutex);
++	return false;
++}
++
++static void
++smem_unlock(void)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint32_t *)smem_mutex = 0;
++}
++
++/* The partition shared by APPS (0) and host: its offset, or 0. */
++static uint32_t
++smem_partition(uint16_t host)
++{
++	uint32_t pt = SMEM_SIZE - 0x1000u;
++	uint32_t n = rd32(pt + 8);
++	for (uint32_t i = 0; i < n && i < 32; i++) {
++		uint32_t e = pt + 32 + i * 48;
++		uint16_t h0 = rd16(e + 12), h1 = rd16(e + 14);
++		if ((h0 == 0 && h1 == host) || (h0 == host && h1 == 0)) {
++			uint32_t off = rd32(e);
++			return rd32(off) == 0x54525024u ? off : 0;
++		}
++	}
++	return 0;
++}
++
++/* An item of the partition: its data offset (and size), or 0. */
++static uint32_t
++smem_find(uint32_t part, uint16_t item, uint32_t *size)
++{
++	uint32_t free_unc = rd32(part + 12), p = part + 32;
++	for (unsigned k = 0; k < 512 && p + 16 <= part + free_unc; k++) {
++		if (rd16(p) != 0xa5a5u) {
++			return 0;
++		}
++		uint32_t isize = rd32(p + 4), data = p + 16 + rd16(p + 10);
++		if (rd16(p + 2) == item) {
++			if (size) {
++				*size = isize - rd16(p + 8);
++			}
++			return data;
++		}
++		p = data + isize;
++	}
++	return 0;
++}
++
++static uint32_t
++smem_alloc(uint32_t part, uint16_t item, uint32_t size)
++{
++	uint32_t got = smem_find(part, item, NULL);
++	if (got) {
++		return got;
++	}
++	if (!smem_lock()) {
++		return 0;
++	}
++	uint32_t free_unc = rd32(part + 12), free_cached = rd32(part + 16);
++	uint32_t asize = (size + 7u) & ~7u;
++	if (free_unc + 16u + asize > free_cached) {
++		smem_unlock();
++		printf("VEUX SMEM: partition full (%#x + %#x > %#x)\n", free_unc, asize, free_cached);
++		return 0;
++	}
++	uint32_t h = part + free_unc;
++	wr16(h, 0xa5a5u);
++	wr16(h + 2, item);
++	wr32(h + 4, asize);
++	wr16(h + 8, (uint16_t)(asize - size));
++	wr16(h + 10, 0);
++	wr32(h + 12, 0);
++	for (uint32_t b = 0; b < asize; b += 4) {
++		wr32(h + 16 + b, 0);
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	wr32(part + 12, free_unc + 16u + asize);
++	smem_unlock();
++	return h + 16;
++}
++
++static vm_offset_t ipcc;
++
++static void
++ipcc_kick(uint16_t client, uint16_t signal)
++{
++	if (!ipcc) {
++		ipcc = ml_io_map(0x00208000u, 0x1000);
++	}
++	if (ipcc) {
++		__asm__ volatile("dsb sy" ::: "memory");
++		*(volatile uint32_t *)(ipcc + 0x0c) = ((uint32_t)client << 16) | signal;	/* IPCC_REG_SEND_ID */
++	}
++}
++
++void
++veux_smp2p_adsp(void)
++{
++	if (!smem && !(smem = ml_io_map(SMEM_PA, SMEM_SIZE))) {
++		return;
++	}
++	uint32_t part = smem_partition(2);
++	if (!part) {
++		printf("VEUX SMP2P: no APPS-ADSP partition\n");
++		return;
++	}
++	uint32_t out = smem_alloc(part, 429, 20u + 16u * 20u);
++	if (!out) {
++		printf("VEUX SMP2P: item 429 not allocated\n");
++		return;
++	}
++	if (rd32(out) != 0x504d5324u) {
++		wr32(out, 0x504d5324u);			/* "$SMP" */
++		wr16(out + 8, 0);			/* local pid: APPS */
++		wr16(out + 10, 2);			/* remote pid: ADSP */
++		wr16(out + 12, 16);			/* total entries */
++		wr16(out + 14, 0);			/* valid entries */
++		wr32(out + 16, 0);			/* flags */
++		*(volatile uint8_t *)(smem + out + 5) = 1;	/* features: SSR ack */
++		__asm__ volatile("dsb sy" ::: "memory");
++		*(volatile uint8_t *)(smem + out + 4) = 1;	/* version: the item is valid */
++		ipcc_kick(3, 2);
++		IOSleep(100);
++		static const char name[16] = "master-kernel";
++		for (unsigned c = 0; c < 16; c += 4) {
++			wr32(out + 20 + c, *(const uint32_t *)(name + c));
++		}
++		wr32(out + 36, 0);
++		__asm__ volatile("dsb sy" ::: "memory");
++		wr16(out + 14, 1);
++		ipcc_kick(3, 2);
++	}
++	printf("VEUX SMP2P: item 429 at %#x: version %u, %u entries\n", out, *(volatile uint8_t *)(smem + out + 4),
++	    rd16(out + 14));
++	/* Watch the ADSP's item for a minute: its entries and their bits (ready = bit 1 of slave-kernel). */
++	uint32_t last = 0xffffffffu;
++	for (int t = 0; t < 60; t++) {
++		uint32_t isize = 0, in = smem_find(part, 443, &isize);
++		uint32_t sig = in ? (rd16(in + 14) << 16) ^ rd32(in + 16) : 0;
++		for (unsigned e = 0; in && e < rd16(in + 14) && e < 16; e++) {
++			sig = sig * 31u + rd32(in + 20 + e * 20 + 16);
++		}
++		if (sig != last) {
++			last = sig;
++			if (in) {
++				smp2p_dump(in, isize, 443);
++			}
++			printf("VEUX SMP2P: our flags %#x\n", rd32(out + 16));
++		}
++		IOSleep(1000);
++	}
++}
+ #endif /* ARM64_BOARD_CONFIG_VEUX */
