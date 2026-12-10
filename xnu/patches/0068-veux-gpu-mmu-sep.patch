@@ -1,0 +1,15 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -378,7 +378,10 @@ gpu_mmu_enable(vm_offset_t cb)
+ 	gpu_wr(cb, 0x0, 0);					/* SCTLR: off while programming */
+ 	gpu_wr(cb, 0x38, 0x44u);				/* MAIR0: attr0 Normal NC */
+ 	gpu_wr(cb, 0x3c, 0);
+-	gpu_wr(cb, 0x10, 2u);					/* TCR2: PASize 40 bits */
++	/* TCR2: PASize 40 bits, SEP 7 (sign-extension bit = the bus's top bit, as Linux arm-smmu sets).
++	 * k37 on the phone (10/12/2026): with SEP 0 (bit 31) every address above 4 GiB failed the
++	 * sign-extension check: translation fault (FSR 0x402) at the SQE microcode, FAR 0x105fb4000. */
++	gpu_wr(cb, 0x10, 2u | (7u << 15));
+ 	gpu_wr(cb, 0x30, 25u | (1u << 23));			/* TCR: T0SZ 25, 4K, walks NC, EPD1 */
+ 	gpu_wr(cb, 0x20, (uint32_t)gmmu.l1_pa);			/* TTBR0, ASID 0 */
+ 	gpu_wr(cb, 0x24, (uint32_t)(gmmu.l1_pa >> 32));

@@ -23,6 +23,12 @@ phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/
   0x500000 (DT resource 0x400000 + REG_BASE 0x100000, as touch and gauge already use). The
   Bluetooth driver had the same wrong base: its UART pins (61-64) were never muxed, which may be
   why the WCN3990 never answered. 0067 fixes both.
+- k37 (0067), on the phone: booted normally and VIBRATED (user felt it). Log: "AW8624 at 0x5a:
+  answered, id 0x24", "buzz 300 ms: all writes acked". Bluetooth: SW_CTRL high, and the chip
+  answered the EDL version request for the first time: product 0xa, patch 1, rom 513 (0x201),
+  soc 0x40020150 (24 bytes). GPU: translation turned on without freezing, but the CP stalled:
+  context bank fault FSR 0x402 (translation fault) at FAR 0x105fb4000 = the SQE microcode.
+  Cause: TCR2.SEP 0 (sign bit 31) makes every address above 4 GiB fail. 0068 sets SEP 7.
 
 ## Wi-Fi, Bluetooth, GPS, motion sensors: what they hang on (research, 10/12/2026)
 
