@@ -43,7 +43,14 @@ sudo mkdir -p "$MNT"
 sudo mount -t hfsplus -o loop,force "$IMG" "$MNT"
 # SYSTEM_APPS=1: also move the removable system apps (Calendar, Notes, Weather...) into /Applications,
 # so they appear on the Home Screen (they are otherwise installed only by data migration, which is skipped).
-sudo python3 -I "$T/veux-root-tweaks.py" ${SYSTEM_APPS:+$([[ $SYSTEM_APPS == 1 ]] && echo --system-apps)} "$MNT"
+# TORCH=1: Control Center's flashlight on the kernel's torch. Builds userland/veuxtorch with the public
+# iOS SDK (SDK=path to iPhoneOS16.x.sdk, from github.com/theos/sdks); boot image with mkpayload.py --flashlight.
+torch_arg=()
+if [[ ${TORCH:-0} == 1 ]]; then
+  "$(dirname "$T")/userland/veuxtorch/build.sh" >/dev/null
+  torch_arg=(--torch "$(dirname "$T")/userland/veuxtorch/out/libveuxtorch.dylib")
+fi
+sudo python3 -I "$T/veux-root-tweaks.py" ${SYSTEM_APPS:+$([[ $SYSTEM_APPS == 1 ]] && echo --system-apps)} "${torch_arg[@]}" "$MNT"
 
 echo "== 3/5 empty-file check (Apple's own empty files plus hard links: a few hundred)"
 # Linux hfsplus cannot look up a few non-ASCII names (Thai Shortcuts examples): ignore find's errors.
