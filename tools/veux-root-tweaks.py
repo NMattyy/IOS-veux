@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Apply the VEUX bring-up changes to an iOS root made by tools/mkiosroot.sh.
 
-  sudo veux-root-tweaks.py [--system-apps] [--torch LIBVEUXTORCH] MOUNTED_ROOT
+  sudo veux-root-tweaks.py [--system-apps] [--torch LIBVEUXTORCH] [--gputest VEUXGPUTEST] MOUNTED_ROOT
 
 MOUNTED_ROOT is the HFS+ image mounted read-write (Linux: run
 `fsck.hfsplus -fy` on the image, then `mount -t hfsplus -o loop,force`).
@@ -30,6 +30,10 @@ screen (image versions v8-v14 in abujcec/ios-port-veux NOTES.md):
   torch           only with --torch FILE: libveuxtorch.dylib (userland/veuxtorch) put in
                   /usr/lib/veux and loaded into SpringBoard (DYLD_INSERT_LIBRARIES in its
                   launchd job): Control Center's flashlight lights the kernel's torch.
+  gputest         only with --gputest FILE: veuxgputest (userland/veuxgputest) in
+                  /usr/local/bin, run once at boot by a launchd job, output on
+                  /dev/console (the kernel log): one command buffer from a program
+                  through the kernel's VeuxGPU service.
                   Needs a kernel that answers dyld's AMFI policy call (patch 0041) and
                   the boot image made with mkpayload.py --flashlight
   activation      mobileactivationd data ark seeded; the actual Activated state
@@ -148,6 +152,28 @@ def torch(root, dylib):
     print(f'torch: libveuxtorch.dylib installed, SpringBoard jobs changed: {len(jobs)}')
 
 
+def gputest(root, binary):
+    d = os.path.join(root, 'usr/local/bin')
+    os.makedirs(d, exist_ok=True)
+    dst = os.path.join(d, 'veuxgputest')
+    shutil.copyfile(binary, dst)
+    os.chown(dst, 0, 0)
+    os.chmod(dst, 0o755)
+    path = os.path.join(root, 'System/Library/xpc/launchd.plist')
+    st = os.stat(path)
+    plist = load(path)
+    plist['LaunchDaemons']['/System/Library/LaunchDaemons/com.veux.gputest.plist'] = {
+        'Label': 'com.veux.gputest',
+        'ProgramArguments': ['/usr/local/bin/veuxgputest'],
+        'RunAtLoad': True,
+        'UserName': 'root',
+        'StandardOutPath': '/dev/console',
+        'StandardErrorPath': '/dev/console',
+    }
+    save(path, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
+    print('gputest: veuxgputest installed, run once at boot')
+
+
 def staged_apps(root):
     src = os.path.join(root, 'private/var/staged_system_apps')
     moved = 0
@@ -172,6 +198,11 @@ def main():
         i = args.index('--torch')
         torch_lib = args[i + 1]
         del args[i:i + 2]
+    gputest_bin = None
+    if '--gputest' in args:
+        i = args.index('--gputest')
+        gputest_bin = args[i + 1]
+        del args[i:i + 2]
     if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')):
         sys.exit(__doc__)
     root = args[0]
@@ -183,6 +214,8 @@ def main():
         staged_apps(root)
     if torch_lib:
         torch(root, torch_lib)
+    if gputest_bin:
+        gputest(root, gputest_bin)
     merge_pref(root, 'com.apple.migration', {
         'LastSystemVersion': BUILD,
         'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD}})

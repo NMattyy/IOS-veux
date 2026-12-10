@@ -50,6 +50,11 @@ if [[ ${TORCH:-0} == 1 ]]; then
   "$(dirname "$T")/userland/veuxtorch/build.sh" >/dev/null
   torch_arg=(--torch "$(dirname "$T")/userland/veuxtorch/out/libveuxtorch.dylib")
 fi
+# GPUTEST=1: veuxgputest (userland/veuxgputest) run once at boot, output in the kernel log.
+if [[ ${GPUTEST:-0} == 1 ]]; then
+  "$(dirname "$T")/userland/veuxgputest/build.sh" >/dev/null
+  torch_arg+=(--gputest "$(dirname "$T")/userland/veuxgputest/out/veuxgputest")
+fi
 sudo python3 -I "$T/veux-root-tweaks.py" ${SYSTEM_APPS:+$([[ $SYSTEM_APPS == 1 ]] && echo --system-apps)} "${torch_arg[@]}" "$MNT"
 
 echo "== 3/5 empty-file check (Apple's own empty files plus hard links: a few hundred)"
