@@ -113,4 +113,5 @@ These are not boot-args: they are set when the shim boot image is built (`./buil
 | `--cmdline '...'` | the boot-args above |
 | `--logo FILE` | Apple's boot logo (`applelogo@3x~iphone.im4p` from the IPSW), shown from the start of the boot |
 | `--gpufw FILE` | your phone's own `a630_sqe.fw` (vendor partition), only for `veuxgpu=4` |
+| `--serial TEXT` | the serial number iOS reads (Settings > General > About). Default `VEUX00000000`, made up. The model number (MQA52), region (LL/A) and regulatory model (A1901) are an iPhone X's, like the rest of the identity iOS sees |
 | `--ramdisk FILE` | a root image in memory, booted with `rd=md0` instead of `rd=ufsroot0` |

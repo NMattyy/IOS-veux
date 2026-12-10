@@ -170,6 +170,32 @@ def add_gpu_sqe_to_adt(adt_blob, fw_path):
     return adt.serialize(root)
 
 
+# Synthetic identity, not any real device's: iBoot fills these from the phone's syscfg on an
+# iPhone. XNU publishes serial-number as IOPlatformSerialNumber (IOPlatformExpert.cpp);
+# MobileGestalt reads it and the others for Settings > General > About. Model and region are
+# an iPhone X's (iPhone10,3, A1901), which is the userland identity the ADT already gives.
+DEFAULT_SERIAL = 'VEUX00000000'
+IDENTITY = {
+    'model-number': 'MQA52',
+    'region-info': 'LL/A',
+    'regulatory-model-number': 'A1901',
+}
+
+
+def add_identity_to_adt(adt_blob, serial):
+    """Return the ADT with root serial-number, mlb-serial-number, model-number, region-info and
+    regulatory-model-number, each only if the ADT does not have it already."""
+    root, _ = adt.parse(adt_blob)
+    have = {name for name, _, _ in root.props}
+    props = dict(IDENTITY)
+    props['serial-number'] = serial
+    props['mlb-serial-number'] = serial
+    for name, value in props.items():
+        if name not in have:
+            root.props.append((name, 0, value.encode() + b'\0'))
+    return adt.serialize(root)
+
+
 def adt_dram(adt_blob):
     """Kernel-managed RAM <base, size> from the ADT's /chosen dram-base/dram-size."""
     root, _ = adt.parse(adt_blob)
@@ -178,7 +204,8 @@ def adt_dram(adt_blob):
             struct.unpack('<Q', chosen.prop('dram-size'))[0])
 
 
-def build(kernel_path, adt_path, cmdline, ramdisk_path=None, logo_path=None, gpufw_path=None):
+def build(kernel_path, adt_path, cmdline, ramdisk_path=None, logo_path=None, gpufw_path=None,
+          serial=DEFAULT_SERIAL):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
@@ -196,6 +223,7 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, logo_path=None, gpu
         adt_blob = add_logo_to_adt(adt_blob, logo_path)
     if gpufw_path:
         adt_blob = add_gpu_sqe_to_adt(adt_blob, gpufw_path)
+    adt_blob = add_identity_to_adt(adt_blob, serial)
     # The ADT decides where the kernel's RAM is (mkadt.py --highmem).
     PHYS_BASE, MEM_SIZE = adt_dram(adt_blob)
     pieces = [(s['vmaddr'], s['vmsize'], buf[s['fileoff']:s['fileoff'] + s['filesize']]) for s in segs]
@@ -242,8 +270,10 @@ if __name__ == '__main__':
     ap.add_argument('--ramdisk', help='root image for md0 (boot with rd=md0)')
     ap.add_argument('--logo', help="Apple's boot logo (applelogo@3x~iphone.im4p from the IPSW), drawn at boot")
     ap.add_argument('--gpufw', help="the phone's a630_sqe.fw (vendor partition), for veuxgpu=4")
+    ap.add_argument('--serial', default=DEFAULT_SERIAL,
+                    help='serial number iOS shows in Settings > General > About (default %(default)s, synthetic)')
     a = ap.parse_args()
-    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.logo, a.gpufw)
+    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.logo, a.gpufw, a.serial)
     open(a.out, 'wb').write(blob)
     for k, v in info.items():
         if k != 'segs':
