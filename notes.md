@@ -233,3 +233,9 @@ reset on GPIO21, interrupt on GPIO22, power rails on GPIO51 and GPIO44.
   like the CPU, and its read at 0x1000 is followed, some 30-60 s later, by the phone switching itself off,
   as the CPU's reads did: the RAM above the first 4 KiB is closed to both bus masters (access control on
   the RAM, not the CPU's path). Android's glink-rpm reads it, so something opens it that we do not do yet.
+- ADSP (veuxadsp=1, patches 0051-0055): TrustZone loads and starts it from the phone's own firmware; it makes
+  its SMP2P item 443; after we make ours (429, "master-kernel") and ring IPCC client 3 signal 2, it answers
+  with entries 'smp2p' = 0, 'slave-kernel' = 0x6 (bit 1: ready, as Linux's qcom_q6v5 waits for),
+  'sleepstate_see' = 0. The ADSP is up without the RPM proxy votes.
+- The kernel's IO mapping space was 8 MiB (io_submap): mapping the 2 MiB SMEM panicked
+  ("kmem_alloc ... 2097152 ... failed with 3"); 256 MiB on veux (0054).
