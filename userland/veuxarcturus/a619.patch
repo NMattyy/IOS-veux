@@ -1,7 +1,7 @@
-diff --git a/graphics/arcturus/include/arcturus-engine/a6xx.hpp b/graphics/arcturus/include/arcturus-engine/a6xx.hpp
+diff --git a/include/arcturus-engine/a6xx.hpp b/include/arcturus-engine/a6xx.hpp
 index 66245078..48bb19a7 100644
---- a/graphics/arcturus/include/arcturus-engine/a6xx.hpp
-+++ b/graphics/arcturus/include/arcturus-engine/a6xx.hpp
+--- a/include/arcturus-engine/a6xx.hpp
++++ b/include/arcturus-engine/a6xx.hpp
 @@ -27,14 +27,14 @@ namespace arcturus::engine::a6xx {
  // From Mesa's src/freedreno/common/freedreno_devices.py: the entry for chip_id ...06030500 ("Adreno 7c+ Gen 3", every
  // speedbin of the A635) is a6xx_base + a6xx_gen4 with num_ccu = 2.
@@ -75,10 +75,10 @@ index 66245078..48bb19a7 100644
  
  // hardware binning (fd6_gmem.cc emit_binning_pass, update_vsc_pipe, fd6_emit_tile_prep): the binning pass runs every draw's
  // vertex stage once over the whole window and the VSC writes, for each pipe of bins, which draws and primitives reach
-diff --git a/graphics/arcturus/include/arcturus-engine/compute.hpp b/graphics/arcturus/include/arcturus-engine/compute.hpp
+diff --git a/include/arcturus-engine/compute.hpp b/include/arcturus-engine/compute.hpp
 index 94968766..d8930e95 100644
---- a/graphics/arcturus/include/arcturus-engine/compute.hpp
-+++ b/graphics/arcturus/include/arcturus-engine/compute.hpp
+--- a/include/arcturus-engine/compute.hpp
++++ b/include/arcturus-engine/compute.hpp
 @@ -110,7 +110,7 @@ static_assert(kTableIbosAt + kMaxIbos * 64 <= kTableTexConstAt && kTableTexConst
  struct Options {
      bool prelude = true;        // SP_MODE_CONTROL, SP_PERFCTR_ENABLE, SP_FLOAT_CNTL, as computerator opens with
@@ -88,11 +88,23 @@ index 94968766..d8930e95 100644
      bool pvtmemZero = true;     // the private-memory registers written as zero (Gallium does; computerator leaves them)
      bool invalidate = true;     // CP_EVENT_WRITE CACHE_INVALIDATE before the dispatch (Gallium's barrier)
      bool marker = true;         // CP_SET_MARKER RM6_COMPUTE
-diff --git a/graphics/arcturus/src/command.cpp b/graphics/arcturus/src/command.cpp
-index 316d8d1f..df1060be 100644
---- a/graphics/arcturus/src/command.cpp
-+++ b/graphics/arcturus/src/command.cpp
-@@ -805,8 +805,8 @@ std::shared_ptr<Texture> CommandQueue::nullTexture(std::string* why) {
+diff --git a/src/command.cpp b/src/command.cpp
+index 316d8d1f..242205d4 100644
+--- a/src/command.cpp
++++ b/src/command.cpp
+@@ -21,7 +21,10 @@ constexpr uint32_t kFillHead = 64;                 // words written by CP_MEM_WR
+ // The most one CP_MEMCPY moves. On the phone (27 October) 125 000 words in one packet took 4.2 ms, and 4 Mi words (16 MB)
+ // in one packet hung the GPU ("no answer" from the kernel's driver, and the system after it). Cut into packets of this
+ // size, each waited for before the next, the same copy is a row of small ones.
+-constexpr uint32_t kMemcpyMax = 64 * 1024;
++// veux (A619, k57 11/12/2026): one packet of exactly 64 Ki words never finished, the CP busy with no fault; the
++// A619's firmware may take the size as 16 bits (64 Ki = 0). The kernel's CP_MEMCPY test (xnu patch 0050) tells; until
++// then 32 Ki words, which is under that limit either way.
++constexpr uint32_t kMemcpyMax = 32 * 1024;
+ }  // namespace
+ 
+ void appendStream(pm4::Stream& to, const pm4::Stream& from);   // render.cpp's: a pass of its own onto the buffer's stream
+@@ -805,8 +808,8 @@ std::shared_ptr<Texture> CommandQueue::nullTexture(std::string* why) {
  
  namespace {
  // the A635's SP cores and fibers an SP (freedreno_devices.py, the 7c+ Gen 3 entry: num_ccu 2, fibers_per_sp 128 * 2 * 16)
