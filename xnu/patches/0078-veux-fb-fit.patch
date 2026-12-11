@@ -1,0 +1,149 @@
+diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+--- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
++++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+@@ -77,8 +77,11 @@ enum {
+  * screens (UIKit: "No status bar visual provider for screen", the red
+  * rdar://45025538 bar for 360x800 points). The display is therefore
+  * presented as the iPhone X panel, 1125x2436 (375x812 points @3x), and the
+- * centered 1080x2400 part of it is shown on the 1080x2400 panel.
+- * Boot-arg veuxfb_native=1 presents the real panel size instead.
++ * whole of it is shown on the 1080x2400 panel, scaled down (1125 -> 1080 across, 2436 -> 2400 down,
++ * nearest pixel: every 25th column and about every 68th row are left out). Until 11/12/2026 only the
++ * centred 1080x2400 part was shown, which cut 22 pixels off each side (on the phone: the battery
++ * icon and the keyboard's outer keys ran off the edges). Boot-arg veuxfb_fit=0 brings the crop back;
++ * veuxfb_native=1 presents the real panel size instead. Touch follows (VeuxHID.cpp).
+  */
+ #define VEUX_FB_LOGICAL_W              1125
+ #define VEUX_FB_LOGICAL_H              2436
+@@ -105,7 +108,9 @@ public:
+ 	uint64_t      fPhys;
+ 	uint32_t      fWidth, fHeight, fRowBytes;
+ 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
+-	int32_t       fOffX, fOffY;             /* logical origin of the panel */
++	int32_t       fOffX, fOffY;             /* logical origin of the panel (crop) */
++	bool          fFit;                     /* scale the logical display onto the panel */
++	uint16_t     *fColMap;                  /* fFit: panel column -> logical column */
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
+ 	IOMemoryMap  *fMap;
+ 	VeuxSurface *fSurface;         /* the panel memory as an IOSurface */
+@@ -126,6 +131,7 @@ public:
+ 	uint32_t           fBlWant, fBlHave, fBlFails;
+ 	bool               fBlReq;
+ 	bool               fBlService;  /* AppleARMBacklight published: it alone drives the panel */
++	void presentScaled(VeuxSurface *s, int32_t sx, int32_t sy, int32_t dx, int32_t dy, int32_t w, int32_t h);
+ 	bool blStart(void);
+ 	bool dsiDcs(const uint8_t *payload, uint32_t len);
+ 	void blSet(uint32_t level);
+@@ -542,6 +548,20 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
++	int fit = 1;
++	PE_parse_boot_argn("veuxfb_fit", &fit, sizeof(fit));
++	if (fit && (fLogicalW != fWidth || fLogicalH != fHeight)) {
++		fColMap = IONew(uint16_t, fWidth);
++		if (fColMap != NULL) {
++			for (uint32_t x = 0; x < fWidth; x++) {
++				fColMap[x] = (uint16_t)(((uint64_t)x * fLogicalW + fLogicalW / 2) / fWidth);
++			}
++			fFit = true;
++			fOffX = fOffY = 0;
++		}
++	}
++	IOLog("VEUX FB: panel %ux%u, presented %ux%u, %s\n", fWidth, fHeight, fLogicalW, fLogicalH,
++	    fFit ? "scaled to fit" : (fLogicalW != fWidth ? "centre cropped" : "native"));
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = veux_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, VEUX_FB_FORMAT_BGRA);
+@@ -758,6 +778,60 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	}
+ }
+ 
++/*
++ * fFit: the layer's rectangle (dx, dy, w x h, logical) from its surface at (sx, sy), scaled onto the
++ * panel: each panel pixel takes the logical pixel nearest to it (fColMap across; rows likewise).
++ */
++void
++AppleCLCD::presentScaled(VeuxSurface *s, int32_t sx, int32_t sy, int32_t dx, int32_t dy, int32_t w, int32_t h)
++{
++	uintptr_t src = s->kernelAddress();
++	uint32_t bpe = s->bytesPerElement ? s->bytesPerElement : 4;
++	if (src == 0 || bpe != 4 || s->elementWidth != 1 || s->elementHeight != 1 || s->memory == NULL ||
++	    sx < 0 || sy < 0 || dx < 0 || dy < 0 || w <= 0 || h <= 0) {
++		return;
++	}
++	if (w > (int32_t)s->width - sx) {
++		w = (int32_t)s->width - sx;
++	}
++	if (h > (int32_t)s->height - sy) {
++		h = (int32_t)s->height - sy;
++	}
++	if (w <= 0 || h <= 0) {
++		return;
++	}
++	uint64_t len = s->memory->getLength();
++	/* panel rows and columns whose nearest logical pixel is inside the rectangle */
++	uint32_t py0 = (uint32_t)(((uint64_t)dy * fHeight) / fLogicalH);
++	uint32_t py1 = (uint32_t)(((uint64_t)(dy + h) * fHeight + fLogicalH - 1) / fLogicalH);
++	uint32_t px0 = (uint32_t)(((uint64_t)dx * fWidth) / fLogicalW);
++	uint32_t px1 = (uint32_t)(((uint64_t)(dx + w) * fWidth + fLogicalW - 1) / fLogicalW);
++	if (py1 > fHeight) {
++		py1 = fHeight;
++	}
++	if (px1 > fWidth) {
++		px1 = fWidth;
++	}
++	for (uint32_t py = py0; py < py1; py++) {
++		int32_t ly = (int32_t)(((uint64_t)py * fLogicalH + fLogicalH / 2) / fHeight) - dy;
++		if (ly < 0 || ly >= h) {
++			continue;
++		}
++		uint64_t row = (uint64_t)s->offset + (uint64_t)(sy + ly) * s->bytesPerRow;
++		if (row + (uint64_t)(sx + w) * 4 > len) {
++			break;
++		}
++		const uint32_t *in = (const uint32_t *)(src + row);
++		uint32_t *out = (uint32_t *)(fPixels + (uint64_t)py * fRowBytes);
++		for (uint32_t px = px0; px < px1; px++) {
++			int32_t lx = (int32_t)fColMap[px] - dx;
++			if (lx >= 0 && lx < w) {
++				out[px] = in[sx + lx];
++			}
++		}
++	}
++}
++
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+@@ -809,6 +883,11 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (dx < 0 || dy < 0) {
+ 			dx = dy = 0;
+ 		}
++		if (fFit) {
++			presentScaled(s, sx, sy, dx, dy, w, h);
++			s->release();
++			continue;
++		}
+ 		/* Logical (presented) display coordinates -> panel coordinates. */
+ 		dx -= fOffX;
+ 		dy -= fOffY;
+diff --git a/iokit/Kernel/arm/hid/VeuxHID.cpp b/iokit/Kernel/arm/hid/VeuxHID.cpp
+--- a/iokit/Kernel/arm/hid/VeuxHID.cpp
++++ b/iokit/Kernel/arm/hid/VeuxHID.cpp
+@@ -439,6 +439,15 @@ VeuxHIDTouch::start(IOService *provider)
+ 	fLogicalH = native ? 2400 : 2436;
+ 	fOffX = (fLogicalW - 1080) / 2;
+ 	fOffY = (fLogicalH - 2400) / 2;
++	int fit = 1;
++	PE_parse_boot_argn("veuxfb_fit", &fit, sizeof(fit));
++	if (fit && !native) {
++		/* VeuxFramebuffer.cpp scales the whole presented display onto the panel: a panel pixel
++		 * stands for the same fraction of the display, so touch is the panel's own fraction. */
++		fLogicalW = 1080;
++		fLogicalH = 2400;
++		fOffX = fOffY = 0;
++	}
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+ 	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
