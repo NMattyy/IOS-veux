@@ -1,0 +1,87 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -1506,7 +1506,38 @@ veux_gpu_init(void)
+  * Write the register's number (in 32-bit words, as Linux's a6xx.xml numbers them, below 0x10000: the 256 KiB this
+  * driver maps at 0x05900000) and read the value in the same call. Reads only, and only once the GPU is up.
+  * k63 (11/12/2026): CP_WAIT_FOR_IDLE never ends, RBBM_STATUS 0xc00001 (GPU_BUSY_IGN_AHB) with nothing running.
++ *
++ * 0x10000 + n is word n of the GMU wrapper (vendor DT kgsl-3d0 "gmu_wrapper", 0x0596a000, 0x30000 bytes), where Linux's
++ * a6xx_sptprac_enable powers the SP/TP blocks on the A619 holi (GMU_GX_SPTPRAC_POWER_CONTROL 0x81,
++ * GMU_SPTPRAC_PWR_CLK_STATUS 0x10d0, GPU_GMU_GX_SPTPRAC_CLOCK_CONTROL 0x80).
++ *
++ * The VFD/SP/TP/HLSQ registers (0xa600-0xbfff) are refused unless bit 31 is set: k64 froze on reading
++ * HLSQ_ADDR_MODE_CNTL (0xbe05), a block with no power or clock (the same blocks a compute dispatch leaves busy).
+  */
++static vm_offset_t gpu_gmuw;
++
++static vm_offset_t
++gpu_reg_at(uint32_t r, bool *ok)
++{
++	bool force = (r & 0x80000000u) != 0;
++	r &= 0x7fffffffu;
++	*ok = false;
++	if (r < 0x10000u) {
++		if (r >= 0xa600u && r < 0xc000u && !force) {
++			return 0;
++		}
++		*ok = true;
++		return gs.gpu + r * 4u;
++	}
++	if (r - 0x10000u < 0xc000u) {
++		if (gpu_gmuw == 0) {
++			gpu_gmuw = ml_io_map(0x0596a000u, 0x30000u);
++		}
++		*ok = gpu_gmuw != 0;
++		return gpu_gmuw + (r - 0x10000u) * 4u;
++	}
++	return 0;
++}
+ static int
+ sysctl_veuxgpureg SYSCTL_HANDLER_ARGS
+ {
+@@ -1519,15 +1550,17 @@ sysctl_veuxgpureg SYSCTL_HANDLER_ARGS
+ 		if (error) {
+ 			return error;
+ 		}
+-		if (r >= 0x10000u) {
+-			return EINVAL;
+-		}
+ 		sel = r;
+ 	}
+ 	if (!gs.ready || gs.gpu == 0) {
+ 		return EIO;
+ 	}
+-	uint32_t v = gpu_rd(gs.gpu, sel * 4u);
++	bool ok;
++	vm_offset_t at = gpu_reg_at(sel, &ok);
++	if (!ok) {
++		return EINVAL;
++	}
++	uint32_t v = gpu_rd(at, 0);
+ 	return SYSCTL_OUT(req, &v, sizeof(v));
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, veuxgpureg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+@@ -1555,13 +1588,18 @@ sysctl_veuxgpuregw SYSCTL_HANDLER_ARGS
+ 	if (error) {
+ 		return error;
+ 	}
+-	if (rv[0] >= 0x10000u || !gs.ready || gs.gpu == 0) {
++	if (!gs.ready || gs.gpu == 0) {
++		return EINVAL;
++	}
++	bool ok;
++	vm_offset_t at = gpu_reg_at(rv[0], &ok);
++	if (!ok) {
+ 		return EINVAL;
+ 	}
+-	uint32_t before = gpu_rd(gs.gpu, rv[0] * 4u);
+-	gpu_wr(gs.gpu, rv[0] * 4u, rv[1]);
++	uint32_t before = gpu_rd(at, 0);
++	gpu_wr(at, 0, rv[1]);
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	printf("VEUX GPU: register %#x: %#x -> wrote %#x, reads %#x\n", rv[0], before, rv[1], gpu_rd(gs.gpu, rv[0] * 4u));
++	printf("VEUX GPU: register %#x: %#x -> wrote %#x, reads %#x\n", rv[0], before, rv[1], gpu_rd(at, 0));
+ 	return 0;
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, veuxgpuregw, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED, NULL, 0,
