@@ -8,7 +8,8 @@ is skipped with only a warning**, so a broken patch shows up as a missing featur
 There is one patch per component. While a feature is being worked on, each test step is its own patch after the last
 one. When the feature works, the steps are merged into its component patch.
 
-Base: xnu-8796.141.3. Since 9 December 2026 the patches are grouped by component. The old number of each piece is in
+Base: xnu-8796.141.3. Since 9 December 2026 the patches are grouped by component (0001-0019); since 11 December
+2026 also the later ones (0020-0036). The old number of each piece is in
 brackets, for the notes and commits written before that.
 
 ## Stage scripts
@@ -42,6 +43,23 @@ brackets, for the notes and commits written before that.
 | 0017 | Bluetooth | HCI bring-up (0077). |
 | 0018 | GPU and RPM | Adreno 619 probe (0100), CX power and clocks (0101–0103), RPM GLINK probe, off unless `veuxrpm=1` (0104, 0105, 0108), the GX rail's regulator state read over SPMI (0112). |
 | 0019 | console and boot screen | Framebuffer serial console (0003), early framebuffer debug kept after TTBR0 (0010, 0012), persistent console log (0047), console mute (0067). Quiet boot: no text unless `veuxconsole=1`, per-event logs only with `veuxverbose=1` (0106, 0107), the bootloader logo kept or the Apple logo drawn (0109, 0110), early boot markers hidden (0111). |
+| 0020 | torch, charger, gauge | Flashlight on the LM36011 with volume-key combo and sysctl (0020, 0023, 0024, 0026, 0040), bq27z561 gauge reads and the charger's state to IOPMPowerSource (0021, 0024, 0040). |
+| 0021 | thermal and CPU frequency | Temperature sensors (0021), EPSS CPU frequency and the FPS fix (0027). |
+| 0022 | display timing | Panel timing and DPU dump (0025, 0025 fix), frame pacing (0027), auto-lock diagnostic (0056). |
+| 0023 | GPU | Command processor start, SMMU bypass and stream setup, holi init, CP_MEM_WRITE fences, 266 MHz PLL, GX rail (0023, 0024, 0028-0037, 0039, 0046), the VeuxGPU submit service (0043), zap shader through PAS (0047), SMMU after zap (0049), RPM peek (0051). |
+| 0024 | AMFI | Sandbox extension token (0038), dyld's AMFI policy call (0041). |
+| 0025 | firmware loader | SCM calls (0044), PAS loader for the GPU zap, ADSP and modem, staged (0047, 0051, 0053, 0055), FAT reader and partition lookup for the modem's firmware (0059). |
+| 0026 | SMEM, SMP2P, GLINK | SMEM and SMP2P (0052, 0055), GLINK to the ADSP (0057), sensors over QMI (0058), modem boot (0059). |
+| 0027 | RPM | RPM offset scan (0022), RPM GLINK requests for the Bluetooth supplies, CX and RF clock (0060, 0061). |
+| 0028 | Bluetooth power | Core clocks staged (0048), serial engine address (0049), one byte per TX word (0050), clock errno (0042). |
+| 0029 | platform | RTC and platform expert additions (0020, 0042), registry-busy release (0045), 256 MiB I/O map (0054), SPMI helpers (0020, 0021, 0023), key combo (0026). |
+| 0030 | GPU page tables | SMMU page tables for the GPU (0062, 0065, 0068 of 11/12/2026). Seen: k38, TRANSLATED. |
+| 0031 | vibration | AW8624 driver, early start, TLMM pin base, `/dev/veux-haptic` (0063, 0066, 0067, 0069). Seen: k40, iOS haptics on the motor. |
+| 0032 | Bluetooth firmware | SW_CTRL (0064), TLMM pin base (0067), firmware and NVM download from bluetooth_a (0070), HCI opcode wait (0071). Seen: k41, HCI 8. |
+| 0033 | speaker probe | AW88261 probe on the charger's bus (0072, 0073, 0075), `veuxspk=1`. Seen: k45, two amplifiers. |
+| 0034 | HakiosGPU service | msm-DRM-shaped GPU service for Mesa/Arcturus (0074, 0076). Seen: k45, service registers; not yet used by a program. |
+| 0035 | haptic bus lock | AW8624 transfers under the gauge's bus lock (0077). Not yet seen. |
+| 0036 | display fit | iPhone X frame scaled onto the panel, `veuxfb_fit` (0078). Not yet seen. |
 
 ## Order
 

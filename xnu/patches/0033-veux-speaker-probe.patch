@@ -1,0 +1,186 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -120,6 +120,7 @@ bsd/dev/veux_scm.c			standard
+ bsd/dev/veux_smem.c			standard
+ bsd/dev/veux_fat.c			standard
+ bsd/dev/veux_haptic.c			standard
++bsd/dev/veux_speaker.c			standard
+ bsd/dev/veux_rpmglink.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+diff --git a/bsd/dev/veux_gauge.c b/bsd/dev/veux_gauge.c
+--- a/bsd/dev/veux_gauge.c
++++ b/bsd/dev/veux_gauge.c
+@@ -19,6 +19,7 @@ int veux_gauge_read(uint8_t cmd, uint16_t *out);
+ int veux_charger_read(uint8_t reg, uint8_t *out);
+ int veux_charger_write(uint8_t reg, uint8_t val);
+ int veux_i2c_scan(uint32_t sda_pin, uint32_t scl_pin, uint8_t *found, unsigned max);
++int veux_i2c_read16(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint16_t *val);
+ int veux_i2c_read(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint8_t *out);
+ int veux_i2c_write(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint8_t val);
+ 
+@@ -378,6 +379,49 @@ bus_restore(void)
+ 	gauge_scl_pin = 1;
+ }
+ 
++/*
++ * One 16-bit register (high byte first) of the chip at addr on the bus sda_pin/scl_pin: a pointer
++ * write, a repeated START, two bytes read. Under the gauge's lock, so it never meets the gauge's or
++ * the charger's reads on a shared bus (the speaker amplifiers share the charger's, GPIO 4/5).
++ */
++int
++veux_i2c_read16(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint16_t *val)
++{
++	if (!gauge_lock || sda_pin >= 48 || scl_pin >= 48) {
++		return ENXIO;
++	}
++	IOLockLock(gauge_lock);
++	bus_select(sda_pin, scl_pin);
++	int err = 0;
++	uint8_t hi = 0, lo = 0;
++	gauge_stuck = false;
++	start();
++	if (!wbyte((uint8_t)(addr << 1))) {
++		err = ENXIO;
++	} else if (!wbyte(reg)) {
++		err = EIO;
++	} else {
++		start();
++		if (!wbyte((uint8_t)((addr << 1) | 1u))) {
++			err = EIO;
++		} else {
++			hi = rbyte(true);
++			lo = rbyte(false);
++		}
++	}
++	stop();
++	if (gauge_stuck) {
++		err = ETIMEDOUT;
++		recover();
++	}
++	bus_restore();
++	IOLockUnlock(gauge_lock);
++	if (!err) {
++		*val = (uint16_t)(hi << 8 | lo);
++	}
++	return err;
++}
++
+ /*
+  * Addresses 0x08..0x77 that acknowledge an address-only write (nothing is written).
+  * Leaves the two pins as GPIO inputs with pull-up. Returns how many were found, or
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -79,6 +79,7 @@ void veux_adsp_start(void);
+ void veux_modem_start(void);
+ void veux_rpm_bt_start(void);
+ void veux_haptic_start(void);
++void veux_speaker_start(void);
+ int veux_spmi_init(void);
+ int veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ extern int veux_spmi_last_error;
+@@ -1162,6 +1163,7 @@ veux_gpu_init(void)
+ 	gpu_mode = on;
+ 	veux_scm_probe();	/* TrustZone's PAS: zap shader, ADSP, modem (read-only questions) */
+ 	veux_haptic_start();	/* veuxvib=1: AW8624 id and one 300 ms buzz, 25 s after boot */
++	veux_speaker_start();	/* veuxspk=1: speaker amplifiers' I2C bus, read only, 15 s after boot */
+ 	veux_rpm_bt_start();	/* veuxrpmbt=1: the Bluetooth supplies through the RPM, 30 s after boot */
+ 	veux_modem_start();	/* veuxmodem=1: the modem through TrustZone, 180 s after boot */
+ 	veux_adsp_start();	/* veuxadsp=1: the ADSP through TrustZone, 30 s after boot */
+diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_speaker.c
+@@ -0,0 +1,90 @@
++/*
++ * veux speakers, step 1: who is on the amplifiers' I2C bus. Read only. Boot-arg veuxspk=1.
++ *
++ * The phone's Android device tree (qupv3_se10, i2c@4c90000; its pinctrl-0 qupv3_se10_i2c_active:
++ * gpio4 SDA, gpio5 SCL, pull-up) lists two speaker amplifier pairs, of which a unit has one: Awinic AW88261 "smart PA" at 0x34 and 0x35
++ * (sound-channel 0 and 1), or FourSemi FS19xx at 0x36 and 0x37 (reset gpio12 and gpio11). Android's
++ * mixer paths for this board (sku "holi") feed them from the audio DSP's secondary MI2S port.
++ * This step: 15 s after boot, through veux_gauge.c's software I2C (this is the charger's bus), a scan
++ * of every address (an address byte and a STOP: nothing is written), then, where an amplifier
++ * answers, its 16-bit register 0x00 (AW88261: chip id 0x2113) and 0x03 (FS19xx: device id). The
++ * reset pins are not touched. Logged "VEUX SPK:".
++ */
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <mach/mach_time.h>
++
++extern void IOSleep(unsigned int milliseconds);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern kern_return_t thread_terminate(thread_t);
++void veux_speaker_start(void);
++
++int veux_i2c_scan(uint32_t sda_pin, uint32_t scl_pin, uint8_t *found, unsigned max);
++int veux_i2c_read16(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint16_t *val);
++
++/*
++ * The bus is the charger's (bq25890 at 0x6a, read by veux_gauge.c, GPIO 4/5): k42/k43 probed GPIO
++ * 25/26 by mistake (another node's pins) and found nothing. Everything here goes through the gauge
++ * driver's software I2C and its lock, so this never meets the charger's reads.
++ */
++#define SDA		4
++#define SCL		5
++
++static void
++spk_thread(void *arg, wait_result_t wr_)
++{
++	(void)arg; (void)wr_;
++	IOSleep(15000);
++	uint8_t found[112];
++	int n = veux_i2c_scan(SDA, SCL, found, sizeof(found));
++	char list[200];
++	unsigned len = 0;
++	list[0] = 0;
++	for (int i = 0; i < n && len + 6 < sizeof(list); i++) {
++		len += (unsigned)snprintf(list + len, sizeof(list) - len, " %#x", found[i]);
++	}
++	printf("VEUX SPK: %d addresses answer on GPIO 4/5:%s\n", n, n > 0 ? list : " none");
++	static const uint8_t addrs[] = {0x34, 0x35, 0x36, 0x37};
++	for (unsigned i = 0; i < sizeof(addrs); i++) {
++		bool there = false;
++		for (int k = 0; k < n; k++) {
++			there |= found[k] == addrs[i];
++		}
++		if (!there) {
++			continue;
++		}
++		uint16_t id0 = 0, id3 = 0;
++		int e0 = veux_i2c_read16(SDA, SCL, addrs[i], 0x00, &id0);
++		int e3 = veux_i2c_read16(SDA, SCL, addrs[i], 0x03, &id3);
++		printf("VEUX SPK: %#x: reg 0x00 = %#06x (err %d)%s, reg 0x03 = %#06x (err %d)\n", addrs[i], id0, e0,
++		    !e0 && id0 == 0x2113 ? " = AW88261" : "", id3, e3);
++	}
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++void
++veux_speaker_start(void)
++{
++	int on = 0;
++	thread_t t;
++	(void)PE_parse_boot_argn("veuxspk", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	if (kernel_thread_start(spk_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */

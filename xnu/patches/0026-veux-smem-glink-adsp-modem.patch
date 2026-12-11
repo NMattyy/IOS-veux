@@ -1,0 +1,1220 @@
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_smem.c
+@@ -0,0 +1,1215 @@
++/*
++ * veux SMEM, step 1: READ-ONLY look at the memory the processors share (vendor DT smem@80900000,
++ * 0x200000; layout as Linux drivers/soc/qcom/smem.c and smp2p.c). The partition table "$TOC" is in
++ * the last 4 KiB; each partition ("$PRT") between two hosts holds items, each after a 16-byte
++ * header (canary 0xa5a5). SMP2P items are bit sets a processor raises for another: the ADSP's
++ * "slave-kernel" entry (item 429 in the APPS-ADSP partition, host 2) carries its ready bit (bit 1)
++ * and fatal bit (bit 0), the way Linux's qcom_q6v5 waits for a booted DSP. Logged "VEUX SMEM:".
++ */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <machine/machine_routines.h>
++#include <kern/thread.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++void veux_smem_dump(const char *when);
++
++#define SMEM_PA    0x80900000u
++#define SMEM_SIZE  0x200000u
++
++static vm_offset_t smem;
++
++static uint32_t
++rd32(uint32_t off)
++{
++	return *(volatile uint32_t *)(smem + off);
++}
++
++static uint16_t
++rd16(uint32_t off)
++{
++	return *(volatile uint16_t *)(smem + off);
++}
++
++static void
++smp2p_dump(uint32_t item_off, uint32_t item_size, unsigned item)
++{
++	if (item_size < 24 || rd32(item_off) != 0x504d5324u) {	/* "$SMP" */
++		printf("VEUX SMEM: item %u is not an SMP2P item (%#x)\n", item, rd32(item_off));
++		return;
++	}
++	uint16_t lp = rd16(item_off + 8), rp = rd16(item_off + 10), total = rd16(item_off + 12),
++	    valid = rd16(item_off + 14);
++	printf("VEUX SMEM: smp2p item %u: %u -> %u, %u of %u entries, flags %#x\n", item, lp, rp, valid, total,
++	    rd32(item_off + 16));
++	for (unsigned e = 0; e < valid && e < 16 && 20u + (e + 1) * 20u <= item_size; e++) {
++		uint32_t eo = item_off + 20 + e * 20;
++		char name[17];
++		for (unsigned c = 0; c < 16; c++) {
++			char ch = (char)*(volatile uint8_t *)(smem + eo + c);
++			name[c] = (ch >= 32 && ch < 127) ? ch : (ch ? '?' : 0);
++		}
++		name[16] = 0;
++		printf("VEUX SMEM:   '%s' = %#x\n", name, rd32(eo + 16));
++	}
++}
++
++void
++veux_smem_dump(const char *when)
++{
++	if (!smem) {
++		smem = ml_io_map(SMEM_PA, SMEM_SIZE);
++		if (!smem) {
++			printf("VEUX SMEM: mapping failed\n");
++			return;
++		}
++	}
++	uint32_t pt = SMEM_SIZE - 0x1000u;
++	if (rd32(pt) != 0x434f5424u) {	/* "$TOC" */
++		printf("VEUX SMEM %s: no partition table (%#x)\n", when, rd32(pt));
++		return;
++	}
++	uint32_t n = rd32(pt + 8);
++	printf("VEUX SMEM %s: partition table version %u, %u partitions\n", when, rd32(pt + 4), n);
++	for (uint32_t i = 0; i < n && i < 32; i++) {
++		uint32_t e = pt + 32 + i * 48;
++		uint32_t off = rd32(e), size = rd32(e + 4);
++		uint16_t h0 = rd16(e + 12), h1 = rd16(e + 14);
++		if (size == 0 || off + size > SMEM_SIZE) {
++			continue;
++		}
++		bool adsp = (h0 == 0 && h1 == 2) || (h0 == 2 && h1 == 0);
++		printf("VEUX SMEM:  partition %u: hosts %u/%u offset %#x size %#x\n", i, h0, h1, off, size);
++		if (!adsp || rd32(off) != 0x54525024u) {	/* "$PRT" */
++			continue;
++		}
++		uint32_t free_unc = rd32(off + 12);
++		uint32_t p = off + 32;
++		for (unsigned k = 0; k < 256 && p + 16 <= off + free_unc; k++) {
++			if (rd16(p) != 0xa5a5u) {
++				printf("VEUX SMEM:  bad canary at %#x\n", p);
++				break;
++			}
++			uint16_t item = rd16(p + 2);
++			uint32_t isize = rd32(p + 4);
++			uint16_t pad_hdr = rd16(p + 10);
++			uint32_t data = p + 16 + pad_hdr;
++			if (item == 429 || item == 443) {
++				smp2p_dump(data, isize, item);
++			}
++			p = data + isize;
++		}
++	}
++}
++
++/*
++ * Step 2: our side of the ADSP's SMP2P edge (vendor DT qcom,smp2p-adsp: qcom,smem = <443 429>, inbound
++ * first; local pid 0, remote pid 2; doorbell IPCC client 3 signal 2). On the phone (10/12/2026) the
++ * ADSP, once started, made its item 443 (2 -> 0) with no entries. Linux's smp2p.c allocates the
++ * outbound item (429) in the APPS-ADSP partition, writes its header (16 entries), validates it by
++ * writing the version last, adds the "master-kernel" entry (qcom_q6v5's stop bit) and rings the
++ * doorbell. SMEM allocation as Linux's qcom_smem_alloc_private, under hardware mutex 3 (TCSR mutex,
++ * 0x340000 + 3 * 0x1000; APPS takes it by writing its id 1 and reading it back).
++ */
++extern void IODelay(unsigned microseconds);
++extern void IOSleep(unsigned int milliseconds);
++void veux_smp2p_adsp(void);
++
++static void
++wr32(uint32_t off, uint32_t v)
++{
++	*(volatile uint32_t *)(smem + off) = v;
++}
++
++static void
++wr16(uint32_t off, uint16_t v)
++{
++	*(volatile uint16_t *)(smem + off) = v;
++}
++
++static vm_offset_t smem_mutex;
++
++static bool
++smem_lock(void)
++{
++	if (!smem_mutex) {
++		smem_mutex = ml_io_map(0x00340000u + 3u * 0x1000u, 0x1000);
++		if (!smem_mutex) {
++			return false;
++		}
++	}
++	for (unsigned t = 0; t < 100000; t++) {
++		*(volatile uint32_t *)smem_mutex = 1u;
++		__asm__ volatile("dsb sy" ::: "memory");
++		if (*(volatile uint32_t *)smem_mutex == 1u) {
++			return true;
++		}
++		IODelay(10);
++	}
++	printf("VEUX SMEM: hardware mutex 3 held by %#x\n", *(volatile uint32_t *)smem_mutex);
++	return false;
++}
++
++static void
++smem_unlock(void)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint32_t *)smem_mutex = 0;
++}
++
++/* The partition shared by APPS (0) and host: its offset, or 0. */
++static uint32_t
++smem_partition(uint16_t host)
++{
++	uint32_t pt = SMEM_SIZE - 0x1000u;
++	uint32_t n = rd32(pt + 8);
++	for (uint32_t i = 0; i < n && i < 32; i++) {
++		uint32_t e = pt + 32 + i * 48;
++		uint16_t h0 = rd16(e + 12), h1 = rd16(e + 14);
++		if ((h0 == 0 && h1 == host) || (h0 == host && h1 == 0)) {
++			uint32_t off = rd32(e);
++			return rd32(off) == 0x54525024u ? off : 0;
++		}
++	}
++	return 0;
++}
++
++/* An item of the partition: its data offset (and size), or 0. */
++static uint32_t
++smem_find(uint32_t part, uint16_t item, uint32_t *size)
++{
++	uint32_t free_unc = rd32(part + 12), p = part + 32;
++	for (unsigned k = 0; k < 512 && p + 16 <= part + free_unc; k++) {
++		if (rd16(p) != 0xa5a5u) {
++			return 0;
++		}
++		uint32_t isize = rd32(p + 4), data = p + 16 + rd16(p + 10);
++		if (rd16(p + 2) == item) {
++			if (size) {
++				*size = isize - rd16(p + 8);
++			}
++			return data;
++		}
++		p = data + isize;
++	}
++	return 0;
++}
++
++static uint32_t
++smem_alloc(uint32_t part, uint16_t item, uint32_t size)
++{
++	uint32_t got = smem_find(part, item, NULL);
++	if (got) {
++		return got;
++	}
++	if (!smem_lock()) {
++		return 0;
++	}
++	uint32_t free_unc = rd32(part + 12), free_cached = rd32(part + 16);
++	uint32_t asize = (size + 7u) & ~7u;
++	if (free_unc + 16u + asize > free_cached) {
++		smem_unlock();
++		printf("VEUX SMEM: partition full (%#x + %#x > %#x)\n", free_unc, asize, free_cached);
++		return 0;
++	}
++	uint32_t h = part + free_unc;
++	wr16(h, 0xa5a5u);
++	wr16(h + 2, item);
++	wr32(h + 4, asize);
++	wr16(h + 8, (uint16_t)(asize - size));
++	wr16(h + 10, 0);
++	wr32(h + 12, 0);
++	for (uint32_t b = 0; b < asize; b += 4) {
++		wr32(h + 16 + b, 0);
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	wr32(part + 12, free_unc + 16u + asize);
++	smem_unlock();
++	return h + 16;
++}
++
++static vm_offset_t ipcc;
++
++static void
++ipcc_kick(uint16_t client, uint16_t signal)
++{
++	if (!ipcc) {
++		ipcc = ml_io_map(0x00208000u, 0x1000);
++	}
++	if (ipcc) {
++		__asm__ volatile("dsb sy" ::: "memory");
++		*(volatile uint32_t *)(ipcc + 0x0c) = ((uint32_t)client << 16) | signal;	/* IPCC_REG_SEND_ID */
++	}
++}
++
++static void veux_glink_add(int edge, const char *label, uint32_t part, uint16_t client);
++void veux_smp2p_modem(void);
++
++/*
++ * Our outbound SMP2P item for a remote processor and a wait for its ready bit (bit 1 of its
++ * "slave-kernel" entry; bit 0 is its fatal error). Vendor DT: ADSP host 2, items 443 in / 429 out,
++ * IPCC client 3; modem host 1, items 435 in / 428 out, IPCC client 2; signal 2 for SMP2P.
++ * Returns the APPS-remote partition, or 0.
++ */
++static uint32_t
++veux_smp2p(const char *label, uint16_t host, uint16_t in_item, uint16_t out_item, uint16_t client, unsigned wait_s)
++{
++	if (!smem && !(smem = ml_io_map(SMEM_PA, SMEM_SIZE))) {
++		return 0;
++	}
++	uint32_t part = smem_partition(host);
++	if (!part) {
++		printf("VEUX SMP2P: %s: no partition with host %u\n", label, host);
++		return 0;
++	}
++	uint32_t out = smem_alloc(part, out_item, 20u + 16u * 20u);
++	if (!out) {
++		printf("VEUX SMP2P: %s: item %u not allocated\n", label, out_item);
++		return 0;
++	}
++	if (rd32(out) != 0x504d5324u) {
++		wr32(out, 0x504d5324u);			/* "$SMP" */
++		wr16(out + 8, 0);			/* local pid: APPS */
++		wr16(out + 10, host);			/* remote pid */
++		wr16(out + 12, 16);			/* total entries */
++		wr16(out + 14, 0);			/* valid entries */
++		wr32(out + 16, 0);			/* flags */
++		*(volatile uint8_t *)(smem + out + 5) = 1;	/* features: SSR ack */
++		__asm__ volatile("dsb sy" ::: "memory");
++		*(volatile uint8_t *)(smem + out + 4) = 1;	/* version: the item is valid */
++		ipcc_kick(client, 2);
++		IOSleep(100);
++		static const char name[16] = "master-kernel";
++		for (unsigned c = 0; c < 16; c += 4) {
++			wr32(out + 20 + c, *(const uint32_t *)(name + c));
++		}
++		wr32(out + 36, 0);
++		__asm__ volatile("dsb sy" ::: "memory");
++		wr16(out + 14, 1);
++		ipcc_kick(client, 2);
++	}
++	printf("VEUX SMP2P: %s: item %u at %#x: version %u, %u entries\n", label, out_item, out,
++	    *(volatile uint8_t *)(smem + out + 4), rd16(out + 14));
++	uint32_t last = 0xffffffffu;
++	for (unsigned t = 0; t < wait_s * 4; t++) {
++		uint32_t isize = 0, in = smem_find(part, in_item, &isize);
++		uint32_t sig = in ? (rd16(in + 14) << 16) ^ rd32(in + 16) : 0, ready = 0;
++		for (unsigned e = 0; in && e < rd16(in + 14) && e < 16; e++) {
++			uint32_t v = rd32(in + 20 + e * 20 + 16);
++			sig = sig * 31u + v;
++			char n[13];
++			for (unsigned c = 0; c < 12; c++) {
++				n[c] = (char)*(volatile uint8_t *)(smem + in + 20 + e * 20 + c);
++			}
++			n[12] = 0;
++			if (strcmp(n, "slave-kernel") == 0) {
++				ready = v;
++			}
++		}
++		if (sig != last) {
++			last = sig;
++			if (in) {
++				smp2p_dump(in, isize, in_item);
++			}
++		}
++		if (ready & 1u) {
++			printf("VEUX SMP2P: %s: FATAL bit set after %u ms\n", label, t * 250);
++			return 0;
++		}
++		if (ready & 2u) {
++			printf("VEUX SMP2P: %s: ready after %u ms\n", label, t * 250);
++			return part;
++		}
++		IOSleep(250);
++	}
++	printf("VEUX SMP2P: %s: no ready bit after %u s\n", label, wait_s);
++	return 0;
++}
++
++void
++veux_smp2p_adsp(void)
++{
++	uint32_t part = veux_smp2p("adsp", 2, 443, 429, 3, 60);
++	if (part) {
++		/* The ADSP talks GLINK from here (IPCC client 3, signal 0). */
++		veux_glink_add(0, "adsp", part, 3);
++	}
++}
++
++void
++veux_smp2p_modem(void)
++{
++	uint32_t part = veux_smp2p("modem", 1, 435, 428, 2, 120);
++	if (part) {
++		veux_glink_add(1, "modem", part, 2);
++	}
++}
++
++/*
++ * Step 3: GLINK over SMEM with the ADSP, then QRTR on its "IPCRTR" channel. Polled, no interrupts.
++ * Ported from ios-spes's SpesModem.cpp (itself after topaz-woa's Glink.c and Linux's
++ * qcom_glink_smem.c / qcom_glink_native.c / net/qrtr): descriptor item 478 (32 bytes: our TX tail,
++ * head, our RX tail, head), our TX FIFO item 479 (16 KiB), the remote's TX FIFO item 480. Vendor DT
++ * qcom,glink/adsp: remote pid 2, doorbell IPCC client 3 signal 0; the IPCRTR channel's QMI services
++ * include 0x190 (sensors). SMEM is device memory here: byte copies, no memcpy.
++ */
++#define GL_DESC		478
++#define GL_FIFO_TX	479
++#define GL_FIFO_RX	480
++#define GL_TX_SIZE	0x4000u
++#define GL_INTENTS	8
++#define GL_INTENT_SIZE	0x4400u
++#define GL_LCID		1
++
++struct gl_msg { uint16_t cmd, p1; uint32_t p2; } __attribute__((packed));
++
++struct gl_edge {
++	const char *label;
++	uint32_t part;
++	int state;	/* 0 none, 1 pending, 2 running */
++	uint16_t client;
++	uint32_t desc, tx, rx, rx_len, rcid, features, next_intent, rx_msgs, tx_msgs, drops;
++	bool remote_open, open_sent, open_acked, intents_sent, intent_req_sent;
++	struct { uint32_t id, size; bool used; } ri[64];
++	unsigned ri_count;
++	uint8_t asm_buf[GL_INTENT_SIZE];
++	uint32_t asm_len;
++	uint32_t q_ver, q_node;
++	bool q_hello_sent, q_hello_rx;
++	unsigned ms, services;
++};
++static struct gl_edge gl_edges[2], *glc;
++#define gl (*glc)
++
++static void
++sm_rd(uint32_t off, void *dst, uint32_t n)
++{
++	for (uint32_t i = 0; i < n; i++) {
++		((uint8_t *)dst)[i] = *(volatile uint8_t *)(smem + off + i);
++	}
++}
++
++static void
++sm_wr(uint32_t off, const void *src, uint32_t n)
++{
++	for (uint32_t i = 0; i < n; i++) {
++		*(volatile uint8_t *)(smem + off + i) = ((const uint8_t *)src)[i];
++	}
++}
++
++static uint32_t
++gl_rx_avail(void)
++{
++	uint32_t h = rd32(gl.desc + 12), t = rd32(gl.desc + 8);
++	return h >= t ? h - t : gl.rx_len - t + h;
++}
++
++static void
++gl_rx_peek(uint32_t off, void *dst, uint32_t n)
++{
++	uint32_t t = rd32(gl.desc + 8) + off;
++	if (t >= gl.rx_len) {
++		t -= gl.rx_len;
++	}
++	uint32_t n1 = n < gl.rx_len - t ? n : gl.rx_len - t;
++	__asm__ volatile("dmb ld" ::: "memory");
++	sm_rd(gl.rx + t, dst, n1);
++	if (n > n1) {
++		sm_rd(gl.rx, (uint8_t *)dst + n1, n - n1);
++	}
++}
++
++static void
++gl_rx_advance(uint32_t n)
++{
++	uint32_t t = rd32(gl.desc + 8) + n;
++	if (t >= gl.rx_len) {
++		t -= gl.rx_len;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	wr32(gl.desc + 8, t);
++}
++
++static uint32_t
++gl_tx_put(uint32_t head, const void *src, uint32_t n)
++{
++	uint32_t n1 = n < GL_TX_SIZE - head ? n : GL_TX_SIZE - head;
++	sm_wr(gl.tx + head, src, n1);
++	if (n > n1) {
++		sm_wr(gl.tx, (const uint8_t *)src + n1, n - n1);
++	}
++	head += n;
++	return head >= GL_TX_SIZE ? head - GL_TX_SIZE : head;
++}
++
++static bool
++gl_tx(const void *hdr, uint32_t hlen, const void *data, uint32_t dlen)
++{
++	uint32_t head = 0, tail = 0, avail = 0;
++	int n;
++	for (n = 0; n < 1000; n++) {
++		head = rd32(gl.desc + 4);
++		tail = rd32(gl.desc + 0);
++		avail = tail <= head ? GL_TX_SIZE - head + tail : tail - head;
++		avail = avail < 16 ? 0 : avail - 16;
++		if (avail >= ((hlen + dlen + 7) & ~7u)) {
++			break;
++		}
++		IODelay(100);
++	}
++	if (n == 1000) {
++		printf("VEUX GLINK: TX FIFO full (head %#x tail %#x)\n", head, tail);
++		return false;
++	}
++	head = gl_tx_put(head, hdr, hlen);
++	if (dlen) {
++		head = gl_tx_put(head, data, dlen);
++	}
++	head = (head + 7) & ~7u;
++	if (head >= GL_TX_SIZE) {
++		head -= GL_TX_SIZE;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	wr32(gl.desc + 4, head);
++	ipcc_kick(gl.client, 0);
++	gl.tx_msgs++;
++	return true;
++}
++
++static void
++gl_cmd(uint16_t cmd, uint16_t p1, uint32_t p2)
++{
++	struct gl_msg m = { cmd, p1, p2 };
++	gl_tx(&m, sizeof(m), NULL, 0);
++}
++
++static void
++gl_open(void)
++{
++	struct { struct gl_msg m; char name[8]; } __attribute__((packed)) req = { { 2, GL_LCID, 7 }, "IPCRTR" };
++	gl_tx(&req, sizeof(req), NULL, 0);
++	gl.open_sent = true;
++}
++
++static void
++gl_intents(uint32_t count, uint32_t size)
++{
++	struct { struct gl_msg m; uint32_t pair[2 * GL_INTENTS]; } __attribute__((packed)) m;
++	bzero(&m, sizeof(m));
++	m.m.cmd = 5;
++	m.m.p1 = GL_LCID;
++	m.m.p2 = count;
++	for (uint32_t i = 0; i < count && i < GL_INTENTS; i++) {
++		m.pair[2 * i] = size;
++		m.pair[2 * i + 1] = gl.next_intent++;
++	}
++	gl_tx(&m, (uint32_t)sizeof(struct gl_msg) + 8u * count, NULL, 0);
++}
++
++static bool
++gl_up(void)
++{
++	return gl.remote_open && gl.open_acked;
++}
++
++/* One QRTR packet to the remote, if it has a free RX intent; else ask for one. */
++static bool
++gl_send(const void *data, uint32_t len)
++{
++	unsigned i;
++	for (i = 0; i < gl.ri_count; i++) {
++		if (!gl.ri[i].used && gl.ri[i].size >= len) {
++			break;
++		}
++	}
++	if (i == gl.ri_count) {
++		if (!gl.intent_req_sent) {
++			gl_cmd(7, GL_LCID, len);
++			gl.intent_req_sent = true;
++		}
++		gl.drops++;
++		return false;
++	}
++	struct { struct gl_msg m; uint32_t chunk, left; } __attribute__((packed)) h = { { 9, GL_LCID, gl.ri[i].id }, len, 0 };
++	gl.ri[i].used = true;
++	return gl_tx(&h, sizeof(h), data, len);
++}
++
++#define QRTR_PORT_CTRL	0xfffffffeu
++#define QRTR_NODE_APPS	1u
++
++static bool
++qrtr_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port, const void *payload, uint32_t len)
++{
++	uint8_t buf[32 + 256];
++	if (len > 256) {
++		return false;
++	}
++	bzero(buf, sizeof(buf));
++	uint32_t n;
++	if (gl.q_ver == 2) {
++		buf[0] = 2;
++		buf[1] = (uint8_t)type;
++		buf[2] = type == 1 ? 1 : 0;
++		*(uint32_t *)(buf + 4) = len;
++		*(uint16_t *)(buf + 8) = QRTR_NODE_APPS;
++		*(uint16_t *)(buf + 10) = (uint16_t)src_port;
++		*(uint16_t *)(buf + 12) = (uint16_t)dst_node;
++		*(uint16_t *)(buf + 14) = (uint16_t)dst_port;
++		n = 16;
++	} else {
++		uint32_t *h = (uint32_t *)buf;
++		h[0] = 1; h[1] = type; h[2] = QRTR_NODE_APPS; h[3] = src_port;
++		h[4] = type == 1 ? 1 : 0; h[5] = len; h[6] = dst_node; h[7] = dst_port;
++		n = 32;
++	}
++	memcpy(buf + n, payload, len);
++	return gl_send(buf, (n + len + 3) & ~3u);
++}
++
++static void sns_rx(const uint8_t *p, uint32_t len);
++static uint32_t sns_node, sns_port;
++
++static void
++qrtr_rx(const uint8_t *p, uint32_t len)
++{
++	uint32_t type, src_node, src_port, dst_port, size, hlen, confirm;
++	if (len >= 32 && *(const uint32_t *)p == 1) {
++		const uint32_t *h = (const uint32_t *)p;
++		type = h[1]; src_node = h[2]; src_port = h[3]; confirm = h[4]; size = h[5]; dst_port = h[7];
++		hlen = 32;
++		gl.q_ver = 1;
++	} else if (len >= 16 && p[0] == 2) {
++		type = p[1]; confirm = p[2] & 1; size = *(const uint32_t *)(p + 4);
++		src_node = *(const uint16_t *)(p + 8); src_port = *(const uint16_t *)(p + 10);
++		dst_port = *(const uint16_t *)(p + 14);
++		src_port = src_port == 0xfffe ? QRTR_PORT_CTRL : src_port;
++		dst_port = dst_port == 0xfffe ? QRTR_PORT_CTRL : dst_port;
++		hlen = 16u + p[3] * 4u;
++		gl.q_ver = 2;
++	} else {
++		printf("VEUX QRTR: %s: t=%u ms: bad packet, %u bytes\n", gl.label, gl.ms, len);
++		return;
++	}
++	const uint32_t *c = (const uint32_t *)(p + hlen);
++	switch (type) {
++	case 2:	/* HELLO */
++		gl.q_node = src_node;
++		gl.q_hello_rx = true;
++		gl.q_hello_sent = false;
++		printf("VEUX QRTR: %s: t=%u ms: v%u HELLO from node %u\n", gl.label, gl.ms, gl.q_ver, src_node);
++		break;
++	case 4:	/* NEW_SERVER: service, instance, node, port */
++		if (hlen + 20 <= len && c[1] != 0) {
++			gl.services++;
++			printf("VEUX QRTR: %s: t=%u ms: service %#x instance %#x at node %u port %#x%s\n", gl.label, gl.ms, c[1], c[2], c[3],
++			    c[4], c[1] == 0x190 ? " (sensors)" : c[1] == 0x45 ? " (WLFW: Wi-Fi)" : c[1] == 0xe ? " (rmtfs)" : "");
++			if (c[1] == 0x190 && !sns_port && glc == &gl_edges[0]) {
++				sns_node = c[3];
++				sns_port = c[4];
++			}
++		}
++		break;
++	case 1:	/* DATA */
++		if (confirm) {
++			uint32_t r[5] = { 7, QRTR_NODE_APPS, dst_port, 0, 0 };
++			qrtr_send(7, dst_port, src_node, src_port, r, sizeof(r));
++		}
++		if (glc == &gl_edges[0] && src_port == sns_port && src_node == sns_node && hlen + size <= len) {
++			sns_rx(p + hlen, size);
++		} else {
++			printf("VEUX QRTR: %s: t=%u ms: data %u bytes from %u:%#x to port %#x\n", gl.label, gl.ms, size, src_node, src_port, dst_port);
++		}
++		break;
++	default:
++		printf("VEUX QRTR: %s: t=%u ms: control type %u from node %u\n", gl.label, gl.ms, type, src_node);
++		break;
++	}
++}
++
++static bool
++gl_rx_one(void)
++{
++	struct gl_msg m;
++	uint32_t avail = gl_rx_avail(), n;
++	if (avail < sizeof(m)) {
++		return false;
++	}
++	gl_rx_peek(0, &m, sizeof(m));
++	gl.rx_msgs++;
++	switch (m.cmd) {
++	case 0:	/* VERSION */
++		gl_rx_advance(8);
++		printf("VEUX GLINK: %s: t=%u ms: VERSION %u features %#x\n", gl.label, gl.ms, m.p1, m.p2);
++		if (m.p1 != 0) {
++			gl.features &= m.p2;
++			gl_cmd(1, 1, gl.features);
++		}
++		break;
++	case 1:	/* VERSION_ACK */
++		gl_rx_advance(8);
++		printf("VEUX GLINK: %s: t=%u ms: VERSION_ACK %u features %#x\n", gl.label, gl.ms, m.p1, m.p2);
++		if (m.p1 != 0 && m.p2 != gl.features) {
++			gl.features &= m.p2;
++			gl_cmd(0, 1, gl.features);
++		}
++		break;
++	case 2: {	/* OPEN */
++		char name[33];
++		bzero(name, sizeof(name));
++		n = (8u + (m.p2 & 0xffff) + 7u) & ~7u;
++		if (avail < n) {
++			return false;
++		}
++		gl_rx_peek(8, name, (m.p2 & 0xffff) < 32 ? (m.p2 & 0xffff) : 32);
++		gl_rx_advance(n);
++		printf("VEUX GLINK: %s: t=%u ms: remote OPEN \"%s\" rcid %u\n", gl.label, gl.ms, name, m.p1);
++		if (strcmp(name, "IPCRTR") == 0) {
++			gl.rcid = m.p1;
++			gl.remote_open = true;
++			gl_cmd(4, (uint16_t)gl.rcid, 0);
++			if (!gl.open_sent) {
++				gl_open();
++			}
++		}
++		break;
++	}
++	case 4:	/* OPEN_ACK */
++		gl_rx_advance(8);
++		printf("VEUX GLINK: %s: t=%u ms: OPEN_ACK lcid %u\n", gl.label, gl.ms, m.p1);
++		if (m.p1 == GL_LCID) {
++			gl.open_acked = true;
++		}
++		break;
++	case 3:	/* CLOSE */
++		gl_rx_advance(8);
++		printf("VEUX GLINK: %s: t=%u ms: remote CLOSE rcid %u\n", gl.label, gl.ms, m.p1);
++		gl_cmd(11, m.p1, 0);
++		if (m.p1 == gl.rcid) {
++			gl.remote_open = false;
++		}
++		break;
++	case 5:	/* INTENT */
++		n = (8u + 8u * m.p2 + 7u) & ~7u;
++		if (m.p2 > 64 || avail < n) {
++			return false;
++		}
++		for (uint32_t i = 0; i < m.p2; i++) {
++			uint32_t pair[2];
++			gl_rx_peek(8 + 8 * i, pair, 8);
++			if (m.p1 == gl.rcid && gl.ri_count < 64) {
++				gl.ri[gl.ri_count].size = pair[0];
++				gl.ri[gl.ri_count].id = pair[1];
++				gl.ri[gl.ri_count].used = false;
++				gl.ri_count++;
++			}
++		}
++		gl_rx_advance(n);
++		gl.intent_req_sent = false;
++		break;
++	case 6:		/* RX_DONE */
++	case 14:	/* RX_DONE_W_REUSE */
++		gl_rx_advance(8);
++		for (unsigned i = 0; i < gl.ri_count; i++) {
++			if (gl.ri[i].id == m.p2) {
++				if (m.cmd == 14) {
++					gl.ri[i].used = false;
++				} else {
++					gl.ri[i] = gl.ri[--gl.ri_count];
++				}
++				break;
++			}
++		}
++		break;
++	case 7:	/* RX_INTENT_REQ */
++		gl_rx_advance(8);
++		gl_intents(1, m.p2 > GL_INTENT_SIZE ? m.p2 : GL_INTENT_SIZE);
++		gl_cmd(8, GL_LCID, 1);
++		break;
++	case 8:	/* RX_INTENT_REQ_ACK */
++		gl_rx_advance(8);
++		if (m.p2 == 0) {
++			gl.intent_req_sent = false;
++		}
++		break;
++	case 11:	/* CLOSE_ACK */
++	case 15:	/* SIGNALS */
++		gl_rx_advance(8);
++		break;
++	case 13:	/* READ_NOTIF */
++		gl_rx_advance(8);
++		ipcc_kick(gl.client, 0);
++		break;
++	case 9:		/* TX_DATA */
++	case 12: {	/* TX_DATA_CONT */
++		uint32_t hdr[2];
++		if (avail < 16) {
++			return false;
++		}
++		gl_rx_peek(8, hdr, 8);
++		if (hdr[0] > GL_INTENT_SIZE) {
++			printf("VEUX GLINK: %s: t=%u ms: chunk of %u bytes, RX stopped\n", gl.label, gl.ms, hdr[0]);
++			gl.rx = 0;
++			return false;
++		}
++		n = (16u + hdr[0] + 7u) & ~7u;
++		if (avail < n) {
++			return false;
++		}
++		if (m.cmd == 9) {
++			gl.asm_len = 0;
++		}
++		if (gl.asm_len + hdr[0] <= sizeof(gl.asm_buf)) {
++			gl_rx_peek(16, gl.asm_buf + gl.asm_len, hdr[0]);
++			gl.asm_len += hdr[0];
++		}
++		gl_rx_advance(n);
++		if (hdr[1] == 0) {
++			if (m.p1 == gl.rcid) {
++				qrtr_rx(gl.asm_buf, gl.asm_len);
++			}
++			if (gl.features & 1) {
++				gl_cmd(14, GL_LCID, m.p2);
++			} else {
++				gl_cmd(6, GL_LCID, m.p2);
++				gl_intents(1, GL_INTENT_SIZE);
++			}
++		}
++		break;
++	}
++	default:
++		printf("VEUX GLINK: %s: t=%u ms: unknown command %u (%#x %#x), RX stopped\n", gl.label, gl.ms, m.cmd, m.p1, m.p2);
++		gl.rx = 0;
++		return false;
++	}
++	return true;
++}
++
++
++/*
++ * Step 4: the sensors (Qualcomm SEE) through QMI service 0x190 (sns_client). Each QMI message
++ * carries one protobuf (sns_client.proto, sns_std.proto, sns_suid.proto as libssc uses them):
++ *   request 0x20: TLV 1 = sns_client_request_msg { suid 1, msg_id 2, susp_config 3, request 4 }
++ *   indication 0x21: TLV 1 = client id, TLV 2 = sns_client_event_msg { suid 1, events 2 { msg_id 1,
++ *   timestamp 2, payload 3 } }; 0x22 the same, "jumbo".
++ * First ask the SUID sensor (suid 0xabab..ab) for "accel" (msg 512 sns_suid_req, answer msg 768
++ * sns_suid_event), then send it msg 513 sns_std_sensor_config { sample_rate } and log its msg 1025
++ * sns_std_sensor_event { data (3 floats, m/s^2) }.
++ */
++#define SNS_OUR_PORT	0x4001u
++
++static struct {
++	uint16_t txn;
++	uint64_t accel_lo, accel_hi;
++	bool suid_sent, accel_found, config_sent;
++	unsigned events, logged;
++	uint32_t last_log_ms;
++	int32_t last[3];	/* m/s^2 * 1000 */
++} sns;
++
++static uint32_t
++pb_varint(uint8_t *b, uint64_t v)
++{
++	uint32_t n = 0;
++	do {
++		b[n++] = (uint8_t)((v & 0x7f) | (v > 0x7f ? 0x80 : 0));
++		v >>= 7;
++	} while (v);
++	return n;
++}
++
++static uint32_t
++pb_key(uint8_t *b, uint32_t field, uint32_t wt)
++{
++	return pb_varint(b, (field << 3) | wt);
++}
++
++static uint32_t
++pb_bytes(uint8_t *b, uint32_t field, const void *d, uint32_t len)
++{
++	uint32_t n = pb_key(b, field, 2);
++	n += pb_varint(b + n, len);
++	memcpy(b + n, d, len);
++	return n + len;
++}
++
++static uint32_t
++pb_fixed64(uint8_t *b, uint32_t field, uint64_t v)
++{
++	uint32_t n = pb_key(b, field, 1);
++	memcpy(b + n, &v, 8);
++	return n + 8;
++}
++
++static uint32_t
++pb_fixed32(uint8_t *b, uint32_t field, uint32_t v)
++{
++	uint32_t n = pb_key(b, field, 5);
++	memcpy(b + n, &v, 4);
++	return n + 4;
++}
++
++/* Walk one protobuf message: call back per field. */
++typedef void (*pb_cb)(uint32_t field, uint32_t wt, uint64_t v, const uint8_t *d, uint32_t len, void *ctx);
++
++static bool
++pb_walk(const uint8_t *b, uint32_t len, pb_cb cb, void *ctx)
++{
++	uint32_t i = 0;
++	while (i < len) {
++		uint64_t key = 0;
++		for (int sh = 0; i < len; sh += 7) {
++			key |= (uint64_t)(b[i] & 0x7f) << sh;
++			if (!(b[i++] & 0x80)) {
++				break;
++			}
++		}
++		uint32_t wt = key & 7, field = (uint32_t)(key >> 3);
++		uint64_t v = 0;
++		if (wt == 0) {
++			for (int sh = 0; i < len; sh += 7) {
++				v |= (uint64_t)(b[i] & 0x7f) << sh;
++				if (!(b[i++] & 0x80)) {
++					break;
++				}
++			}
++			cb(field, wt, v, NULL, 0, ctx);
++		} else if (wt == 1 || wt == 5) {
++			uint32_t w = wt == 1 ? 8 : 4;
++			if (i + w > len) {
++				return false;
++			}
++			memcpy(&v, b + i, w);
++			i += w;
++			cb(field, wt, v, NULL, 0, ctx);
++		} else if (wt == 2) {
++			uint64_t l = 0;
++			for (int sh = 0; i < len; sh += 7) {
++				l |= (uint64_t)(b[i] & 0x7f) << sh;
++				if (!(b[i++] & 0x80)) {
++					break;
++				}
++			}
++			if (l > len - i) {
++				return false;
++			}
++			cb(field, wt, 0, b + i, (uint32_t)l, ctx);
++			i += (uint32_t)l;
++		} else {
++			return false;
++		}
++	}
++	return true;
++}
++
++/* sns_client_request_msg to suid (lo, hi). */
++static void
++sns_request(uint64_t lo, uint64_t hi, uint32_t msg_id, const uint8_t *payload, uint32_t plen)
++{
++	uint8_t suid[24], susp[8], req[96], msg[160], qmi[208];
++	uint32_t ns = pb_fixed64(suid, 1, lo);
++	ns += pb_fixed64(suid + ns, 2, hi);
++	uint32_t nsp = pb_key(susp, 1, 0);
++	nsp += pb_varint(susp + nsp, 1);	/* client_proc_type: APSS */
++	nsp += pb_key(susp + nsp, 2, 0);
++	nsp += pb_varint(susp + nsp, 1);	/* delivery_type: NO_WAKEUP */
++	if (plen > 64) {
++		return;
++	}
++	uint32_t nr = pb_bytes(req, 2, payload, plen);	/* sns_std_request.payload */
++	uint32_t nm = pb_bytes(msg, 1, suid, ns);
++	nm += pb_fixed32(msg + nm, 2, msg_id);
++	nm += pb_bytes(msg + nm, 3, susp, nsp);
++	nm += pb_bytes(msg + nm, 4, req, nr);
++	/* QMI: type 0 request, txn, msg 0x20, length; TLV 1 = the protobuf; TLV 0x10 = use_jumbo_report false */
++	/* QMI variable-length arrays carry their own 16-bit count inside the TLV (error 19 without it). */
++	uint32_t tl = 3 + 2 + nm + 3 + 1, q = 0;
++	qmi[q++] = 0;
++	sns.txn++;
++	memcpy(qmi + q, &sns.txn, 2); q += 2;
++	uint16_t id = 0x20, l16 = (uint16_t)tl, nm16 = (uint16_t)nm, one = 1;
++	memcpy(qmi + q, &id, 2); q += 2;
++	memcpy(qmi + q, &l16, 2); q += 2;
++	uint16_t tlv16 = (uint16_t)(nm + 2);
++	qmi[q++] = 0x01;
++	memcpy(qmi + q, &tlv16, 2); q += 2;
++	memcpy(qmi + q, &nm16, 2); q += 2;
++	memcpy(qmi + q, msg, nm); q += nm;
++	qmi[q++] = 0x10;
++	memcpy(qmi + q, &one, 2); q += 2;
++	qmi[q++] = 0;
++	bool ok = qrtr_send(1, SNS_OUR_PORT, sns_node, sns_port, qmi, q);
++	printf("VEUX SNS: t=%u ms: request msg %u to suid %#llx:%#llx (%u bytes) %s\n", gl.ms, msg_id, hi, lo, q,
++	    ok ? "sent" : "NOT sent");
++}
++
++struct sns_ev { uint32_t msg_id; const uint8_t *pl; uint32_t pl_len; };
++
++static void
++sns_suid_cb(uint32_t field, uint32_t wt, uint64_t v, const uint8_t *d, uint32_t len, void *ctx)
++{
++	(void)ctx;
++	if (field == 1 && wt == 1) {
++		sns.accel_lo = v;
++	} else if (field == 2 && wt == 1) {
++		sns.accel_hi = v;
++	}
++	(void)d; (void)len;
++}
++
++static void
++sns_suid_event_cb(uint32_t field, uint32_t wt, uint64_t v, const uint8_t *d, uint32_t len, void *ctx)
++{
++	(void)v; (void)ctx;
++	if (field == 1 && wt == 2) {
++		char t[24];
++		uint32_t n = len < 23 ? len : 23;
++		memcpy(t, d, n);
++		t[n] = 0;
++		printf("VEUX SNS: t=%u ms: suid event for \"%s\"\n", gl.ms, t);
++	} else if (field == 2 && wt == 2 && !sns.accel_found) {
++		pb_walk(d, len, sns_suid_cb, NULL);
++		sns.accel_found = true;
++		printf("VEUX SNS: t=%u ms: accel suid %#llx:%#llx\n", gl.ms, sns.accel_hi, sns.accel_lo);
++	}
++}
++
++/* IEEE 754 single (bits) to thousandths, integers only: no floating point in the kernel. */
++static int32_t
++f32_milli(uint32_t u)
++{
++	int32_t e = (int32_t)((u >> 23) & 0xff) - 127;
++	uint64_t m = (u & 0x7fffffu) | 0x800000u;
++	if (((u >> 23) & 0xff) == 0 || e < -20) {
++		return 0;
++	}
++	if (e > 20) {
++		return (u >> 31) ? -2147483647 : 2147483647;
++	}
++	uint64_t milli = m * 1000u;
++	milli = e >= 23 ? milli << (e - 23) : milli >> (23 - e);
++	return (u >> 31) ? -(int32_t)milli : (int32_t)milli;
++}
++
++static void
++sns_data_cb(uint32_t field, uint32_t wt, uint64_t v, const uint8_t *d, uint32_t len, void *ctx)
++{
++	int *k = ctx;
++	if (field == 1 && wt == 2) {	/* packed floats */
++		for (uint32_t i = 0; i + 4 <= len && *k < 3; i += 4, (*k)++) {
++			uint32_t u;
++			memcpy(&u, d + i, 4);
++			sns.last[*k] = f32_milli(u);
++		}
++	} else if (field == 1 && wt == 5 && *k < 3) {
++		sns.last[(*k)++] = f32_milli((uint32_t)v);
++	}
++}
++
++static void
++sns_event_cb(uint32_t field, uint32_t wt, uint64_t v, const uint8_t *d, uint32_t len, void *ctx)
++{
++	struct sns_ev *e = ctx;
++	if (field == 1 && wt == 5) {
++		e->msg_id = (uint32_t)v;
++	} else if (field == 3 && wt == 2) {
++		e->pl = d;
++		e->pl_len = len;
++	}
++}
++
++static void
++sns_msg_cb(uint32_t field, uint32_t wt, uint64_t v, const uint8_t *d, uint32_t len, void *ctx)
++{
++	(void)v; (void)ctx;
++	if (field != 2 || wt != 2) {
++		return;
++	}
++	struct sns_ev e = { 0, NULL, 0 };
++	pb_walk(d, len, sns_event_cb, &e);
++	sns.events++;
++	if (e.msg_id == 768 && e.pl) {
++		pb_walk(e.pl, e.pl_len, sns_suid_event_cb, NULL);
++	} else if (e.msg_id == 1025 && e.pl) {
++		int k = 0;
++		pb_walk(e.pl, e.pl_len, sns_data_cb, &k);
++		if (sns.logged < 5 || gl.ms - sns.last_log_ms >= 2000) {
++			sns.logged++;
++			sns.last_log_ms = gl.ms;
++			printf("VEUX SNS: t=%u ms: accel x %d y %d z %d (mm/s^2), %u events\n", gl.ms, sns.last[0], sns.last[1],
++			    sns.last[2], sns.events);
++		}
++	} else if (sns.events < 40) {
++		printf("VEUX SNS: t=%u ms: event msg %u, %u bytes\n", gl.ms, e.msg_id, e.pl_len);
++	}
++}
++
++static void
++sns_rx(const uint8_t *p, uint32_t len)
++{
++	if (len < 7) {
++		return;
++	}
++	uint8_t type = p[0];
++	uint16_t id, tl;
++	memcpy(&id, p + 3, 2);
++	memcpy(&tl, p + 5, 2);
++	if (sns.events < 40 || type != 4) {
++		printf("VEUX SNS: t=%u ms: QMI type %u msg %#x, %u bytes\n", gl.ms, type, id, tl);
++	}
++	for (uint32_t i = 7; i + 3 <= len && i + 3 <= 7u + tl;) {
++		uint8_t t = p[i];
++		uint16_t l;
++		memcpy(&l, p + i + 1, 2);
++		const uint8_t *v = p + i + 3;
++		if (i + 3u + l > len) {
++			break;
++		}
++		if (type == 2 && t == 2 && l >= 4) {
++			uint16_t res, err;
++			memcpy(&res, v, 2);
++			memcpy(&err, v + 2, 2);
++			printf("VEUX SNS: t=%u ms: response result %u error %u\n", gl.ms, res, err);
++		} else if (type == 4 && t == 2 && (id == 0x21 || id == 0x22) && l >= 2) {
++			uint16_t n;
++			memcpy(&n, v, 2);
++			if (n <= l - 2) {
++				pb_walk(v + 2, n, sns_msg_cb, NULL);
++			}
++		}
++		i += 3u + l;
++	}
++}
++
++/* From the GLINK loop: drive the sensor client. */
++static void
++sns_poll(void)
++{
++	if (!sns_port || !gl_up()) {
++		return;
++	}
++	if (!sns.suid_sent && gl.ms >= 100) {
++		uint8_t pl[32];
++		uint32_t n = pb_bytes(pl, 1, "accel", 5);	/* data_type */
++		n += pb_key(pl + n, 2, 0);
++		n += pb_varint(pl + n, 1);			/* register_updates */
++		n += pb_key(pl + n, 3, 0);
++		n += pb_varint(pl + n, 1);			/* default_only */
++		sns_request(0xababababababababull, 0xababababababababull, 512, pl, n);
++		sns.suid_sent = true;
++	}
++	if (sns.accel_found && !sns.config_sent) {
++		uint8_t pl[8];
++		uint32_t n = pb_fixed32(pl, 1, 0x41200000u);	/* sample_rate 10.0f */
++		sns_request(sns.accel_lo, sns.accel_hi, 513, pl, n);
++		sns.config_sent = true;
++	}
++}
++
++static bool
++gl_edge_start(void)
++{
++	gl.features = 1;	/* INTENT_REUSE */
++	gl.next_intent = 1;
++	gl.q_ver = 1;
++	gl.q_node = 0xffffffffu;
++	bool existed = smem_find(gl.part, GL_DESC, NULL) != 0;
++	gl.desc = smem_alloc(gl.part, GL_DESC, 32);
++	gl.tx = smem_alloc(gl.part, GL_FIFO_TX, GL_TX_SIZE);
++	if (!gl.desc || !gl.tx) {
++		printf("VEUX GLINK: %s: SMEM items not allocated (desc %#x tx %#x)\n", gl.label, gl.desc, gl.tx);
++		return false;
++	}
++	printf("VEUX GLINK: %s: descriptor %s at %#x, our TX FIFO at %#x\n", gl.label,
++	    existed ? "made by the remote" : "ours", gl.desc, gl.tx);
++	wr32(gl.desc + 8, 0);
++	wr32(gl.desc + 4, 0);
++	__asm__ volatile("dsb sy" ::: "memory");
++	gl_cmd(0, 1, gl.features);
++	return true;
++}
++
++static void
++gl_edge_poll(void)
++{
++	if (!gl.rx && gl.rx_msgs == 0) {
++		uint32_t sz = 0;
++		gl.rx = smem_find(gl.part, GL_FIFO_RX, &sz);
++		if (gl.rx) {
++			gl.rx_len = sz;
++			printf("VEUX GLINK: %s: t=%u ms: remote TX FIFO, %u bytes\n", gl.label, gl.ms, sz);
++		}
++	}
++	for (int i = 0; i < 64 && gl.rx && gl_rx_one(); i++) {
++	}
++	if (gl_up() && !gl.intents_sent) {
++		gl_intents(GL_INTENTS, GL_INTENT_SIZE);
++		gl.intents_sent = true;
++		printf("VEUX GLINK: %s: t=%u ms: IPCRTR open both ways\n", gl.label, gl.ms);
++	}
++	if (gl_up() && !gl.q_hello_sent) {
++		uint32_t c[5] = { 2, 0, 0, 0, 0 };
++		if (qrtr_send(2, QRTR_PORT_CTRL, gl.q_node, QRTR_PORT_CTRL, c, sizeof(c))) {
++			gl.q_hello_sent = true;
++			printf("VEUX QRTR: %s: t=%u ms: sent HELLO to node %#x\n", gl.label, gl.ms, gl.q_node);
++		}
++	}
++	if (gl.q_hello_rx && glc == &gl_edges[0]) {
++		sns_poll();
++	}
++	if (gl.ms == 2000 && !gl.open_sent && gl.rx) {
++		printf("VEUX GLINK: %s: t=%u ms: the remote did not open IPCRTR, opening it\n", gl.label, gl.ms);
++		gl_open();
++	}
++	if (gl.ms % 60000 == 59999) {
++		printf("VEUX GLINK: %s: after %u s: rx %u msgs, tx %u, IPCRTR %s, remote intents %u, waits %u; qrtr hello %u, %u services\n",
++		    gl.label, (gl.ms + 1) / 1000, gl.rx_msgs, gl.tx_msgs, gl_up() ? "UP" : "down", gl.ri_count, gl.drops,
++		    gl.q_hello_rx, gl.services);
++	}
++	gl.ms++;
++}
++
++/* One thread polls every edge, every millisecond, for 10 minutes. */
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++
++static void
++gl_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	for (unsigned t = 0; t < 600000; t++) {
++		for (int e = 0; e < 2; e++) {
++			glc = &gl_edges[e];
++			if (gl.state == 1) {
++				gl.state = gl_edge_start() ? 2 : 0;
++			}
++			if (gl.state == 2) {
++				gl_edge_poll();
++			}
++		}
++		IOSleep(1);
++	}
++	printf("VEUX GLINK: polling stopped after 10 minutes\n");
++}
++
++static void
++veux_glink_add(int edge, const char *label, uint32_t part, uint16_t client)
++{
++	static bool started;
++	struct gl_edge *g = &gl_edges[edge];
++	bzero(g, sizeof(*g));
++	g->label = label;
++	g->part = part;
++	g->client = client;
++	__asm__ volatile("dmb ish" ::: "memory");
++	g->state = 1;
++	if (!started) {
++		started = true;
++		thread_t th;
++		if (kernel_thread_start(gl_thread, NULL, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++		}
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_VEUX */

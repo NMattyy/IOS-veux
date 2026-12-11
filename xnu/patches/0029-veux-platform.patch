@@ -1,0 +1,348 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -113,7 +113,13 @@ bsd/dev/veux_usb.c			standard
+ bsd/dev/veux_bt.c			standard
+ bsd/dev/veux_gauge.c			standard
+ bsd/dev/veux_gpu.c			standard
++bsd/dev/veux_torch.c			standard
++bsd/dev/veux_thermal.c			standard
+ bsd/dev/veux_rpm.c			standard
++bsd/dev/veux_scm.c			standard
++bsd/dev/veux_smem.c			standard
++bsd/dev/veux_fat.c			standard
++bsd/dev/veux_rpmglink.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/veux_keys.c b/bsd/dev/veux_keys.c
+--- a/bsd/dev/veux_keys.c
++++ b/bsd/dev/veux_keys.c
+@@ -15,6 +15,7 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void veux_hid_key(int key, int down);
++extern void veux_torch_toggle(void);
+ void veux_keys_init(void);
+ 
+ #define KEYS_CORE_PA     0x01c40000u	/* spmi core, holi.dtsi */
+@@ -123,6 +124,13 @@ keys_thread(void *arg, wait_result_t result)
+ 				veux_hid_key(k, state[k]);
+ 			}
+ 		}
++		/* Volume up + Volume down together: torch on/off (veux_torch.c). */
++		static bool both;
++		bool now_both = state[1] && state[2];
++		if (now_both && !both) {
++			veux_torch_toggle();
++		}
++		both = now_both;
+ 		keys_wait();
+ 	}
+ }
+diff --git a/bsd/dev/veux_spmi.c b/bsd/dev/veux_spmi.c
+--- a/bsd/dev/veux_spmi.c
++++ b/bsd/dev/veux_spmi.c
+@@ -25,6 +25,10 @@ static unsigned sp_count;
+ static bool sp_attempted, sp_ready;
+ /* A timed-out command may complete late: never reuse that lane this boot. */
+ static bool sp_poisoned[512];
++/* Why the last veux_spmi_read failed: 1 not allowed, 2 no channel, 3 channel off
++ * after a timeout, 4 error status, 5 timeout. */
++int veux_spmi_last_error;
++void veux_spmi_describe(unsigned sid, unsigned lo, unsigned hi);
+ 
+ static uint32_t
+ sp_rd(vm_offset_t base, unsigned off)
+@@ -91,14 +95,21 @@ veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 	 * charger/battery windows; PM6125 layout unverified. Opt-in only
+ 	 * (veuxbattery=1) so a wrong whitelist can never run by default. */
+ 	unsigned peripheral = addr >> 8;
+-	if (!sp_ready || !out || sid != 0 || addr > 0xffffu ||
+-	    (peripheral != 0x10 && peripheral != 0x11 && peripheral != 0x12 &&
+-	    peripheral != 0x13 && peripheral != 0x48)) {
++	/* Read-only windows: battery blocks on SID 0; PM6125 S8, the GPU's GX rail
++	 * (SID 0, 0x29); PMK8350 RTC (SID 6, 0x61). */
++	bool sid0_ok = sid == 0 && (peripheral == 0x10 || peripheral == 0x11 || peripheral == 0x12 ||
++	    peripheral == 0x13 || peripheral == 0x48 || peripheral == 0x29);
++	bool sid6_ok = sid == 6 && peripheral == 0x61;
++	/* PM6125's regulators are on its second SID (the arbiter's channel list): S8 there. */
++	bool sid1_ok = sid == 1 && peripheral == 0x29;
++	if (!sp_ready || !out || addr > 0xffffu || !(sid0_ok || sid1_ok || sid6_ok)) {
++		veux_spmi_last_error = 1;
+ 		return -1;
+ 	}
+ 	IOLockLock(sp_lock);
+ 	uint16_t apid = sp_find_apid((sid << 8) | peripheral);
+ 	if (apid == SP_NO_APID || sp_poisoned[apid]) {
++		veux_spmi_last_error = apid == SP_NO_APID ? 2 : 3;
+ 		IOLockUnlock(sp_lock);
+ 		return -1;
+ 	}
+@@ -111,6 +122,7 @@ veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 		uint32_t status = sp_rd(sp_obs, off + 0x08u);
+ 		if (status & 1u) {
+ 			if (status & 0x0eu) {
++				veux_spmi_last_error = 4;
+ 				IOLockUnlock(sp_lock);
+ 				return -1;
+ 			}
+@@ -121,9 +133,38 @@ veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 		delay(1);
+ 	}
+ 	sp_poisoned[apid] = true;
++	veux_spmi_last_error = 5;
+ 	printf("VEUX BATTERY: SPMI timeout sid=%u addr=%#x APID=%u disabled\n",
+ 	    sid, addr, apid);
+ 	IOLockUnlock(sp_lock);
+ 	return -1;
+ }
++
++/* Log which peripherals lo..hi of a PMIC have an arbiter channel, and their owner EE. */
++void
++veux_spmi_describe(unsigned sid, unsigned lo, unsigned hi)
++{
++	if (!sp_ready) {
++		return;
++	}
++	char line[256];
++	unsigned n = 0;
++	line[0] = 0;
++	for (unsigned per = lo; per <= hi; ++per) {
++		for (unsigned i = 0; i < sp_count; ++i) {
++			uint32_t map = sp_rd(sp_core, 0x900u + 4u * i);
++			if (map && ((map >> 8) & 0xfffu) == ((sid << 8) | per)) {
++				unsigned owner = sp_rd(sp_cfg, 0x700u + 4u * i) & 7u;
++				n += (unsigned)snprintf(line + n, sizeof(line) - n, " %02x:%u/ee%u", per, i, owner);
++				if (n >= sizeof(line) - 16) {
++					printf("VEUX SPMI: sid %u:%s\n", sid, line);
++					n = 0;
++					line[0] = 0;
++				}
++			}
++		}
++	}
++	printf("VEUX SPMI: sid %u periph %#x..%#x (per:apid/owner):%s\n", sid, lo, hi, n ? line : " none");
++}
++
+ #endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/iokit/Kernel/arm/VeuxPlatformExpert.cpp b/iokit/Kernel/arm/VeuxPlatformExpert.cpp
+--- a/iokit/Kernel/arm/VeuxPlatformExpert.cpp
++++ b/iokit/Kernel/arm/VeuxPlatformExpert.cpp
+@@ -9,6 +9,10 @@
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IODeviceTreeSupport.h>
+ #include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
++
++extern "C" int veux_spmi_init(void);
++extern "C" int veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ 
+ class VeuxPlatformExpert : public IODTPlatformExpert {
+ 	OSDeclareDefaultStructors(VeuxPlatformExpert);
+@@ -18,10 +22,156 @@ public:
+ 	void processTopLevel(IORegistryEntry *root) APPLE_KEXT_OVERRIDE;
+ 	const char *deleteList(void) APPLE_KEXT_OVERRIDE;
+ 	const char *excludeList(void) APPLE_KEXT_OVERRIDE;
++	long getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
++	void setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
+ };
+ 
++/*
++ * Real-time clock: PMK8350 RTC (vendor DT rtc@6100 on pmk8350, SPMI SID 6). Registers as
++ * Linux rtc-pm8xxx pmk8350_regs: CTRL 0x6146 (bit 7 enabled), READ 0x6148..0x614b, a
++ * little-endian seconds counter. Android does not write it: it keeps an offset of its own
++ * (time_daemon), so the counter alone may not be the date. Time = counter + veuxrtcoffset
++ * (boot-arg, seconds, default 0). When iOS sets the time, the offset it implies is kept
++ * for this boot and logged, to be passed as veuxrtcoffset.
++ */
++static long veux_rtc_offset;
++static bool veux_rtc_offset_read;
++
++static bool
++veux_rtc_counter(uint32_t *out)
++{
++	uint8_t ctrl, b[4], again;
++	if (veux_spmi_init() != 0 || veux_spmi_read(6, 0x6146, &ctrl) != 0) {
++		return false;
++	}
++	for (int tries = 0; tries < 3; tries++) {
++		for (unsigned i = 0; i < 4; i++) {
++			if (veux_spmi_read(6, 0x6148 + i, &b[i]) != 0) {
++				return false;
++			}
++		}
++		/* The low byte may have carried while the others were read. */
++		if (veux_spmi_read(6, 0x6148, &again) != 0) {
++			return false;
++		}
++		if (again >= b[0]) {
++			*out = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
++			static bool logged;
++			if (!logged) {
++				logged = true;
++				IOLog("VEUX RTC: ctrl=%#x (%s) counter=%u\n", ctrl, (ctrl & 0x80) ? "enabled" : "off", *out);
++			}
++			return true;
++		}
++	}
++	return false;
++}
++
++long
++VeuxPlatformExpert::getGMTTimeOfDay(void)
++{
++	if (!veux_rtc_offset_read) {
++		veux_rtc_offset_read = true;
++		long off = 0;
++		if (PE_parse_boot_argn("veuxrtcoffset", &off, sizeof(off))) {
++			veux_rtc_offset = off;
++		}
++	}
++	uint32_t counter;
++	if (!veux_rtc_counter(&counter)) {
++		IOLog("VEUX RTC: read failed\n");
++		return 0;
++	}
++	long secs = (long)counter + veux_rtc_offset;
++	IOLog("VEUX RTC: time %ld (offset %ld)\n", secs, veux_rtc_offset);
++	return secs;
++}
++
++void
++VeuxPlatformExpert::setGMTTimeOfDay(long secs)
++{
++	uint32_t counter;
++	if (veux_rtc_counter(&counter)) {
++		veux_rtc_offset = secs - (long)counter;
++		IOLog("VEUX RTC: iOS set the time to %ld; veuxrtcoffset=%ld\n", secs, veux_rtc_offset);
++	}
++}
++
+ OSDefineMetaClassAndStructors(VeuxPlatformExpert, IODTPlatformExpert);
+ 
++/*
++ * IOKit busy services. On the phone (10/12/2026) Settings > General > About waited minutes in
++ * SCNetworkInterfaceCopyAll -> wait_for_IOKit_to_quiesce: configd's InterfaceNamer only says
++ * IOKit is quiet when the registry root's busy count is 0. At 90 s and 180 s after start,
++ * log the root's busy state and every busy service none of whose children is busy (the ones
++ * holding it), with its class, name and busy count.
++ */
++#include <IOKit/IORegistryEntry.h>
++#include <kern/thread.h>
++#include <libkern/c++/OSKext.h>
++
++static void
++veux_busy_dump(const char *when)
++{
++	IORegistryEntry *root = IORegistryEntry::getRegistryRoot();
++	IOService *rs = OSDynamicCast(IOService, root);
++	IOLog("VEUX BUSY %s: root busy %u\n", when, rs ? (unsigned)rs->getBusyState() : 0u);
++	IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
++	if (!it) {
++		return;
++	}
++	unsigned n = 0;
++	IORegistryEntry *e;
++	while ((e = it->getNextObject()) != NULL && n < 40) {
++		IOService *s = OSDynamicCast(IOService, e);
++		if (!s || s->getBusyState() == 0) {
++			continue;
++		}
++		bool child_busy = false;
++		OSIterator *ci = s->getChildIterator(gIOServicePlane);
++		if (ci) {
++			IORegistryEntry *c;
++			while ((c = (IORegistryEntry *)ci->getNextObject()) != NULL) {
++				IOService *cs = OSDynamicCast(IOService, c);
++				if (cs && cs->getBusyState()) {
++					child_busy = true;
++					break;
++				}
++			}
++			ci->release();
++		}
++		if (!child_busy) {
++			IOLog("VEUX BUSY %s: %s '%s' busy %u\n", when, s->getMetaClass()->getClassName(), s->getName(),
++			    (unsigned)s->getBusyState());
++			n++;
++		}
++	}
++	it->release();
++}
++
++static void
++veux_busy_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	/*
++	 * On the phone (10/12/2026) the busy log at 90 s and 180 s showed only the service root
++	 * (IOPlatformExpertDevice) busy, by 1: the count IOStartIOKit adds until the IOKit daemon
++	 * (kernelmanagerd) sends the kext personalities, which it never does here. configd waits
++	 * for a quiet registry before it lists network interfaces (Settings > General > About,
++	 * the Wi-Fi address), so About waited for that wait to time out. If no daemon has checked
++	 * in 60 s after boot, do what its check-in does (OSKext.cpp, kext request "load file set"):
++	 * mark it active, start the deferred matching, drop the count. OSKext.cpp then skips it.
++	 */
++	IOSleep(60000);
++	if (OSKext::iokitDaemonAvailable() && !OSKext::iokitDaemonActive()) {
++		IOLog("VEUX BUSY: no IOKit daemon check-in after 60 s; releasing the registry\n");
++		OSKext::setIOKitDaemonActive();
++		OSKext::setDeferredLoadSucceeded(TRUE);
++		IOService::iokitDaemonLaunched();
++	}
++	IOSleep(30000);
++	veux_busy_dump("90s");
++}
++
+ bool
+ VeuxPlatformExpert::start(IOService *provider)
+ {
+@@ -31,6 +181,12 @@ VeuxPlatformExpert::start(IOService *provider)
+ 	}
+ 	registerService();
+ 	IOLog("VEUX: platform expert registered\n");
++	/* IOKitInitializeTime waits up to 30 s for this, then reads the time from us. */
++	publishResource("IORTC");
++	thread_t t;
++	if (kernel_thread_start(veux_busy_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
+ 	return true;
+ }
+ 
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -13211,7 +13211,9 @@ try_codeless:
+ 		 * dext and codeless kext personalities should have all been
+ 		 * delivered via this one call.
+ 		 */
+-		if (!daemon_ready) {
++		/* veux: the platform expert may have done this already when no daemon came (see
++		 * VeuxPlatformExpert.cpp veux_busy_thread); the root's busy count must drop once. */
++		if (!daemon_ready && !OSKext::iokitDaemonActive()) {
+ 			OSKext::setIOKitDaemonActive();
+ 			OSKext::setDeferredLoadSucceeded(TRUE);
+ 			IOService::iokitDaemonLaunched();
+diff --git a/osfmk/arm/io_map.c b/osfmk/arm/io_map.c
+--- a/osfmk/arm/io_map.c
++++ b/osfmk/arm/io_map.c
+@@ -62,7 +62,18 @@
+ 
+ extern vm_offset_t virtual_space_start;     /* Next available kernel VA */
+ 
++#include <pexpert/arm64/board_config.h>
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++/*
++ * veux: the phone's drivers map much more device memory than an iPhone's (framebuffer, GPU, clock
++ * controllers, the shared memory with the DSPs, the DSPs' firmware regions: 44 MiB for the ADSP).
++ * On the phone (10/12/2026) mapping the 2 MiB SMEM panicked the kernel: kmem_alloc(io_submap,
++ * 2097152) failed with KERN_NO_SPACE. 256 MiB of kernel address space for device mappings.
++ */
++#define IO_MAP_SIZE            (256ul << 20)
++#else
+ #define IO_MAP_SIZE            (8ul << 20)
++#endif
+ 
+ __startup_data static struct mach_vm_range io_range;
+ static SECURITY_READ_ONLY_LATE(vm_map_t) io_submap;

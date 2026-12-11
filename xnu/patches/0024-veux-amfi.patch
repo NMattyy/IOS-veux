@@ -50,3 +50,52 @@ diff --git a/bsd/kern/veux_amfi.c b/bsd/kern/veux_amfi.c
  	case 0x43:      /* container expected */
  		return ENOENT;
  	default:
+@@ -305,8 +331,39 @@ veux_sandbox_syscall(struct proc *p, int call, __unused user_addr_t arg)
+ 	}
+ }
+ 
++/*
++ * Policy syscalls to "AMFI". dyld asks op 90 (amfi_check_dyld_policy_self, libsystem: args
++ * {u64 input flags, u64 pointer to u64 output flags}) which DYLD_* environment variables it may
++ * honour. With no policy of that name the call failed, and dyld ignored DYLD_INSERT_LIBRARIES,
++ * which the torch library for SpringBoard needs (launchd plist EnvironmentVariables). Answer:
++ * @path, path variables, fallback paths, printing, failed insertion not fatal, interposing,
++ * embedded variables (0xfb; no custom shared cache). Other operations: no policy, as before.
++ */
++static int
++veux_amfi_syscall(struct proc *p, int call, user_addr_t arg)
++{
++	if (call != 90) {
++		return ENOPOLICY;
++	}
++	uint64_t a[2];
++	uint64_t flags = 0xfb;
++	if (arg == USER_ADDR_NULL || copyin(arg, a, sizeof(a)) != 0 || a[1] == 0 ||
++	    copyout(&flags, (user_addr_t)a[1], sizeof(flags)) != 0) {
++		return EINVAL;
++	}
++	static bool said;
++	if (!said) {
++		said = true;
++		char name[32];
++		proc_name(proc_pid(p), name, sizeof(name));
++		printf("VEUX AMFI: dyld policy for %s: %#llx\n", name, flags);
++	}
++	return 0;
++}
++
+ static const struct mac_policy_ops veux_amfi_mac_ops = {
+ 	.mpo_vnode_check_signature = veux_amfi_vnode_check_signature,
++	.mpo_policy_syscall = veux_amfi_syscall,
+ };
+ 
+ /*
+@@ -360,7 +417,7 @@ static struct mac_policy_conf veux_sandbox_mac_conf = {
+ static mac_policy_handle_t veux_sandbox_mac_handle;
+ 
+ static struct mac_policy_conf veux_amfi_mac_conf = {
+-	.mpc_name = "VEUX AMFI",
++	.mpc_name = "AMFI",	/* the name dyld's __mac_syscall("AMFI", ...) looks up */
+ 	.mpc_fullname = "VEUX built-in Mobile File Integrity",
+ 	.mpc_ops = &veux_amfi_mac_ops,
+ };

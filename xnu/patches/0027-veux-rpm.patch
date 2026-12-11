@@ -1,38 +1,42 @@
-diff --git a/bsd/conf/files b/bsd/conf/files
---- a/bsd/conf/files
-+++ b/bsd/conf/files
-@@ -119,6 +119,7 @@ bsd/dev/veux_rpm.c			standard
- bsd/dev/veux_scm.c			standard
- bsd/dev/veux_smem.c			standard
- bsd/dev/veux_fat.c			standard
-+bsd/dev/veux_rpmglink.c		standard
- bsd/dev/mem.c				standard
- bsd/dev/munge.c 			optional config_requires_u32_munging
- bsd/dev/unix_startup.c			standard
-diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
---- a/bsd/dev/veux_gpu.c
-+++ b/bsd/dev/veux_gpu.c
-@@ -77,6 +77,7 @@ void veux_rpm_probe(void);
- void veux_scm_probe(void);
- void veux_adsp_start(void);
- void veux_modem_start(void);
-+void veux_rpm_bt_start(void);
- int veux_spmi_init(void);
- int veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
- extern int veux_spmi_last_error;
-@@ -971,6 +972,7 @@ veux_gpu_init(void)
- 	(void)PE_parse_boot_argn("veuxgpu", &on, sizeof(on));
- 	gpu_mode = on;
- 	veux_scm_probe();	/* TrustZone's PAS: zap shader, ADSP, modem (read-only questions) */
-+	veux_rpm_bt_start();	/* veuxrpmbt=1: the Bluetooth supplies through the RPM, 30 s after boot */
- 	veux_modem_start();	/* veuxmodem=1: the modem through TrustZone, 180 s after boot */
- 	veux_adsp_start();	/* veuxadsp=1: the ADSP through TrustZone, 30 s after boot */
- 	veux_rpm_probe();	/* the GX rail will be requested from the RPM */
+diff --git a/bsd/dev/veux_rpm.c b/bsd/dev/veux_rpm.c
+--- a/bsd/dev/veux_rpm.c
++++ b/bsd/dev/veux_rpm.c
+@@ -19,6 +19,12 @@
+  * RAM is split between the RPM's masters, and only some parts are the AP's).
+  * Linux only reads the table at the end and the FIFOs it names, so this reads
+  * only those now.
++ *
++ * Third run (09/12/2026, veuxrpm=1): the table read at 0x6f00 froze the phone the
++ * same way, with no panic on the screen. But Android's own drivers read this RAM at
++ * 0x150 + 0x1000 * n (qcom,rpm-master-stats) and 0x1b8 (the MPM wake controller), so
++ * the AP is allowed there. veuxrpm=2 finds where the reads stop working: one 32-bit
++ * read at each offset below, each logged first, 12 s apart.
+  */
+ #if defined(ARM64_BOARD_CONFIG_VEUX)
+ #include <sys/param.h>
+@@ -68,7 +74,16 @@ veux_rpm_thread(void *arg, wait_result_t wr)
+ 		printf("VEUX RPM: message RAM mapping failed\n");
+ 		return;
+ 	}
+-	(void)mode;
++	if (mode == 2) {
++		static const uint32_t offs[] = {0x0, 0x4, 0x150, 0x1b8, 0x800, 0xffc, 0x1150, 0x2150, 0x4000, 0x6f00};
++		for (unsigned i = 0; i < sizeof(offs) / sizeof(offs[0]); i++) {
++			printf("VEUX RPM: reading offset %#x\n", offs[i]);
++			rpm_pause(12);
++			printf("VEUX RPM: offset %#x = %#x\n", offs[i], rpm_rd(ram, offs[i]));
++		}
++		printf("VEUX RPM: all offsets read\n");
++		return;
++	}
+ 	printf("VEUX RPM: reading the table of contents\n");
+ 	rpm_pause(12);
+ 	const uint32_t toc = RPM_MSG_RAM_SIZE - RPM_TOC_SIZE;
 diff --git a/bsd/dev/veux_rpmglink.c b/bsd/dev/veux_rpmglink.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/veux_rpmglink.c
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,336 @@
 +/*
 + * veux: requests to the RPM (resource power manager) over GLINK in its message RAM (vendor DT
 + * memory@045f0000, 0x7000; rpm-glink doorbell IPCC client 0 signal 0), boot-arg veuxrpmbt=1.
@@ -327,6 +331,14 @@ new file mode 100644
 +		{ 0x616f646cu, 2, 1304000, "ldoa2 (BT core)" },
 +		{ 0x616f646cu, 16, 1700000, "ldoa16 (BT xtal)" },
 +		{ 0x616f646cu, 23, 3000000, "ldoa23 (BT pa)" },
++		/*
++		 * The WCN3990's digital core rail and its second 3 V chain: in the vendor DT on the Wi-Fi node
++		 * (qcom,icnss: vdd-cx-mx = pmr735a ldoe2 at 0.64 V, vdd-3.3-ch1 = ldoa21), which Android powers at
++		 * boot, so the Bluetooth node does not list them. On the phone (10/12/2026) the five Bluetooth
++		 * supplies alone were acked and the chip stayed silent.
++		 */
++		{ 0x656f646cu, 2, 640000, "ldoe2 (WCN cx-mx)" },
++		{ 0x616f646cu, 21, 3000000, "ldoa21 (WCN ch1)" },
 +	};
 +	bool all = true;
 +	for (unsigned i = 0; i < sizeof(sup) / sizeof(sup[0]); i++) {
@@ -334,6 +346,9 @@ new file mode 100644
 +		all &= rpm_set(sup[i].type, sup[i].id, 0x6e657773u /* "swen" */, 1, sup[i].name);
 +		IOSleep(5);
 +	}
++	/* The RF reference clock buffers (clka 4 = rf_clk1, 5 = rf_clk2), which feed the WCN chip's XO. */
++	all &= rpm_set(0x616b6c63u /* "clka" */, 4, 0x62616e45u /* "Enab" */, 1, "rf_clk1");
++	all &= rpm_set(0x616b6c63u, 5, 0x62616e45u, 1, "rf_clk2");
 +	bt_ready = all;
 +	printf("VEUX RPM: Bluetooth supplies %s\n", all ? "on (acked)" : "NOT all acked");
 +}

@@ -1,10 +1,15 @@
 diff --git a/bsd/dev/veux_thermal.c b/bsd/dev/veux_thermal.c
---- a/bsd/dev/veux_thermal.c
+new file mode 100644
+--- /dev/null
 +++ b/bsd/dev/veux_thermal.c
-@@ -5,6 +5,16 @@
-  * a degree C (signed), bit 21 valid. Sensor names from the vendor thermal zones.
-  * Logged 60 s after start, then every 10 minutes (every minute with veuxverbose=1).
-  * veux_thermal_max() gives the hottest valid CPU/GPU reading, for other drivers.
+@@ -0,0 +1,245 @@
++/*
++ * Redmi Note 11 Pro 5G (veux) temperatures, read-only: the SoC's two TSENS blocks
++ * (vendor DT tsens@4410000 / tsens@4412000, TM registers at +0x1000). As Linux
++ * tsens-v2: TM_Sn_STATUS at 0xa0 + 4 * n, bits 11:0 the last reading in tenths of
++ * a degree C (signed), bit 21 valid. Sensor names from the vendor thermal zones.
++ * Logged 60 s after start, then every 10 minutes (every minute with veuxverbose=1).
++ * veux_thermal_max() gives the hottest valid CPU/GPU reading, for other drivers.
 + *
 + * CPU frequency (09/12/2026): the two EPSS frequency domains (vendor DT cpufreq-hw,
 + * 0xfd91000 = cpu0-5 A55, 0xfd92000 = cpu6-7 A78; layout as Linux qcom-cpufreq-hw.c
@@ -15,13 +20,38 @@ diff --git a/bsd/dev/veux_thermal.c b/bsd/dev/veux_thermal.c
 + * veuxcpufreq=1: vote the top non-turbo row of each domain; every 5 s the hottest CPU
 + * sensor is checked: from 75 C down to the middle row, from 85 C to row 0, back up
 + * under 65 C. The hardware still applies its own limits (LMh).
-  */
- 
- #if defined(ARM64_BOARD_CONFIG_VEUX)
-@@ -37,6 +47,100 @@ static const uint32_t therm_tm_pa[2] = {0x04411000u, 0x04413000u};
- static vm_offset_t therm_tm[2];
- static volatile int therm_max = -1000;
- 
++ */
++
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++extern void IOSleep(unsigned int milliseconds);
++extern int veux_verbose(void);
++void veux_thermal_init(void);
++int veux_thermal_max(void);
++
++static const struct {
++	uint8_t block, sensor;
++	const char *name;
++} therm_sensors[] = {
++	{0, 1, "cpu0"}, {0, 2, "cpu1"}, {0, 3, "cpu2"}, {0, 4, "cpu3"}, {0, 5, "cpu4"}, {0, 6, "cpu5"},
++	{0, 9, "cpu6"}, {0, 10, "cpu7"}, {0, 11, "cpu8"}, {0, 12, "cpu9"}, {0, 7, "cpuss0"}, {0, 8, "cpuss1"},
++	{0, 13, "gpu0"}, {0, 14, "gpu1"}, {0, 0, "mapss0"},
++	{1, 0, "mapss1"}, {1, 1, "wlan"}, {1, 2, "audio"}, {1, 3, "ddr"}, {1, 4, "hvx"}, {1, 5, "camera"},
++	{1, 6, "mdm0"}, {1, 7, "mdm1"}, {1, 8, "mdmvec"}, {1, 9, "mdmscl"}, {1, 10, "video"},
++};
++static const uint32_t therm_tm_pa[2] = {0x04411000u, 0x04413000u};
++static vm_offset_t therm_tm[2];
++static volatile int therm_max = -1000;
++
 +static const uint32_t freq_pa[2] = {0x0fd91000u, 0x0fd92000u};
 +static const unsigned freq_cores[2] = {6, 2};
 +static vm_offset_t freq_base[2];
@@ -116,13 +146,47 @@ diff --git a/bsd/dev/veux_thermal.c b/bsd/dev/veux_thermal.c
 +	}
 +}
 +
- static bool
- therm_read(unsigned i, int *deci)
- {
-@@ -78,6 +182,20 @@ therm_log(void)
- 	}
- 	therm_max = max;
- 	printf("VEUX TEMP:%s\n", line);
++static bool
++therm_read(unsigned i, int *deci)
++{
++	vm_offset_t b = therm_tm[therm_sensors[i].block];
++	if (!b) {
++		return false;
++	}
++	uint32_t v = *(volatile uint32_t *)(b + 0xa0u + 4u * therm_sensors[i].sensor);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	if (!(v & (1u << 21))) {
++		return false;
++	}
++	int t = (int)(v & 0xfffu);
++	if (t & 0x800) {
++		t -= 0x1000;
++	}
++	*deci = t;
++	return true;
++}
++
++static void
++therm_log(void)
++{
++	char line[512];
++	unsigned n = 0;
++	int max = -1000;
++	for (unsigned i = 0; i < sizeof(therm_sensors) / sizeof(therm_sensors[0]); i++) {
++		int t;
++		if (!therm_read(i, &t)) {
++			n += (unsigned)snprintf(line + n, sizeof(line) - n, " %s=--", therm_sensors[i].name);
++			continue;
++		}
++		int a = t < 0 ? -t : t;
++		n += (unsigned)snprintf(line + n, sizeof(line) - n, " %s=%s%d.%d", therm_sensors[i].name, t < 0 ? "-" : "",
++		    a / 10, a % 10);
++		if (therm_sensors[i].block == 0 && t > max) {
++			max = t;
++		}
++	}
++	therm_max = max;
++	printf("VEUX TEMP:%s\n", line);
 +	freq_log();
 +}
 +
@@ -137,18 +201,20 @@ diff --git a/bsd/dev/veux_thermal.c b/bsd/dev/veux_thermal.c
 +		}
 +	}
 +	therm_max = max;
- }
- 
- int
-@@ -89,10 +207,18 @@ veux_thermal_max(void)
- static void
- veux_thermal_thread(void *arg __unused, wait_result_t wr __unused)
- {
++}
++
++int
++veux_thermal_max(void)
++{
++	return therm_max;
++}
++
++static void
++veux_thermal_thread(void *arg __unused, wait_result_t wr __unused)
++{
 +	unsigned tick = 0, every = 0;
- 	IOSleep(60000);
- 	for (;;) {
--		therm_log();
--		IOSleep(veux_verbose() ? 60000 : 600000);
++	IOSleep(60000);
++	for (;;) {
 +		every = veux_verbose() ? 12u : 120u;
 +		if (tick % every == 0) {
 +			therm_log();
@@ -158,30 +224,27 @@ diff --git a/bsd/dev/veux_thermal.c b/bsd/dev/veux_thermal.c
 +		freq_thermal();
 +		tick++;
 +		IOSleep(5000);
- 	}
- }
- 
-@@ -106,6 +232,9 @@ veux_thermal_init(void)
- 		printf("VEUX TEMP: mapping failed\n");
- 		return;
- 	}
++	}
++}
++
++void
++veux_thermal_init(void)
++{
++	for (unsigned b = 0; b < 2; b++) {
++		therm_tm[b] = ml_io_map(therm_tm_pa[b], 0x1000);
++	}
++	if (!therm_tm[0] && !therm_tm[1]) {
++		printf("VEUX TEMP: mapping failed\n");
++		return;
++	}
 +	freq_init();
 +	therm_update_max();
 +	freq_thermal();
- 	therm_log();
- 	thread_t t;
- 	if (kernel_thread_start(veux_thermal_thread, NULL, &t) == KERN_SUCCESS) {
-diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
---- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
-+++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
-@@ -559,8 +559,8 @@ veux_fb_stat_present(uint64_t ns)
- 		if (veux_fb_stat_lines < 30) {
- 			veux_fb_stat_lines++;
- 			IOLog("VEUX FB: last %llu s: %llu frames shown (%llu.%llu/s), copy avg %llu us max %llu us, %llu swaps\n",
--			    el / 1000000000ULL, veux_fb_stat_n, veux_fb_stat_n * 10 / (el / 100000000ULL) / 10,
--			    veux_fb_stat_n * 10 / (el / 100000000ULL) % 10, veux_fb_stat_sum / veux_fb_stat_n / 1000,
-+			    el / 1000000000ULL, veux_fb_stat_n, veux_fb_stat_n * 10 / (el / 1000000000ULL) / 10,
-+			    veux_fb_stat_n * 10 / (el / 1000000000ULL) % 10, veux_fb_stat_sum / veux_fb_stat_n / 1000,
- 			    veux_fb_stat_max / 1000, veux_fb_swap_count - veux_fb_stat_swaps0);
- 		}
- 		veux_fb_stat_t0 = 0;
++	therm_log();
++	thread_t t;
++	if (kernel_thread_start(veux_thermal_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++
++#endif /* ARM64_BOARD_CONFIG_VEUX */
