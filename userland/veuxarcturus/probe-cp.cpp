@@ -30,6 +30,7 @@ int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     // (started at boot with veuxgputest: that one goes first, alone with the GPU)
     std::this_thread::sleep_for(std::chrono::seconds(60));
+    std::printf("veux-arcturus: started\n");
     std::string why;
     auto transport = openKernelGpu(&why);
     if (transport == nullptr) {
@@ -38,7 +39,16 @@ int main() {
     }
     Gpu gpu(std::move(transport));
     uint64_t id = 0, chip = 0, gmem = 0;
-    gpu.param(kParamGpuId, &id);
+    // the kernel answers only once its own GPU tests have passed (kIOReturnNotReady before: EIO here), a few minutes
+    // after boot at most: asked every 10 s for 10 minutes
+    int e = 0;
+    for (int t = 0; t < 60 && (e = gpu.param(kParamGpuId, &id)) != 0; t++) {
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+    }
+    if (e != 0) {
+        std::printf("veux-arcturus: the GPU never became ready (%d)\n", e);
+        return 100;
+    }
     gpu.param(kParamChipId, &chip);
     gpu.param(kParamGmemSize, &gmem);
     std::printf("veux-arcturus: GPU %llu, chip id 0x%llx, GMEM %llu KiB\n", (unsigned long long)id,

@@ -60,6 +60,10 @@ brackets, for the notes and commits written before that.
 | 0034 | HakiosGPU service | msm-DRM-shaped GPU service for Mesa/Arcturus (0074, 0076). Seen: k45, service registers; not yet used by a program. |
 | 0035 | haptic bus lock | AW8624 transfers under the gauge's bus lock (0077). Not yet seen. |
 | 0036 | display fit | iPhone X frame scaled onto the panel, `veuxfb_fit` (0078). Not yet seen. |
+| 0037 | Bluetooth to iOS | The controller handed to bluetoothd: service `bluetooth`, `com.apple.uart.sk.bluetooth`, `/dev/btwake` (HakiOS bt_host), `veuxbthost=1`. Seen: k49, service registered; bluetoothd not yet connected. |
+| 0038 | display smoothing | Uniform scale with bars and bilinear smoothing, `veuxfb_fit=3`, `veuxfb_smooth=1`. Seen: k50, laggy. |
+| 0039 | display full height | Default fit: all rows, middle `veuxfb_cols` (1105) columns, nearest pixel. Not yet seen. |
+| 0040 | GPU open after self-test | Programs' submissions refused until the kernel's own command buffer went through (an early veuxgputest stopped the CP: k43, k49, k50). Not yet seen. |
 
 ## Order
 
