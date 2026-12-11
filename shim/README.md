@@ -93,6 +93,7 @@ These are for working on the port; a normal boot does not need them.
 | `veuxadsp=1` | 0 | start the audio DSP (sensors go through it); needs `mkpayload.py --adspfw` with your phone's own `adsp.mdt` |
 | `veuxrpmbt=1` | 0 | Bluetooth supplies and clocks through the RPM, 30 s after boot |
 | `veuxbtfw=1` | 0 | with `veuxrpmbt=1`: download the Bluetooth firmware from the phone's own `bluetooth_a` partition (read only), then HCI Reset and a version read |
+| `veuxspk=1` | 0 | 15 s after boot: scan the speaker amplifiers' I2C bus (gpio25/26) and read their chip ids; writes nothing |
 | `veuxmodem=1` | 0 | start the modem from the phone's own `modem_a` partition (read only), 180 s after boot |
 | `veuxtorch=N` | 0 | torch tests 30 s after boot: 1 lights it for 3 s; 2 only scans the camera bus |
 | `veuxrpm=N` | 0 | RPM memory reads: 1 and 2 freeze the phone (still being studied) |

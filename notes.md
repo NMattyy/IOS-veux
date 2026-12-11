@@ -18,6 +18,24 @@ Bluetooth (k40, `veuxbtfw=1`): the firmware from the phone's `bluetooth_a` parti
 segments, configuration 6) and the chip answered HCI_Reset with status 0. The version read took a late event as
 its answer (fixed in 0071, k41).
 
+### Bluetooth, sensors, audio: what k41 and the Android files show (research, 11/12/2026)
+
+- Bluetooth (k41, 0071): after the firmware download the chip answers Read_Local_Version: HCI version 8
+  (Bluetooth 4.2), manufacturer 29 (Qualcomm), subversion 0x2be. The controller runs. Next: hand it to iOS
+  (bluetoothd), not started.
+- Sensors (k41): the ADSP's sensor service (QMI 0x190) answers the "accel" lookup with result 0 but an empty list:
+  no sensor is registered. Android's vendor image starts `sscrpcd sensorspd` (vendor.sensors.sscrpcd.rc): a daemon
+  that attaches over FastRPC (the ADSP's `fastrpcglink-apps-dsp` channel, open here already) to the ADSP's sensor
+  process and serves it the sensor registry and configuration from `/mnt/vendor/persist/sensors` and
+  `/vendor/etc/sensors`. So the likely missing piece is that FastRPC attach plus the file service; not proven.
+- Audio: the speakers are a pair of Awinic AW88261 amplifiers (0x34, 0x35) or, on other units, FourSemi FS19xx
+  (0x36, 0x37), on the I2C bus of qupv3_se10 (gpio25 SDA, gpio26 SCL); the mixer paths (`sku_holi`) feed them from the
+  ADSP's secondary MI2S port, through the ADSP's audio service (its `apr_audio_svc` channel opens here already).
+  Step 1 (0072, `veuxspk=1`): which chips answer, read only. HakiOS's legacy redwood port drives the same AW88261
+  the same way (MI2S from the ADSP); a reference for the next steps.
+- GPU: next is a service programs can draw with: Linux msm DRM requests as IOKit user client selectors over
+  veux_gpu.c's map, submit and wait (the HakiosGPU design), then Mesa freedreno for the A619.
+
 ## 10/12/2026: vibration felt, Bluetooth answers, GPU page tables
 
 Seen on the phone (k37): the AW8624 motor buzzes at boot (`veuxvib=1`) and the Bluetooth chip powers on and
