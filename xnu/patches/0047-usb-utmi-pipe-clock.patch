@@ -1,0 +1,39 @@
+diff --git a/bsd/dev/veux_usb.c b/bsd/dev/veux_usb.c
+--- a/bsd/dev/veux_usb.c
++++ b/bsd/dev/veux_usb.c
+@@ -925,6 +925,35 @@ veux_usb_gadget_start(vm_offset_t dwc)
+ 	ud.dma_pa = ptoa_64(pn);
+ 	ud_if_create();
+ 
++	/*
++	 * Before the controller runs anything, the Qualcomm wrapper as Linux dwc3-qcom sets it up for veux (sm6375.dtsi:
++	 * qcom,select-utmi-as-pipe-clk, USB 2 only): the USB 2 (UTMI) clock also as the USB 3 pipe clock, which nothing
++	 * else drives here (GENERAL_CFG: PIPE_UTMI_CLK_DIS bit 8 around PIPE_UTMI_CLK_SEL bit 0 | PIPE3_PHYSTATUS_SW bit
++	 * 3), and the VBUS session forced on. On k52 and k55 (11/12/2026, normal boot from boot_b) endpoint 0's first
++	 * command timed out without them; the HS PHY was already set up.
++	 */
++	{
++		vm_offset_t q = ml_io_map(QSCRATCH_PA, 0x100);
++		if (q != 0) {
++			uint32_t g = usb_rd(q, 0x08);
++			printf("VEUX USB: QSCRATCH before: GENERAL_CFG 0x%08x HS_PHY_CTRL 0x%08x SS_PHY_CTRL 0x%08x\n",
++			    g, usb_rd(q, QSCRATCH_HS_PHY_CTRL), usb_rd(q, QSCRATCH_SS_PHY_CTRL));
++			*(volatile uint32_t *)(q + 0x08) = g | (1u << 8);
++			__asm__ volatile ("dsb sy" ::: "memory");
++			delay(200);
++			*(volatile uint32_t *)(q + 0x08) = usb_rd(q, 0x08) | (1u << 0) | (1u << 3);
++			__asm__ volatile ("dsb sy" ::: "memory");
++			delay(200);
++			*(volatile uint32_t *)(q + 0x08) = usb_rd(q, 0x08) & ~(1u << 8);
++			*(volatile uint32_t *)(q + QSCRATCH_HS_PHY_CTRL) = usb_rd(q, QSCRATCH_HS_PHY_CTRL) |
++			    UTMI_OTG_VBUS_VALID | SW_SESSVLD_SEL;
++			*(volatile uint32_t *)(q + QSCRATCH_SS_PHY_CTRL) = usb_rd(q, QSCRATCH_SS_PHY_CTRL) | LANE0_PWR_PRESENT;
++			__asm__ volatile ("dsb sy" ::: "memory");
++			delay(200);
++			printf("VEUX USB: QSCRATCH after:  GENERAL_CFG 0x%08x HS_PHY_CTRL 0x%08x SS_PHY_CTRL 0x%08x\n",
++			    usb_rd(q, 0x08), usb_rd(q, QSCRATCH_HS_PHY_CTRL), usb_rd(q, QSCRATCH_SS_PHY_CTRL));
++		}
++	}
+ 	/* Device controller soft reset (PHY and global setup stay as ABL left them). */
+ 	dwc_wr(DCTL, DCTL_CSFTRST);
+ 	int i;

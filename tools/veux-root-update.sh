@@ -15,6 +15,11 @@ MNT=/run/veux-iosroot-update
 [[ -f $IMG && -f $T/veux-root-tweaks.py ]] || { echo "no $IMG or not the repository: $1" >&2; exit 1; }
 cleanup() { if mountpoint -q "$MNT"; then sudo umount "$MNT" || true; fi; }
 trap cleanup EXIT
+# SDK: unset, the first iPhoneOS16.x.sdk next to the repository (../sdk) or in it (sdk/)
+if [[ -z ${SDK:-} ]]; then
+  for d in "$R"/../sdk/iPhoneOS16*.sdk "$R"/sdk/iPhoneOS16*.sdk; do [[ -d $d ]] && { export SDK=$d; break; }; done
+fi
+[[ -n ${SDK:-} ]] || { echo "set SDK to an iPhoneOS16.x.sdk" >&2; exit 1; }
 sudo -v
 args=()
 if [[ ${TORCH:-0} == 1 ]]; then "$R/userland/veuxtorch/build.sh" >/dev/null; args+=(--torch "$R/userland/veuxtorch/out/libveuxtorch.dylib"); fi

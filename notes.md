@@ -4,6 +4,18 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 11/12/2026 (night, k55 with the new root): the programs' output, at last
+
+- GPU: with the root's test programs writing to /dev/null, their lines are in the log. Arcturus opens HakiosGPU and
+  reads the right chip (619, 0x6010900, 512 KiB GMEM); its first submission (CP_MEMCPY of 500000 bytes, command buffer
+  at a translated GPU address) never finishes, and every later one (veuxgputest's, through both services) waits
+  behind it. The kernel's own tests never had the CP fetch a command buffer through the tables: patch 0046 adds that
+  test and logs the oldest stuck submission.
+- USB: the HS PHY's registers were the same before and after patch 0043's sequence (the bootloader leaves it set up).
+  What Linux does and we did not: `qcom,select-utmi-as-pipe-clk` (the UTMI clock as the USB 3 pipe clock) and the
+  VBUS session before the controller starts: patch 0047.
+- Bluetooth: the properties of 0044 are not read; bluetoothd still exits 1 after /product.
+
 ## 11/12/2026 (late night): k53: what bluetoothd reads, why the GPU stops
 
 - Bluetooth: bluetoothd reads `local-mac-address` and `transport-encoding` from the service, then `product-id` and
