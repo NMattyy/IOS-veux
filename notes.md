@@ -4,6 +4,22 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 11/12/2026 (night, k64): Arcturus runs its copies and fills; shaders stop at HLSQ
+
+- With its command buffers ending in CP_WAIT_FOR_ME instead of the idle (veuxarcturus, 558fbdb), HakiOS's Arcturus
+  passes every command-processor test on the A619: CP_MEMCPY of 500000 bytes, fills of 4 B to 1 MB, 40 command
+  buffers in flight in order, 16 MB copied at 443-468 MB/s (k64, run by hand through veuxsh).
+- The first compute dispatch (end_only) does not complete, with or without its idle waits (an experimental build
+  with them replaced stopped at the CP_WAIT_FOR_ME after CP_EXEC_CS). RBBM_STATUS then reads 0xe01005: HLSQ_BUSY and
+  PC_DCALL_BUSY on, RBBM_STATUS1 0x10000000, STATUS3 0x500000. The same value as the CACHE_FLUSH_TS fence that never
+  came back on 10/12: the shader side does not start.
+- Idle: RBBM_STATUS 0xc00001 with nothing running, STATUS1/2 0, STATUS3 0x100000, RBBM_SECVID_TRUST_CNTL 1 (secure
+  mode). With veuxzap=1 the zap shader loads (TrustZone: init image, mem setup, auth and reset all 0), and
+  CP_SET_SECURE_MODE 0 stalls the command processor on that packet (SQE at 0x34). The vendor DT gives the GPU two
+  SMMU streams, SID 0 (gfx3d_user) and SID 2 (gfx3d_secure); only SID 0 is set up here.
+- reboot fastboot: neither the cold nor the warm PSCI reset (0056) with the reason in IMEM and the PMIC reached
+  fastboot.
+
 ## 11/12/2026 (night, k61-k63): veuxsh on the phone; Arcturus's hang is CP_WAIT_FOR_IDLE
 
 - New root (VEUXSH=1): `tools/veuxsh.py` reaches the phone over USB (ps, put, run, spawn, dmesg, reboot). Programs
