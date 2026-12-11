@@ -12,7 +12,9 @@ screen (image versions v8-v14 in abujcec/ios-port-veux NOTES.md):
 
   launchd.plist   _PanicOnCrash -> _PanicOnCrasX (a crashing daemon must not
                   panic the system); CommCenter jobs removed (no baseband: it
-                  crash-loops and Setup blocks on its CoreTelephony XPC)
+                  crash-loops and Setup blocks on its CoreTelephony XPC);
+                  bluetoothd KeepAlive true (the kernel's Bluetooth service
+                  appears a minute after it first looks)
   containers      /private/var/containers/{Bundle,Data/System,Shared/SystemGroup,Temp}
                   (on iOS they live on the data volume)
   migration       LastSystemVersion so DataMigration does not run for an hour
@@ -89,8 +91,16 @@ def launchd(root):
     removed = [k for k, j in jobs.items() if j.get('Label') == 'com.apple.CommCenter']
     for k in removed:
         del jobs[k]
+    # bluetoothd: KeepAlive {SuccessfulExit: false} on iOS, so when it finds no service "bluetooth" ("No bluetooth on
+    # this device", exit 0) launchd never starts it again, and Settings' Bluetooth page waits for it for ever (k49,
+    # 11/12/2026). Here the service appears only once the kernel has the controller's firmware running, a minute or
+    # more after launchd: KeepAlive true, and launchd starts it again (every 10 s at most) until it finds it.
+    bt = [j for j in jobs.values() if j.get('Label') == 'com.apple.bluetoothd']
+    for job in bt:
+        job['KeepAlive'] = True
     save(path, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
-    print(f'launchd.plist: {renamed} _PanicOnCrash renamed, {len(removed)} CommCenter jobs removed')
+    print(f'launchd.plist: {renamed} _PanicOnCrash renamed, {len(removed)} CommCenter jobs removed, '
+          f'bluetoothd kept alive ({len(bt)} job)')
 
 
 def containers(root):
