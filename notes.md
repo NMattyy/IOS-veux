@@ -4,6 +4,17 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 11/12/2026 (night, k66): the shader runs; its stores do not land
+
+- 0058 seen: the kernel powers SP/TP at boot (control 0x778001 -> 0x778000), RBBM_STATUS 0x1, end_only completes.
+  fill_id still writes 0 of 1024 words with the buffers at 1 GiB: the 4 GiB range was not the cause.
+- UCHE perf counters (UCHE_PERFCTR_UCHE_SEL 0xe1c.., counters RBBM_PERFCTR_UCHE 0x476..) across the run:
+  WRITE_REQUESTS_SP +0x400 (exactly 1024, one per invocation), READ_REQUESTS_HLSQ +0x14. The program runs and
+  stores; the stores reach UCHE but not the buffer.
+- gpucc gx_gmu_clk (CBCR 0x1064) was off (0x80000000); turned on by hand, nothing changed for fill_id.
+- The SP registers (0xae01) are not readable over AHB at all (Linux reads SP/TP/HLSQ through the crash dumper),
+  so the freeze there says nothing about power.
+
 ## 11/12/2026 (night, k65): the shader blocks were off
 
 - Through the GMU wrapper (0x0596a000), GMU_GX_SPTPRAC_POWER_CONTROL read 0x778001: Linux's a6xx_sptprac_disable

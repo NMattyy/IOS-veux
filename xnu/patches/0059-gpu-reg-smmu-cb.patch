@@ -1,0 +1,23 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -1541,6 +1541,7 @@ veux_gpu_init(void)
+  * driver maps at 0x05900000) and read the value in the same call. Reads only, and only once the GPU is up.
+  * k63 (11/12/2026): CP_WAIT_FOR_IDLE never ends, RBBM_STATUS 0xc00001 (GPU_BUSY_IGN_AHB) with nothing running.
+  *
++ * 0x20000 + n is word n of the GPU SMMU context bank the GPU translates through (FSR 0x16, FAR 0x18).
+  * 0x10000 + n is word n of the GMU wrapper (vendor DT kgsl-3d0 "gmu_wrapper", 0x0596a000, 0x30000 bytes), where Linux's
+  * a6xx_sptprac_enable powers the SP/TP blocks on the A619 holi (GMU_GX_SPTPRAC_POWER_CONTROL 0x81,
+  * GMU_SPTPRAC_PWR_CLK_STATUS 0x10d0, GPU_GMU_GX_SPTPRAC_CLOCK_CONTROL 0x80).
+@@ -1563,6 +1564,11 @@ gpu_reg_at(uint32_t r, bool *ok)
+ 		*ok = true;
+ 		return gs.gpu + r * 4u;
+ 	}
++	if (r - 0x20000u < 0x400u) {
++		/* 0x20000 + n: word n of the GPU's SMMU context bank (SCTLR 0, FSR 0x16, FAR 0x18/0x19, FSYNR0 0x1a) */
++		*ok = gmmu.cb != 0;
++		return gmmu.cb + (r - 0x20000u) * 4u;
++	}
+ 	if (r - 0x10000u < 0xc000u) {
+ 		if (gpu_gmuw == 0) {
+ 			gpu_gmuw = ml_io_map(0x0596a000u, 0x30000u);
