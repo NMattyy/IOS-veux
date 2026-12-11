@@ -4,6 +4,18 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 11/12/2026 (night, k65): the shader blocks were off
+
+- Through the GMU wrapper (0x0596a000), GMU_GX_SPTPRAC_POWER_CONTROL read 0x778001: Linux's a6xx_sptprac_disable
+  value. Written to 0x778000 by hand (veuxsh gpuregw 0x10081): RBBM_STATUS 0xc00001 -> 0x00000001, the first time the
+  GPU reads idle. Then Arcturus: copies, fills, 40 in flight, 16 MB at 479 MB/s, and its first compute dispatch
+  (end_only) completes; with its original tail (CP_WAIT_FOR_IDLE) too, no hang. fill_id (16 groups of 64) completes
+  but writes none of its 1024 words.
+- HLSQ_ADDR_MODE_CNTL reads 1 with SP/TP on (it stalled the CPU with them off). SP_ADDR_MODE_CNTL (0xae01) still
+  stalls the CPU, as does the wrapper's word 0x10d0 (Linux's SPTPRAC status). Each stall cost a forced restart.
+- Linux gives chip 0x06010900 ADRENO_QUIRK_4GB_VA: GPU addresses below 4 GiB. The programs' range was at 256 GiB;
+  0058 moves it to 1 GiB and powers SP/TP at init.
+
 ## 11/12/2026 (night, k64): Arcturus runs its copies and fills; shaders stop at HLSQ
 
 - With its command buffers ending in CP_WAIT_FOR_ME instead of the idle (veuxarcturus, 558fbdb), HakiOS's Arcturus
