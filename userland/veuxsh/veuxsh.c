@@ -18,6 +18,7 @@
  *     put PATH [MODE]          write a file: the bytes after the command line, up to the end of the connection
  *                              (octal MODE, 0644 by default; written beside it, then renamed), e.g.
  *                              { echo 'put /private/var/veux/t 755'; cat t; } | nc -N 192.168.7.2 5142
+ *     dmesg                    the kernel's message buffer (what the console log keeps, from boot)
  *     rm PATH                  remove a file
  *     mkdir PATH
  *     reboot [fastboot|recovery]   restart now (kernel patch 0052, sysctl kern.veuxreboot); the mode is a request to
@@ -51,6 +52,7 @@
 #include <IOKit/IOKitLib.h>
 
 extern char **environ;
+extern int proc_kmsgbuf(void *buffer, uint32_t buffersize);
 
 #define PORT 5142
 #define MAX_ARGS 32
@@ -318,6 +320,34 @@ cmd_put(int fd, const char *path, const char *mode, const char *have, size_t hav
 }
 
 static void
+cmd_dmesg(int fd)
+{
+	uint32_t size = 4u << 20;
+	char *b = malloc(size);
+	if (b == NULL) {
+		say(fd, "dmesg: no memory\n");
+		return;
+	}
+	int n = proc_kmsgbuf(b, size);
+	if (n <= 0) {
+		say(fd, "dmesg: %s\n", strerror(errno));
+	} else {
+		/* the buffer is a ring with NULs where it was never written */
+		for (int i = 0; i < n;) {
+			int j = i;
+			while (j < n && b[j] != 0) {
+				j++;
+			}
+			if (j > i && write(fd, b + i, (size_t)(j - i)) != j - i) {
+				break;
+			}
+			i = j + 1;
+		}
+	}
+	free(b);
+}
+
+static void
 cmd_reboot(int fd, const char *mode)
 {
 	int m = 0;
@@ -376,9 +406,11 @@ serve(int fd)
 	argv[argc] = NULL;
 	if (argc == 0 || strcmp(argv[0], "help") == 0) {
 		say(fd, "ls PATH | cat PATH | stat PATH | ps | kill PID [SIG] | run PROGRAM [ARGS] | sysctl NAME | "
-		    "ioprop PATH KEY | put PATH [MODE] | rm PATH | mkdir PATH | reboot [fastboot|recovery]\n");
+		    "ioprop PATH KEY | dmesg | put PATH [MODE] | rm PATH | mkdir PATH | reboot [fastboot|recovery]\n");
 	} else if (strcmp(argv[0], "put") == 0 && (argc == 2 || argc == 3)) {
 		cmd_put(fd, argv[1], argc == 3 ? argv[2] : NULL, rest, rest_len);
+	} else if (strcmp(argv[0], "dmesg") == 0) {
+		cmd_dmesg(fd);
 	} else if (strcmp(argv[0], "rm") == 0 && argc == 2) {
 		say(fd, unlink(argv[1]) == 0 ? "ok\n" : "rm: failed\n");
 	} else if (strcmp(argv[0], "mkdir") == 0 && argc == 2) {
