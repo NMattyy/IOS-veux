@@ -1,0 +1,132 @@
+diff --git a/bsd/dev/veux_spmi.c b/bsd/dev/veux_spmi.c
+--- a/bsd/dev/veux_spmi.c
++++ b/bsd/dev/veux_spmi.c
+@@ -1,7 +1,8 @@
+ /*
+  * Battery-only adaptation of input/veux_keys.c, observer EXT_READL.
+- * PMIC READ ONLY. The only MMIO store issues a one-byte read command.
+- * No interrupt clear, peripheral enable, charger config, or PMIC writes.
++ * PMIC READ ONLY, with one exception: veux_spmi_reboot_reason writes the
++ * restart-reason byte (PMK8350 SID 6, SDAM 0x7148) and nothing else.
++ * No interrupt clear, peripheral enable, charger config, or other PMIC writes.
+  * Init is serialized by the single built-in VeuxBattery personality.
+  * Battery APIDs are disjoint from the existing keys' 008/489 APIDs.
+  */
+@@ -99,7 +100,7 @@ veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 	 * (SID 0, 0x29); PMK8350 RTC (SID 6, 0x61). */
+ 	bool sid0_ok = sid == 0 && (peripheral == 0x10 || peripheral == 0x11 || peripheral == 0x12 ||
+ 	    peripheral == 0x13 || peripheral == 0x48 || peripheral == 0x29);
+-	bool sid6_ok = sid == 6 && peripheral == 0x61;
++	bool sid6_ok = sid == 6 && (peripheral == 0x61 || addr == 0x7148);
+ 	/* PM6125's regulators are on its second SID (the arbiter's channel list): S8 there. */
+ 	bool sid1_ok = sid == 1 && peripheral == 0x29;
+ 	if (!sp_ready || !out || addr > 0xffffu || !(sid0_ok || sid1_ok || sid6_ok)) {
+@@ -140,6 +141,63 @@ veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 	return -1;
+ }
+ 
++/*
++ * The one PMIC write: the restart reason for the bootloader, in the PMK8350's SDAM (scratch memory, no rail or
++ * charger behind it). Vendor DT: pmk8350@0 (SID 6) sdam@7100 restart@48, bits 1-7; Linux's pon reasons:
++ * 0 none, 1 recovery, 2 bootloader. The address is fixed here and only those three values pass. Through the
++ * arbiter's read-write channel (PMIC arb v5: chnls + 0x10000 * APID, EXT_WRITEL), and only when that channel is
++ * ours (owner EE 0); otherwise the write is refused before any store. k61 (11/12/2026): the IMEM restart reason
++ * alone did not take the phone to fastboot.
++ */
++#define SP_CHNLS_PA 0x01e00000u
++
++int
++veux_spmi_reboot_reason(unsigned reason)
++{
++	const unsigned sid = 6, addr = 0x7148;
++	if (reason > 2 || veux_spmi_init() != 0) {
++		return -1;
++	}
++	uint8_t old = 0;
++	if (veux_spmi_read(sid, addr, &old) != 0) {
++		printf("VEUX SPMI: restart reason: read failed (error %d)\n", veux_spmi_last_error);
++		return -1;
++	}
++	uint8_t val = (uint8_t)((old & 1u) | (reason << 1));
++	IOLockLock(sp_lock);
++	uint16_t apid = sp_find_apid((sid << 8) | (addr >> 8));
++	unsigned owner = apid == SP_NO_APID ? 7 : (sp_rd(sp_cfg, 0x700u + 4u * apid) & 7u);
++	if (apid == SP_NO_APID || owner != 0) {
++		IOLockUnlock(sp_lock);
++		printf("VEUX SPMI: restart reason: SDAM channel %u owned by EE %u, not ours: not written (byte %#x)\n",
++		    apid, owner, old);
++		return -1;
++	}
++	vm_offset_t ch = ml_io_map(SP_CHNLS_PA + 0x10000u * apid, 0x1000);
++	if (!ch) {
++		IOLockUnlock(sp_lock);
++		return -1;
++	}
++	*(volatile uint32_t *)(ch + 0x10u) = val;			/* WDATA0 */
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(ch + 0x00u) = (0u << 27) | ((addr & 0xffu) << 4);	/* EXT_WRITEL, one byte */
++	__asm__ volatile("dsb osh" ::: "memory");
++	uint32_t status = 0;
++	for (unsigned i = 0; i < 1000; ++i) {
++		status = sp_rd(ch, 0x08u);
++		if (status & 1u) {
++			break;
++		}
++		delay(1);
++	}
++	IOLockUnlock(sp_lock);
++	uint8_t now = 0xff;
++	(void)veux_spmi_read(sid, addr, &now);
++	printf("VEUX SPMI: restart reason %u: SDAM 0x7148 was %#x, wrote %#x, status %#x, reads %#x\n",
++	    reason, old, val, status, now);
++	return (status & 0x0fu) == 1u && now == val ? 0 : -1;
++}
++
+ /* Log which peripherals lo..hi of a PMIC have an arbiter channel, and their owner EE. */
+ void
+ veux_spmi_describe(unsigned sid, unsigned lo, unsigned hi)
+diff --git a/bsd/dev/veux_spmi.h b/bsd/dev/veux_spmi.h
+--- a/bsd/dev/veux_spmi.h
++++ b/bsd/dev/veux_spmi.h
+@@ -8,6 +8,8 @@ extern "C" {
+ int veux_spmi_init(void);
+ /* Thread context only; 0 success, -1 failure; *out unchanged on failure. */
+ int veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++/* The restart reason for the bootloader (0 none, 1 recovery, 2 bootloader): PMK8350 SDAM 0x7148 only. */
++int veux_spmi_reboot_reason(unsigned reason);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -78,10 +78,10 @@
+  * VEUX: restart with a reason for the bootloader, from userspace (veuxsh's "reboot fastboot"): sysctl
+  * kern.veuxreboot = 0 (normal), 1 (fastboot) or 2 (recovery), as root, restarts at once. The reason goes where
+  * Android's msm-poweroff puts it, the IMEM restart_reason word (vendor DT: qcom,msm-imem@c125000, restart_reason@65c):
+- * 0x77665501 normal, 0x77665500 bootloader, 0x77665502 recovery. Android also writes the PMK8350 SDAM byte 0x7148;
+- * this does not (the kernel's PMIC access is read-only), so whether this phone's bootloader honours the IMEM word
+- * alone is unknown until tried.
++ * 0x77665501 normal, 0x77665500 bootloader, 0x77665502 recovery; and, as Android, the PMK8350 SDAM byte 0x7148
++ * (veux_spmi_reboot_reason: 0 none, 2 bootloader, 1 recovery). k61 (11/12/2026): the IMEM word alone was not enough.
+  */
++extern int veux_spmi_reboot_reason(unsigned reason);
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ 
+ static int
+@@ -102,10 +102,13 @@ sysctl_veuxreboot SYSCTL_HANDLER_ARGS
+ 	if (!imem) {
+ 		return EIO;
+ 	}
++	static const unsigned pon[] = { 0, 2, 1 };	/* Linux's pon reasons: bootloader 2, recovery 1 */
++	int sdam = veux_spmi_reboot_reason(pon[mode]);
+ 	*(volatile uint32_t *)(imem + 0x65c) = reasons[mode];
+ 	__asm__ volatile("dsb sy" ::: "memory");
+-	printf("VEUX REBOOT: %s (restart reason %#x), asked by %s\n", names[mode],
+-	    *(volatile uint32_t *)(imem + 0x65c), current_proc() ? proc_best_name(current_proc()) : "?");
++	printf("VEUX REBOOT: %s (restart reason %#x, SDAM %s), asked by %s\n", names[mode],
++	    *(volatile uint32_t *)(imem + 0x65c), sdam == 0 ? "written" : "NOT written",
++	    current_proc() ? proc_best_name(current_proc()) : "?");
+ 	return reboot_kernel(RB_AUTOBOOT, NULL);
+ }
+ SYSCTL_PROC(_kern, OID_AUTO, veuxreboot, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED, NULL, 0,
