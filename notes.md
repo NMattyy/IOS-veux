@@ -4,6 +4,17 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 11/12/2026 (evening): k50 log: Bluetooth stops at iOS, the GPU stops at the first program
+
+- k50 with the new root (bluetoothd KeepAlive true, GPU tests, Arcturus): the Bluetooth firmware runs, the service
+  `bluetooth` and `com.apple.uart.sk.bluetooth` are registered, and nothing connects to them. Settings still shows no
+  Bluetooth. The root does hold the KeepAlive change (read back from the image). The next boot runs with
+  `veuxverbose=1` to show whether bluetoothd starts at all.
+- GPU: the kernel's own first command buffer has not finished in k43, k49 and k50, while it did in k40-k45 otherwise.
+  The difference is veuxgputest, which got onto the ring first. Patch 0040 keeps programs out until the kernel's test
+  has passed. Arcturus now builds with the Adreno 619's tables (userland/veuxarcturus/a619.patch); not yet run.
+- Display: k51 (patch 0039) fills the whole height and squeezes only the middle 1105 of 1125 columns. Not yet seen.
+
 ## 11/12/2026: iOS vibrates, Bluetooth firmware downloaded
 
 Patches 0020-0078 regrouped into 0020-0036, one per component (the same kernel source, checked by applying the new
