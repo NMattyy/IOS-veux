@@ -1,0 +1,11 @@
+diff --git a/iokit/Kernel/arm/VeuxHakiosGPU.cpp b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+--- a/iokit/Kernel/arm/VeuxHakiosGPU.cpp
++++ b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+@@ -42,7 +42,6 @@ uint32_t veux_gpu_submit(const uint64_t *addr, const uint32_t *words, uint32_t c
+ bool veux_gpu_done(uint32_t seq);
+ bool veux_gpu_wait(uint32_t seq, unsigned ms);
+ void flush_dcache(vm_offset_t addr, unsigned count, int phys);
+-int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
+ }
+ 
+ /* drm.h / msm_drm.h request numbers (the selectors) */
