@@ -71,6 +71,7 @@ brackets, for the notes and commits written before that.
 | 0045 | GPU buffers and the CPU cache | VeuxGPU and HakiosGPU clean and invalidate a program's buffers before a submission and after a wait. k53: the CP took veuxgputest's CP_MEM_WRITE as an opcode error (cp_int 0x1) though memory held it: the words were still in the CPU's cache. k55: needed but not enough (Arcturus's first submission still stops). |
 | 0046 | GPU command buffers behind the tables | The kernel's MMU test also runs a command buffer at a translated address (as every program's is); a stuck submission's log shows the oldest one, its address translated, 16 words, and IB1/IB2. k55: the stuck one was Arcturus's first, at a translated address. Not yet seen. |
 | 0047 | USB pipe clock | Before the controller reset, the Qualcomm wrapper as Linux dwc3-qcom sets it for veux (`qcom,select-utmi-as-pipe-clk`): the UTMI clock as the pipe clock, and the VBUS session forced on (it came after endpoint 0 before). k52/k55: endpoint 0's first command timed out. Not yet seen. |
+| 0048 | exit backtrace | A process named in boot-arg `veuxexitbt` that calls exit() with a non-zero status gets the crash reporter's lines (registers, backtrace, slide). For bluetoothd, which exits 1 without a message. Not yet seen. |
 
 ## Order
 
