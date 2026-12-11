@@ -67,6 +67,8 @@ brackets, for the notes and commits written before that.
 | 0041 | diagnostics: exits, properties | With `veuxverbose=1` an `exit name[pid] status/signal` line per process; the `veuxiolog` trace also lists registry property reads (key, found or not, never the value), up to 1500 lines; the `veuxnull` tee drops lines that mention an address. Not yet seen. |
 | 0042 | GPU stuck dump | Once per boot, for a submission that does not finish: its first command buffer's address and words and the CP's IB1 position. Not yet seen. |
 | 0043 | USB HS PHY | The Synopsys femto PHY's power-on sequence with veux's tuning words, before the controller starts (`veuxusb=2`, `veuxusbphy=0` skips it): from boot_b nobody sets it up, and this bootloader refuses `fastboot boot`. The old probe's QUSB2 read is gone (wrong PHY). Not yet seen. |
+| 0044 | Bluetooth node properties | The rest of the iPhone X's own bluetooth node on the service (`compatible` bluetooth,n88, `device_type`, `vendor-id` 0x5ac, `product-id` 0x12a0, `supported-profiles`, `coex`); the IOKit trace also shows whole-table reads. k53: bluetoothd read transport-encoding and /product, then exited 1. Not yet seen. |
+| 0045 | GPU buffers and the CPU cache | VeuxGPU and HakiosGPU clean and invalidate a program's buffers before a submission and after a wait. k53: the CP took veuxgputest's CP_MEM_WRITE as an opcode error (cp_int 0x1) though memory held it: the words were still in the CPU's cache. Not yet seen. |
 
 ## Order
 

@@ -4,6 +4,18 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 11/12/2026 (late night): k53: what bluetoothd reads, why the GPU stops
+
+- Bluetooth: bluetoothd reads `local-mac-address` and `transport-encoding` from the service, then `product-id` and
+  `boot-ios-diagnostics` from /product, and exits with status 1 (earlier runs, before the service: status 0). The
+  iPhone X's own node (arm-io/uart1/bluetooth in the D22 device tree) has the same encoding (3) and speed (3000000),
+  plus compatible, device_type, vendor-id, product-id, supported-profiles and coex, which ours lacked: patch 0044.
+- GPU: the stuck submission was veuxgputest's CP_MEM_WRITE (`703d8003 ... c0ffee04`), fetched whole (IB1 rem 0), and
+  the CP raised an opcode error. The kernel's own identical test works because it cleans the cache first; the
+  program's words were still in the CPU's cache, and the GPU read old zeros. Patch 0045.
+- USB: this bootloader refuses `fastboot boot` ("unknown command"); veux's HS PHY is a Synopsys femto (vendor device
+  tree), not a QUSB2: patch 0043 powers it up. k54 tests it.
+
 ## 11/12/2026 (night): k52: bluetoothd finds the service and still leaves; USB needs its PHY
 
 - Bluetooth (k52, `veuxiolog=bluetoothd`, `veuxnull=...,bluetoothd`): before the kernel registers the service,
