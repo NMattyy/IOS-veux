@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
 --- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
 +++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
-@@ -77,11 +77,13 @@ enum {
+@@ -77,11 +77,14 @@ enum {
   * screens (UIKit: "No status bar visual provider for screen", the red
   * rdar://45025538 bar for 360x800 points). The display is therefore
   * presented as the iPhone X panel, 1125x2436 (375x812 points @3x), and the
@@ -10,17 +10,18 @@ diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebu
 - * centred 1080x2400 part was shown, which cut 22 pixels off each side (on the phone: the battery
 - * icon and the keyboard's outer keys ran off the edges). Boot-arg veuxfb_fit=0 brings the crop back;
 - * veuxfb_native=1 presents the real panel size instead. Touch follows (VeuxHID.cpp).
-+ * whole of it is shown on the 1080x2400 panel, scaled down by the same factor both ways (1125 -> 1080,
-+ * 2436 -> 2339, centred: black bars of 30 and 31 rows above and below), each panel pixel blended from
-+ * the four display pixels around it (veuxfb_smooth=0: the nearest one). On the phone (11/12/2026): the
-+ * centred 1080x2400 crop cut 22 pixels off each side (battery icon, the keyboard's outer keys), and the
-+ * first fit, 1125 -> 1080 across but 2436 -> 2400 down, nearest pixel, looked stretched and rough.
-+ * Boot-arg veuxfb_fit=0 brings the crop back, veuxfb_fit=2 that first stretch; veuxfb_native=1 (the
-+ * panel's own size) does not boot. Touch follows (VeuxHID.cpp).
++ * display is scaled onto the 1080x2400 panel: all 2436 rows onto the 2400 (nearest row: about every 68th
++ * left out), and across its middle veuxfb_cols columns (default 1105: 10 cut off each side) onto the 1080.
++ * On the phone (11/12/2026): the centred 1080x2400 crop cut 22 pixels off each side (battery icon,
++ * the keyboard's outer keys); all 1125 columns onto 1080 (k47) looked stretched, 2.6% between the two
++ * directions; one factor both ways with black rows and smoothing (k50) was not liked and smoothing
++ * made it lag. With 1105 the directions differ by 0.8%. veuxfb_fit=0: the crop; veuxfb_fit=2: all 1125
++ * columns; veuxfb_fit=3: one factor both ways, black rows (veuxfb_smooth=1: blended). veuxfb_native=1
++ * (the panel's own size) does not boot. Touch follows (VeuxHID.cpp).
   */
  #define VEUX_FB_LOGICAL_W              1125
  #define VEUX_FB_LOGICAL_H              2436
-@@ -110,7 +112,11 @@ public:
+@@ -110,7 +113,12 @@ public:
  	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
  	int32_t       fOffX, fOffY;             /* logical origin of the panel (crop) */
  	bool          fFit;                     /* scale the logical display onto the panel */
@@ -29,23 +30,37 @@ diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebu
 +	uint16_t     *fColW;                    /* fFit: weight of the right one, 0..256 */
 +	uint32_t      fScaledW, fScaledH;       /* fFit: the display's size on the panel */
 +	uint32_t      fScaledY;                 /* fFit: its first panel row */
++	uint32_t      fViewX, fViewW;           /* fFit: the display's columns shown (first, how many) */
 +	bool          fSmooth, fBarsCleared;
  	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
  	IOMemoryMap  *fMap;
  	VeuxSurface *fSurface;         /* the panel memory as an IOSurface */
-@@ -548,20 +554,44 @@ AppleCLCD::start(IOService *provider)
+@@ -548,20 +556,57 @@ AppleCLCD::start(IOService *provider)
  	}
  	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
  	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
 -	int fit = 1;
-+	int fit = 1, smooth = 1;
++	int fit = 1, smooth = 0, cols = 1105;
  	PE_parse_boot_argn("veuxfb_fit", &fit, sizeof(fit));
 +	PE_parse_boot_argn("veuxfb_smooth", &smooth, sizeof(smooth));
++	PE_parse_boot_argn("veuxfb_cols", &cols, sizeof(cols));
  	if (fit && (fLogicalW != fWidth || fLogicalH != fHeight)) {
 +		fScaledW = fWidth;
 +		fScaledH = fHeight;
 +		fScaledY = 0;
-+		if (fit != 2) {
++		fViewX = 0;
++		fViewW = fLogicalW;
++		if (fit == 1) {
++			if (cols < (int)fWidth) {
++				cols = (int)fWidth;
++			}
++			if (cols > (int)fLogicalW) {
++				cols = (int)fLogicalW;
++			}
++			fViewW = (uint32_t)cols;
++			fViewX = (fLogicalW - fViewW) / 2;
++			smooth = 0;
++		} else if (fit == 3) {
 +			/* the same factor both ways: the narrower of the two */
 +			uint32_t h = (uint32_t)(((uint64_t)fLogicalH * fWidth + fLogicalW / 2) / fLogicalW);
 +			if (h <= fHeight) {
@@ -62,12 +77,12 @@ diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebu
  			for (uint32_t x = 0; x < fWidth; x++) {
 -				fColMap[x] = (uint16_t)(((uint64_t)x * fLogicalW + fLogicalW / 2) / fWidth);
 +				/* the panel pixel's centre in display pixels, 8 fraction bits */
-+				uint64_t f = (((uint64_t)x * 2 + 1) * fLogicalW * 128) / fScaledW;
++				uint64_t f = (((uint64_t)x * 2 + 1) * fViewW * 128) / fScaledW;
 +				f = f >= 128 ? f - 128 : 0;
-+				fColMap[x] = (uint16_t)(f >> 8);
++				fColMap[x] = (uint16_t)(fViewX + (f >> 8));
 +				fColW[x] = (uint16_t)(smooth ? (f & 0xff) : 0);
 +				if (!smooth) {
-+					fColMap[x] = (uint16_t)(((uint64_t)x * fLogicalW + fLogicalW / 2) / fScaledW);
++					fColMap[x] = (uint16_t)(fViewX + ((uint64_t)x * fViewW + fViewW / 2) / fScaledW);
 +				}
  			}
 +			fSmooth = smooth != 0;
@@ -77,13 +92,13 @@ diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebu
  	}
 -	IOLog("VEUX FB: panel %ux%u, presented %ux%u, %s\n", fWidth, fHeight, fLogicalW, fLogicalH,
 -	    fFit ? "scaled to fit" : (fLogicalW != fWidth ? "centre cropped" : "native"));
-+	IOLog("VEUX FB: panel %ux%u, presented %ux%u, %s (%ux%u at row %u, %s)\n", fWidth, fHeight, fLogicalW, fLogicalH,
-+	    fFit ? "scaled to fit" : (fLogicalW != fWidth ? "centre cropped" : "native"), fScaledW, fScaledH, fScaledY,
-+	    fSmooth ? "smoothed" : "nearest pixel");
++	IOLog("VEUX FB: panel %ux%u, presented %ux%u, %s (columns %u-%u onto %ux%u at row %u, %s)\n", fWidth, fHeight,
++	    fLogicalW, fLogicalH, fFit ? "scaled to fit" : (fLogicalW != fWidth ? "centre cropped" : "native"), fViewX,
++	    fViewX + fViewW - 1, fScaledW, fScaledH, fScaledY, fSmooth ? "smoothed" : "nearest pixel");
  	fLock = IOLockAlloc();
  	fClients = OSArray::withCapacity(4);
  	fSurface = veux_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, VEUX_FB_FORMAT_BGRA);
-@@ -780,8 +810,18 @@ AppleCLCD::swap(const uint8_t *rec)
+@@ -780,8 +825,18 @@ AppleCLCD::swap(const uint8_t *rec)
  
  /*
   * fFit: the layer's rectangle (dx, dy, w x h, logical) from its surface at (sx, sy), scaled onto the
@@ -103,7 +118,7 @@ diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebu
  void
  AppleCLCD::presentScaled(VeuxSurface *s, int32_t sx, int32_t sy, int32_t dx, int32_t dy, int32_t w, int32_t h)
  {
-@@ -800,34 +840,65 @@ AppleCLCD::presentScaled(VeuxSurface *s, int32_t sx, int32_t sy, int32_t dx, int
+@@ -800,34 +855,72 @@ AppleCLCD::presentScaled(VeuxSurface *s, int32_t sx, int32_t sy, int32_t dx, int
  	if (w <= 0 || h <= 0) {
  		return;
  	}
@@ -127,13 +142,20 @@ diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebu
 +	/* panel rows and columns that show some of the rectangle */
 +	uint32_t py0 = fScaledY + (uint32_t)(((uint64_t)dy * fScaledH) / fLogicalH);
 +	uint32_t py1 = fScaledY + (uint32_t)(((uint64_t)(dy + h) * fScaledH + fLogicalH - 1) / fLogicalH);
-+	uint32_t px0 = (uint32_t)(((uint64_t)dx * fScaledW) / fLogicalW);
-+	uint32_t px1 = (uint32_t)(((uint64_t)(dx + w) * fScaledW + fLogicalW - 1) / fLogicalW);
-+	if (py1 > fScaledY + fScaledH) {
-+		py1 = fScaledY + fScaledH;
++	int32_t vx0 = dx - (int32_t)fViewX, vx1 = dx + w - (int32_t)fViewX;
++	if (vx1 <= 0 || vx0 >= (int32_t)fViewW) {
++		return;
  	}
 -	if (px1 > fWidth) {
 -		px1 = fWidth;
++	if (vx0 < 0) {
++		vx0 = 0;
++	}
++	uint32_t px0 = (uint32_t)(((uint64_t)vx0 * fScaledW) / fViewW);
++	uint32_t px1 = (uint32_t)(((uint64_t)vx1 * fScaledW + fViewW - 1) / fViewW);
++	if (py1 > fScaledY + fScaledH) {
++		py1 = fScaledY + fScaledH;
++	}
 +	if (px1 > fScaledW) {
 +		px1 = fScaledW;
  	}
@@ -184,25 +206,36 @@ diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebu
 diff --git a/iokit/Kernel/arm/hid/VeuxHID.cpp b/iokit/Kernel/arm/hid/VeuxHID.cpp
 --- a/iokit/Kernel/arm/hid/VeuxHID.cpp
 +++ b/iokit/Kernel/arm/hid/VeuxHID.cpp
-@@ -442,11 +442,13 @@ VeuxHIDTouch::start(IOService *provider)
+@@ -442,11 +442,25 @@ VeuxHIDTouch::start(IOService *provider)
  	int fit = 1;
  	PE_parse_boot_argn("veuxfb_fit", &fit, sizeof(fit));
  	if (fit && !native) {
 -		/* VeuxFramebuffer.cpp scales the whole presented display onto the panel: a panel pixel
 -		 * stands for the same fraction of the display, so touch is the panel's own fraction. */
-+		/* VeuxFramebuffer.cpp scales the whole presented display onto the panel: veuxfb_fit=2 onto all
-+		 * of it (touch is the panel's own fraction), else by the same factor both ways, onto 1080x2339
-+		 * from row 30 (touch is the fraction of that rectangle; above or below it, its edge). */
++		/* VeuxFramebuffer.cpp scales the presented display onto the panel. veuxfb_fit=1 (default): all its
++		 * rows onto the panel's, its middle veuxfb_cols columns (1105) onto the 1080: a panel column x is
++		 * display column (1125 - cols) / 2 + x * cols / 1080, i.e. x + offX over a width of 1125 * 1080 / cols.
++		 * veuxfb_fit=2: all of it onto all of the panel. veuxfb_fit=3: one factor both ways, onto 1080x2339
++		 * from row 30 (clamped above and below). */
++		int cols = 1105;
++		PE_parse_boot_argn("veuxfb_cols", &cols, sizeof(cols));
++		cols = cols < 1080 ? 1080 : (cols > 1125 ? 1125 : cols);
  		fLogicalW = 1080;
--		fLogicalH = 2400;
+ 		fLogicalH = 2400;
 -		fOffX = fOffY = 0;
-+		fLogicalH = fit == 2 ? 2400 : (int)((2436 * 1080 + 1125 / 2) / 1125);
 +		fOffX = 0;
-+		fOffY = -(2400 - fLogicalH) / 2;
++		fOffY = 0;
++		if (fit == 1) {
++			fLogicalW = (int)((1125 * 1080 + cols / 2) / cols);
++			fOffX = (int)((((1125 - cols) / 2) * 1080 + cols / 2) / cols);
++		} else if (fit == 3) {
++			fLogicalH = (int)((2436 * 1080 + 1125 / 2) / 1125);
++			fOffY = -(2400 - fLogicalH) / 2;
++		}
  	}
  	/* The digitizer covers the main display (backboardd maps it 1:1). */
  	setProperty("DisplayIntegrated", kOSBooleanTrue);
-@@ -476,6 +478,11 @@ VeuxHIDTouch::touch(int finger, bool down, int x, int y)
+@@ -476,6 +490,11 @@ VeuxHIDTouch::touch(int finger, bool down, int x, int y)
  	/* Panel pixels -> the presented 1125x2436 display (VeuxFramebuffer.cpp). */
  	IOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
  	IOFixed ny = (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);

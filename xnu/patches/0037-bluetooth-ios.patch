@@ -1689,11 +1689,24 @@ new file mode 100644
 +}
 +
 +#endif /* BOARD_BT_QUEUE_H */
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -3862,6 +3862,9 @@ is_io_registry_entry_get_properties_bin_buf(
+ 	void                 * editRef = NULL;
+ 
+ 	CHECK(IORegistryEntry, registry_entry, entry);
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	veux_iolog_prop(entry, "(all properties)", entry);
++#endif
+ 
+ #if CONFIG_MACF
+ 	GetPropertiesEditorRef ref;
 diff --git a/iokit/Kernel/arm/VeuxBluetooth.cpp b/iokit/Kernel/arm/VeuxBluetooth.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/VeuxBluetooth.cpp
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,93 @@
 +/*
 + * The IORegistry service bluetoothd finds a controller by: a service named "bluetooth" with local-mac-address,
 + * transport-encoding 3 ("H4BC": the kernel control com.apple.uart.sk.bluetooth and a Skywalk channel,
@@ -1748,6 +1761,21 @@ new file mode 100644
 +	made->setProperty("local-mac-address", address, sizeof(address));
 +	made->setProperty("transport-encoding", &encoding, sizeof(encoding));
 +	made->setProperty("transport-speed", &speed, sizeof(speed));
++	/*
++	 * The rest of the iPhone X's own node (D22 device tree, arm-io/uart1/bluetooth), which bluetoothd reads before it
++	 * picks a controller: on k53 (11/12/2026) it read transport-encoding, then /product, and exited with status 1.
++	 * Device-tree style: strings with their NUL, numbers as 32-bit little-endian words. No calibration (syscfg) keys.
++	 */
++	{
++		static const char compat[] = "bluetooth,n88", dtype[] = "bluetooth";
++		uint32_t vendor = 0x5ac, product = 0x12a0, profiles = 0x2ffb, coex = 2;
++		made->setProperty("compatible", (void *)compat, sizeof(compat));
++		made->setProperty("device_type", (void *)dtype, sizeof(dtype));
++		made->setProperty("vendor-id", &vendor, sizeof(vendor));
++		made->setProperty("product-id", &product, sizeof(product));
++		made->setProperty("supported-profiles", &profiles, sizeof(profiles));
++		made->setProperty("coex", &coex, sizeof(coex));
++	}
 +	if (!made->attach(platform)) {
 +		made->release();
 +		return ENXIO;

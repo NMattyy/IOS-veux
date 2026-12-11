@@ -24,7 +24,45 @@ diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -2152,6 +2152,19 @@ proc_exit(proc_t p)
+@@ -1432,6 +1432,37 @@ __attribute__((noreturn))
+ void
+ exit(proc_t p, struct exit_args *uap, int *retval)
+ {
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	/*
++	 * VEUX: a process named in boot-arg veuxexitbt (comma separated) that calls exit() with a status other than 0
++	 * gets the crash reporter's lines (registers, frame-pointer backtrace, slide): which of its functions gave up.
++	 * For daemons that leave without a message (bluetoothd, k53/k55: status 1 after reading /product).
++	 */
++	if (uap->rval != 0) {
++		static char names[128];
++		static int parsed;
++		if (!parsed) {
++			if (!PE_parse_boot_argn("veuxexitbt", names, sizeof(names))) {
++				names[0] = 0;
++			}
++			parsed = 1;
++		}
++		size_t n = strlen(p->p_comm);
++		for (const char *t = names; *t && n > 0;) {
++			const char *end = strchr(t, ',');
++			size_t tl = end ? (size_t)(end - t) : strlen(t);
++			if (tl == n && strncmp(t, p->p_comm, n) == 0) {
++				extern void veux_crash_log(const char *, int, int, uint64_t, uint64_t);
++				veux_crash_log(p->p_comm, proc_getpid(p), 0, (uint64_t)(uint32_t)uap->rval, 0);
++				break;
++			}
++			if (!end) {
++				break;
++			}
++			t = end + 1;
++		}
++	}
++#endif
+ 	p->p_xhighbits = ((uint32_t)(uap->rval) & 0xFF000000) >> 24;
+ 	exit1(p, W_EXITCODE((uint32_t)uap->rval, 0), retval);
+ 
+@@ -2152,6 +2183,19 @@ proc_exit(proc_t p)
  	proc_unlock(p);
  	pid = proc_getpid(p);
  	exitval = p->p_xstat;
@@ -94,7 +132,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
  	if (!obj) {
  		return kIOReturnNotFound;
  	}
-@@ -4002,6 +4019,9 @@ is_io_registry_entry_get_property_bin_buf(
+@@ -4005,6 +4022,9 @@ is_io_registry_entry_get_property_bin_buf(
  			entry->removeProperty(sym);
  		}
  	}

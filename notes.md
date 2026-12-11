@@ -4,6 +4,15 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 11/12/2026 (late night): patches 0037-0059 merged into 0037-0044
+
+The 23 step patches are now 8 component patches; the README table lists each with its old numbers in brackets
+(the notes below keep the old numbers). Applied in order on the same base they give the same tree as the steps.
+0037 Bluetooth to iOS (0037, 0044), 0038 display fit (0038, 0039), 0039 diagnostics (0041, 0048), 0040 GPU for
+programs (0040, 0042, 0045, 0046, 0050, 0053, 0055, 0057, 0058, 0059), 0041 USB device (0043, 0047), 0042 keychain
+key wrap (0049), 0043 sensor lookups (0051), 0044 reboot with a reason (0052, 0054, 0056). k67 (0059, the SMMU
+window) is built but not yet flashed.
+
 ## 11/12/2026 (night, k66): the shader runs; its stores do not land
 
 - 0058 seen: the kernel powers SP/TP at boot (control 0x778001 -> 0x778000), RBBM_STATUS 0x1, end_only completes.

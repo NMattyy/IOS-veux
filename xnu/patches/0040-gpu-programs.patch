@@ -1,0 +1,672 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -70,6 +70,7 @@
+ #include <pexpert/device_tree.h>
+ #include <kern/thread.h>
+ #include <kern/locks.h>
++#include <sys/sysctl.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void veux_gpu_init(void);
+@@ -326,13 +327,19 @@ static void gpu_cp_dump(vm_offset_t gpu, const char *when);
+  * 40 bits), TTBR0 0x20, TCR 0x30, MAIR0 0x38, FSR 0x58, FAR 0x60, TLBIALL 0x618, TLBSYNC 0x7f0,
+  * TLBSTATUS 0x7f4. A first test (after the ring's) writes through a 4 KiB page mapped only there.
+  */
+-#define GMMU_USER_VA	0x4000000000ull
++/*
++ * The programs' range: 1 GiB at 1 GiB, one level-1 slot below the identity blocks (2-16 GiB). It was at 256 GiB until
++ * k66; Linux gives the A619 ADRENO_QUIRK_4GB_VA (its GPU addresses below 4 GiB), and on k65 a compute shader's stores
++ * through a buffer at 0x40_xxxx_xxxx never landed, while the command processor's own copies there did.
++ */
++#define GMMU_USER_VA	0x40000000ull
+ #define GMMU_L3_MAX	512			/* up to 512 level 3 tables (made on demand): 1 GiB of 4 KiB pages */
+ static struct {
+ 	bool on;
+ 	uint64_t *l1, *l2, *l3[GMMU_L3_MAX];
+ 	uint64_t l1_pa, l2_pa, l3_pa[GMMU_L3_MAX];
+ 	vm_offset_t cb;
++	bool ib_ok;	/* the CP fetched a command buffer through the tables (mmu test 2) */
+ } gmmu;
+ 
+ static void
+@@ -414,6 +421,7 @@ veux_gpu_mmu_on(void)
+ 
+ bool veux_gpu_map(uint64_t va, uint64_t pa, uint64_t size, bool read_only);
+ uint32_t veux_gpu_submit(const uint64_t *addr, const uint32_t *words, uint32_t count);
++static uint32_t gpu_submit(const uint64_t *addr, const uint32_t *words, uint32_t count);
+ bool veux_gpu_wait(uint32_t seq, unsigned ms);
+ bool veux_gpu_unmap(uint64_t va, uint64_t size);
+ 
+@@ -466,6 +474,89 @@ veux_gpu_unmap(uint64_t va, uint64_t size)
+ 	return true;
+ }
+ 
++/* A GPU address as the tables see it: physical for the identity range, through the programs' tables above it, 0 when
++ * not mapped. (For the log of a stuck submission.) */
++static uint64_t
++gpu_va_to_pa(uint64_t va)
++{
++	if (va >= 0x80000000ull && va < 0x400000000ull) {
++		return va;
++	}
++	if (!gmmu.on || va < GMMU_USER_VA) {
++		return 0;
++	}
++	uint64_t off = va - GMMU_USER_VA;
++	unsigned i2 = (unsigned)(off >> 21), i3 = (unsigned)((off >> 12) & 511u);
++	if (i2 >= GMMU_L3_MAX || !gmmu.l3[i2] || !(gmmu.l3[i2][i3] & 1u)) {
++		return 0;
++	}
++	return (gmmu.l3[i2][i3] & 0x0000fffffffff000ull) | (va & 0xfffu);
++}
++
++/* A GPU page as the tables see it: 0 not mapped, 1 read-write, 2 read-only (the identity range is read-write). */
++static int
++gpu_va_page(uint64_t va)
++{
++	if (va >= 0x80000000ull && va < 0x400000000ull) {
++		return 1;
++	}
++	if (!gmmu.on || va < GMMU_USER_VA) {
++		return 0;
++	}
++	uint64_t off = va - GMMU_USER_VA;
++	unsigned i2 = (unsigned)(off >> 21), i3 = (unsigned)((off >> 12) & 511u);
++	if (i2 >= GMMU_L3_MAX || !gmmu.l3[i2] || !(gmmu.l3[i2][i3] & 1u)) {
++		return 0;
++	}
++	return ((gmmu.l3[i2][i3] >> 6) & 3u) == 3u ? 2 : 1;
++}
++
++/*
++ * For a stuck command buffer: every CP_MEMCPY in it (its first 256 words), and whether each page of its source and
++ * destination is mapped, and the destination's writable. k61 (11/12/2026): Arcturus's copies, between buffers behind
++ * the tables, never finished at any size, while the kernel's own (physical, or one page through the tables) did.
++ */
++static void
++gpu_stuck_memcpy_pages(uint64_t ib, uint32_t words)
++{
++	uint32_t w[256];
++	uint32_t n = words < 256 ? words : 256;
++	for (uint32_t i = 0; i < n; i++) {
++		uint64_t pa = gpu_va_to_pa(ib + 4ull * i);
++		if (pa == 0) {
++			n = i;
++			break;
++		}
++		w[i] = ml_phys_read_word((vm_offset_t)pa);
++	}
++	for (uint32_t i = 0; i < n;) {
++		uint32_t h = w[i];
++		if ((h >> 28) != 7) {
++			printf("VEUX GPU:   word %u: %#x is not a type-7 packet, stopped reading\n", i, h);
++			return;
++		}
++		uint32_t op = (h >> 16) & 0x7fu, cnt = h & 0x3fffu;
++		if (op == 0x75 && cnt == 5 && i + 5 < n) {
++			uint32_t len = w[i + 1] * 4u;
++			uint64_t src = w[i + 2] | ((uint64_t)w[i + 3] << 32), dst = w[i + 4] | ((uint64_t)w[i + 5] << 32);
++			unsigned s_un = 0, d_un = 0, d_ro = 0, pages = 0;
++			for (uint64_t a = src & ~0xfffull; a < src + len; a += 0x1000, pages++) {
++				s_un += gpu_va_page(a) == 0;
++			}
++			for (uint64_t a = dst & ~0xfffull; a < dst + len; a += 0x1000) {
++				int st = gpu_va_page(a);
++				d_un += st == 0;
++				d_ro += st == 2;
++			}
++			printf("VEUX GPU:   word %u: CP_MEMCPY %u words %#llx -> %#llx: source %u pages, %u not mapped; "
++			    "destination %u not mapped, %u read-only (src pa %#llx, dst pa %#llx)\n", i, w[i + 1],
++			    (unsigned long long)src, (unsigned long long)dst, pages, s_un, d_un, d_ro,
++			    (unsigned long long)gpu_va_to_pa(src), (unsigned long long)gpu_va_to_pa(dst));
++		}
++		i += 1 + cnt;
++	}
++}
++
+ /* The test: a page that only the tables know, written by the GPU through GMMU_USER_VA + 0x5000. */
+ static void
+ gpu_mmu_test(void)
+@@ -488,7 +579,7 @@ gpu_mmu_test(void)
+ 	uint64_t a = ibpa;
+ 	uint32_t n = 4;
+ 	gmmu_step(mapped ? "test submission through a translated page" : "test page NOT mapped");
+-	uint32_t seq = mapped ? veux_gpu_submit(&a, &n, 1) : 0;
++	uint32_t seq = mapped ? gpu_submit(&a, &n, 1) : 0;
+ 	bool ok = seq && veux_gpu_wait(seq, 100);
+ 	flush_dcache((vm_offset_t)page, 0x1000, 0);
+ 	uint32_t got = page[0x10];
+@@ -496,10 +587,63 @@ gpu_mmu_test(void)
+ 	    mapped ? "ok" : "FAILED", seq, ok ? "done" : "NOT DONE", (unsigned long long)(va + 0x40),
+ 	    (unsigned long long)(ppa + 0x40), got, got == 0xc0ffee05u ? "TRANSLATED" : "not written",
+ 	    gpu_rd(gmmu.cb, 0x58), gpu_rd(gmmu.cb, 0x64), gpu_rd(gmmu.cb, 0x60));
++	if (!ok) {
++		return;
++	}
++	/*
++	 * The command buffer itself behind the tables, as every program's is (HakiosGPU hands out GPU addresses
++	 * only). k55 (11/12/2026): Arcturus's first submission, a command buffer at a translated address, never
++	 * finished, while the test above (command buffer at a physical address) did.
++	 */
++	uint64_t ibva = GMMU_USER_VA + 0x6000;
++	bool ibmapped = veux_gpu_map(ibva, ibpa, 0x1000, true);
++	ib[0] = gpu_pkt7(0x3d, 3);		/* CP_MEM_WRITE */
++	ib[1] = (uint32_t)(va + 0x80);
++	ib[2] = (uint32_t)((va + 0x80) >> 32);
++	ib[3] = 0xc0ffee07u;
++	flush_dcache((vm_offset_t)ib, 0x1000, 0);
++	a = ibva;
++	seq = ibmapped ? gpu_submit(&a, &n, 1) : 0;
++	ok = seq && veux_gpu_wait(seq, 100);
++	flush_dcache((vm_offset_t)page, 0x1000, 0);
++	got = page[0x20];
++	printf("VEUX GPU: mmu test 2 (command buffer at gpu %#llx): submission %u %s, word = %#x (%s), FSR=%#x FAR=%#x%08x\n",
++	    (unsigned long long)ibva, seq, ok ? "done" : "NOT DONE", got,
++	    got == 0xc0ffee07u ? "command buffer fetched through the tables" : "not written",
++	    gpu_rd(gmmu.cb, 0x58), gpu_rd(gmmu.cb, 0x64), gpu_rd(gmmu.cb, 0x60));
++	gmmu.ib_ok = ok;
+ }
+ 
+ static void gpu_submit_setup(vm_offset_t gpu, uint32_t *rb, uint64_t rb_pa);
+ 
++/*
++ * SP/TP power (the shader blocks), as Linux's a6xx_sptprac_enable on the A619 holi at every power-up: through the GMU
++ * wrapper (vendor DT kgsl-3d0 gmu_wrapper, 0x0596a000), GMU_GX_SPTPRAC_POWER_CONTROL (word 0x81) = 0x778000. On k65
++ * (11/12/2026) it read 0x778001, Linux's "off" value; with 0x778000 written by hand RBBM_STATUS went from 0xc00001
++ * (busy, nothing running) to 0x1, CP_WAIT_FOR_IDLE ended, and a compute dispatch completed. Linux then polls
++ * GMU_SPTPRAC_PWR_CLK_STATUS (word 0x10d0); on this wrapper reading that word stalls the CPU, so it is not read.
++ * Boot-arg veuxsptp=0 skips it.
++ */
++static void
++gpu_sptprac_enable(void)
++{
++	uint32_t on = 1;
++	(void)PE_parse_boot_argn("veuxsptp", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	vm_offset_t w = ml_io_map(0x0596a000u, 0x1000u);
++	if (!w) {
++		return;
++	}
++	uint32_t before = gpu_rd(w, 0x81u * 4u);
++	gpu_wr(w, 0x81u * 4u, 0x778000u);
++	__asm__ volatile("dsb sy" ::: "memory");
++	IODelay(100);
++	printf("VEUX GPU: SP/TP power: control %#x -> %#x (clock control %#x)\n", before, gpu_rd(w, 0x81u * 4u),
++	    gpu_rd(w, 0x80u * 4u));
++}
++
+ static void
+ gpu_cp_try(vm_offset_t gpu)
+ {
+@@ -847,7 +991,11 @@ static struct {
+ 	uint64_t fence_pa;
+ 	uint32_t seq;
+ 	lck_mtx_t *lock;
+-	bool ready;
++	bool ready;	/* the ring takes the kernel's own submissions */
++	bool open;	/* and programs': only once the kernel's own tests have passed */
++	uint64_t rec_addr[64];	/* each submission's first command buffer (by number, mod 64), for the log of a stuck one */
++	uint32_t rec_words[64], rec_count[64];
++	bool dumped;
+ } gs;
+ 
+ static void
+@@ -864,10 +1012,132 @@ gpu_ring_free(void)
+ 	return (rptr - gs.wptr - 1u) & (GPU_RING_WORDS - 1u);
+ }
+ 
++/*
++ * CP_MEMCPY by size, the command Arcturus (HakiOS's engine) starts with. On k57 (11/12/2026) its first submission, two
++ * CP_MEMCPY of 0x10000 and 0xe848 words (500000 bytes) then CP_WAIT_MEM_WRITES and CP_WAIT_FOR_ME, never finished:
++ * the command buffer read in full, the CP busy, no fault, no memory traffic. Arcturus was written for the Adreno
++ * 7c+ Gen3's firmware; this is the A619's. One test per size, smallest first; the first that does not finish stops the
++ * rest (there is no GPU recovery yet, so it is also the last thing the GPU does this boot). If 0xffff words copy and
++ * 0x10000 does not, the firmware takes the size as 16 bits and 0x10000 is a copy of "0" words, which does not end.
++ * Boot-arg veuxgpumemcpy=0 skips it.
++ */
++static bool
++gpu_memcpy_one(uint32_t *ib, uint64_t ibpa, uint32_t *src, uint64_t src_gpu, uint32_t *dst, uint64_t dst_gpu,
++    uint32_t n, const char *what)
++{
++	for (uint32_t i = 0; i < n + 16u; i++) {
++		src[i] = 0x5a000000u ^ (i * 2654435761u);
++		dst[i] = 0xdeadbeefu;
++	}
++	flush_dcache((vm_offset_t)src, (n + 16u) * 4u, 0);
++	flush_dcache((vm_offset_t)dst, (n + 16u) * 4u, 0);
++	ib[0] = gpu_pkt7(0x75, 5);		/* CP_MEMCPY */
++	ib[1] = n;
++	ib[2] = (uint32_t)src_gpu;
++	ib[3] = (uint32_t)(src_gpu >> 32);
++	ib[4] = (uint32_t)dst_gpu;
++	ib[5] = (uint32_t)(dst_gpu >> 32);
++	ib[6] = gpu_pkt7(0x12, 0);		/* CP_WAIT_MEM_WRITES */
++	ib[7] = gpu_pkt7(0x13, 0);		/* CP_WAIT_FOR_ME */
++	flush_dcache((vm_offset_t)ib, 64, 0);
++	uint64_t a = ibpa;
++	uint32_t words = 8;
++	uint64_t t0 = mach_absolute_time();
++	uint32_t seq = gpu_submit(&a, &words, 1);
++	bool ok = seq && veux_gpu_wait(seq, 1000);
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	flush_dcache((vm_offset_t)dst, (n + 16u) * 4u, 0);
++	uint32_t bad = 0, first_bad = 0, past = 0;
++	for (uint32_t i = 0; i < n; i++) {
++		if (dst[i] != src[i]) {
++			if (bad++ == 0) {
++				first_bad = i;
++			}
++		}
++	}
++	for (uint32_t i = n; i < n + 16u; i++) {
++		past += dst[i] != 0xdeadbeefu;
++	}
++	printf("VEUX GPU: memcpy %#x words %s: %s in %llu us, %u words wrong (first %u: %#x), %u words past the end touched\n",
++	    n, what, ok ? "done" : "NOT DONE", ns / 1000, bad, first_bad, bad ? dst[first_bad] : 0, past);
++	if (!ok) {
++		gpu_cp_dump(gs.gpu, "memcpy");
++	}
++	return ok && bad == 0 && past == 0;
++}
++
++static void
++gpu_memcpy_test(void)
++{
++	uint32_t on = 1;
++	(void)PE_parse_boot_argn("veuxgpumemcpy", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	const uint32_t max = 0x10000u;
++	uint64_t ibpa, spa, dpa;
++	uint32_t *ib = (uint32_t *)gpu_contig(0x1000, &ibpa);
++	uint32_t *src = (uint32_t *)gpu_contig((max + 1024u) * 4u, &spa);
++	uint32_t *dst = (uint32_t *)gpu_contig((max + 1024u) * 4u, &dpa);
++	if (!ib || !src || !dst) {
++		printf("VEUX GPU: memcpy test: no memory\n");
++		return;
++	}
++	if (!gpu_memcpy_one(ib, ibpa, src, spa, dst, dpa, 16, "(physical)")) {
++		return;
++	}
++	if (gmmu.on) {
++		uint64_t sva = GMMU_USER_VA + 0x8000, dva = GMMU_USER_VA + 0x9000;
++		if (veux_gpu_map(sva, spa, 0x1000, true) && veux_gpu_map(dva, dpa, 0x1000, false)) {
++			bool ok = gpu_memcpy_one(ib, ibpa, src, sva, dst, dva, 16, "(through the tables)");
++			veux_gpu_unmap(sva, 0x1000);
++			veux_gpu_unmap(dva, 0x1000);
++			if (!ok) {
++				return;
++			}
++		}
++	}
++	static const uint32_t sizes[] = { 0x400, 0x8000, 0xffff, 0x10000 };
++	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
++		if (!gpu_memcpy_one(ib, ibpa, src, spa, dst, dpa, sizes[i], "(physical)")) {
++			return;
++		}
++	}
++	/*
++	 * The same 0x10000 words through the tables, 65 pages each side, and the command buffer behind them too: what
++	 * Arcturus sends (k61: its copies never finished, at any size).
++	 */
++	if (gmmu.on) {
++		uint64_t sva = GMMU_USER_VA + 0x100000, dva = GMMU_USER_VA + 0x200000, iva = GMMU_USER_VA + 0x300000;
++		uint32_t bytes = (max + 1024u) * 4u;
++		if (veux_gpu_map(sva, spa, bytes, true) && veux_gpu_map(dva, dpa, bytes, false) &&
++		    veux_gpu_map(iva, ibpa, 0x1000, true)) {
++			if (!gpu_memcpy_one(ib, ibpa, src, sva, dst, dva, 0x400, "(through the tables, 1 page+)") ||
++			    !gpu_memcpy_one(ib, ibpa, src, sva, dst, dva, 0x10000, "(through the tables, 65 pages)") ||
++			    !gpu_memcpy_one(ib, iva, src, sva, dst, dva, 0x10000, "(all through the tables, command buffer too)")) {
++				return;
++			}
++			veux_gpu_unmap(sva, bytes);
++			veux_gpu_unmap(dva, bytes);
++			veux_gpu_unmap(iva, 0x1000);
++		} else {
++			printf("VEUX GPU: memcpy test: could not map the large buffers\n");
++		}
++	}
++	printf("VEUX GPU: memcpy test: every size copied\n");
++}
++
++/*
++ * Ready for programs (VeuxGPU, HakiosGPU) only once the kernel's own first command buffer has gone through. On the
++ * phone (k43, k49, k50, 11/12/2026) veuxgputest, started by launchd while the GPU was still being brought up, got its
++ * command buffer in first: the command processor stopped on it (CP_OPCODE_ERROR) and nothing ran after it, the
++ * kernel's own test included.
++ */
+ bool
+ veux_gpu_ready(void)
+ {
+-	return gs.ready;
++	return gs.ready && gs.open;
+ }
+ 
+ /* Completed submission number: every submission up to it is done. */
+@@ -888,8 +1158,8 @@ veux_gpu_done(uint32_t seq)
+ }
+ 
+ /* Queue count command buffers (GPU address, size in words); returns the submission number, 0 if refused. */
+-uint32_t
+-veux_gpu_submit(const uint64_t *addr, const uint32_t *words, uint32_t count)
++static uint32_t
++gpu_submit(const uint64_t *addr, const uint32_t *words, uint32_t count)
+ {
+ 	if (!gs.ready || count == 0 || count > 64) {
+ 		return 0;
+@@ -920,6 +1190,9 @@ veux_gpu_submit(const uint64_t *addr, const uint32_t *words, uint32_t count)
+ 	if (seq == 0) {
+ 		seq = ++gs.seq;
+ 	}
++	gs.rec_addr[seq & 63u] = addr[0];
++	gs.rec_words[seq & 63u] = words[0];
++	gs.rec_count[seq & 63u] = count;
+ 	/*
+ 	 * On the phone (10/12/2026) CP_EVENT_WRITE CACHE_FLUSH_TS after the command buffer never
+ 	 * wrote the fence: the CP read everything (rptr = wptr), the command buffer's own write
+@@ -943,6 +1216,16 @@ veux_gpu_submit(const uint64_t *addr, const uint32_t *words, uint32_t count)
+ 	return seq;
+ }
+ 
++/* The same for programs: refused until the kernel's own tests have passed (veux_gpu_ready). */
++uint32_t
++veux_gpu_submit(const uint64_t *addr, const uint32_t *words, uint32_t count)
++{
++	if (!veux_gpu_ready()) {
++		return 0;
++	}
++	return gpu_submit(addr, words, count);
++}
++
+ /* Wait up to ms milliseconds for submission seq; logs the CP's state when it does not come. */
+ bool
+ veux_gpu_wait(uint32_t seq, unsigned ms)
+@@ -956,6 +1239,30 @@ veux_gpu_wait(uint32_t seq, unsigned ms)
+ 	printf("VEUX GPU: submission %u not done after %u ms: fence=%u rptr=%u wptr=%u hw_fault=%#x rbbm_status=%#x\n",
+ 	    seq, ms, veux_gpu_completed(), gpu_rd(gs.gpu, 0x806u * 4u), gs.wptr, gpu_rd(gs.gpu, 0x821u * 4u),
+ 	    gpu_rd(gs.gpu, 0x840));
++	/*
++	 * Once per boot, what the stuck one was: the first command buffer the CP was given (its words, read from
++	 * memory as the GPU sees it, when its address is a physical one) and where the CP is (SQE state, IB1 base
++	 * and remaining size, CP_IB1_BASE 0x928/0x929, CP_IB1_REM_SIZE 0x92a).
++	 */
++	if (!gs.dumped) {
++		/* the oldest one not done: the one the CP is on (the later ones wait behind it) */
++		gs.dumped = true;
++		uint32_t first = veux_gpu_completed() + 1u, k = first & 63u;
++		uint64_t at = gs.rec_addr[k], pa = gpu_va_to_pa(at);
++		uint32_t w[16] = {0};
++		for (unsigned i = 0; pa != 0 && i < 16 && i < gs.rec_words[k]; i++) {
++			w[i] = ml_phys_read_word((vm_offset_t)(pa + 4u * i));
++		}
++		printf("VEUX GPU: stuck: submission %u (of %u), %u buffers, first at %#llx = pa %#llx (%u words):\n"
++		    "VEUX GPU:   %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n"
++		    "VEUX GPU:   ib1 %#x%08x rem %u; ib2 %#x%08x rem %u\n",
++		    first, gs.seq, gs.rec_count[k], at, pa, gs.rec_words[k],
++		    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15],
++		    gpu_rd(gs.gpu, 0x929u * 4u), gpu_rd(gs.gpu, 0x928u * 4u), gpu_rd(gs.gpu, 0x92au * 4u),
++		    gpu_rd(gs.gpu, 0x92cu * 4u), gpu_rd(gs.gpu, 0x92bu * 4u), gpu_rd(gs.gpu, 0x92du * 4u));
++		gpu_stuck_memcpy_pages(at, gs.rec_words[k]);
++		gpu_cp_dump(gs.gpu, "stuck");
++	}
+ 	return false;
+ }
+ 
+@@ -1068,7 +1375,7 @@ gpu_rpm_peek(uint32_t *ib, uint64_t ibpa)
+ 		flush_dcache((vm_offset_t)ib, 0x1000, 0);
+ 		uint64_t a = ibpa;
+ 		uint32_t n = 6;
+-		uint32_t seq = veux_gpu_submit(&a, &n, 1);
++		uint32_t seq = gpu_submit(&a, &n, 1);
+ 		bool ok = seq && veux_gpu_wait(seq, 100);
+ 		flush_dcache((vm_offset_t)ib + 0xc00u, 64, 0);
+ 		printf("VEUX GPU: rpm peek +%#x: %s word=%#x hw_fault=%#x rbbm_status=%#x\n", offs[i], ok ? "done" : "NOT DONE",
+@@ -1101,6 +1408,7 @@ gpu_submit_setup(vm_offset_t gpu, uint32_t *rb, uint64_t rb_pa)
+ 	gs.seq = 0;
+ 	gs.lock = lck_mtx_alloc_init(lck_grp_alloc_init("veuxgpu", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
+ 	gs.ready = true;
++	gpu_sptprac_enable();
+ 	gpu_zap_try(gpu);
+ 	if (!gpu_stage(10, "first command buffer through the ring")) {
+ 		return;
+@@ -1114,7 +1422,7 @@ gpu_submit_setup(vm_offset_t gpu, uint32_t *rb, uint64_t rb_pa)
+ 	flush_dcache((vm_offset_t)ib, 0x1000, 0);
+ 	uint64_t a = ibpa;
+ 	uint32_t n = 4;
+-	uint32_t seq = veux_gpu_submit(&a, &n, 1);
++	uint32_t seq = gpu_submit(&a, &n, 1);
+ 	bool ok = seq && veux_gpu_wait(seq, 100);
+ 	flush_dcache((vm_offset_t)ib + 0x800u, 64, 0);
+ 	uint32_t got = *(volatile uint32_t *)((uint8_t *)ib + 0x800);
+@@ -1128,9 +1436,14 @@ gpu_submit_setup(vm_offset_t gpu, uint32_t *rb, uint64_t rb_pa)
+ 	if (!ok) {
+ 		gs.ready = false;
+ 		gpu_cp_dump(gpu, "after command buffer");
+-	} else if (gmmu.on) {
++		return;
++	}
++	if (gmmu.on) {
+ 		gpu_mmu_test();
+ 	}
++	gpu_memcpy_test();
++	gs.open = gs.ready;
++	printf("VEUX GPU: open to programs: %s\n", gs.open ? "yes" : "no");
+ }
+ 
+ /* CP state for a stuck ring: SQE program counter and stack (CP_SQE_STAT, as Linux's a6xx crash
+@@ -1221,4 +1534,114 @@ veux_gpu_init(void)
+ 		gpu_gx_on(gpucc);
+ 	}
+ }
++
++/*
++ * kern.veuxgpureg (root): read one GPU register live, for finding by hand what the GPU is doing (veuxsh: gpureg).
++ * Write the register's number (in 32-bit words, as Linux's a6xx.xml numbers them, below 0x10000: the 256 KiB this
++ * driver maps at 0x05900000) and read the value in the same call. Reads only, and only once the GPU is up.
++ * k63 (11/12/2026): CP_WAIT_FOR_IDLE never ends, RBBM_STATUS 0xc00001 (GPU_BUSY_IGN_AHB) with nothing running.
++ *
++ * 0x20000 + n is word n of the GPU SMMU context bank the GPU translates through (FSR 0x16, FAR 0x18).
++ * 0x10000 + n is word n of the GMU wrapper (vendor DT kgsl-3d0 "gmu_wrapper", 0x0596a000, 0x30000 bytes), where Linux's
++ * a6xx_sptprac_enable powers the SP/TP blocks on the A619 holi (GMU_GX_SPTPRAC_POWER_CONTROL 0x81,
++ * GMU_SPTPRAC_PWR_CLK_STATUS 0x10d0, GPU_GMU_GX_SPTPRAC_CLOCK_CONTROL 0x80).
++ *
++ * The VFD/SP/TP/HLSQ registers (0xa600-0xbfff) are refused unless bit 31 is set: k64 froze on reading
++ * HLSQ_ADDR_MODE_CNTL (0xbe05), a block with no power or clock (the same blocks a compute dispatch leaves busy).
++ */
++static vm_offset_t gpu_gmuw;
++
++static vm_offset_t
++gpu_reg_at(uint32_t r, bool *ok)
++{
++	bool force = (r & 0x80000000u) != 0;
++	r &= 0x7fffffffu;
++	*ok = false;
++	if (r < 0x10000u) {
++		if (r >= 0xa600u && r < 0xc000u && !force) {
++			return 0;
++		}
++		*ok = true;
++		return gs.gpu + r * 4u;
++	}
++	if (r - 0x20000u < 0x400u) {
++		/* 0x20000 + n: word n of the GPU's SMMU context bank (SCTLR 0, FSR 0x16, FAR 0x18/0x19, FSYNR0 0x1a) */
++		*ok = gmmu.cb != 0;
++		return gmmu.cb + (r - 0x20000u) * 4u;
++	}
++	if (r - 0x10000u < 0xc000u) {
++		if (gpu_gmuw == 0) {
++			gpu_gmuw = ml_io_map(0x0596a000u, 0x30000u);
++		}
++		*ok = gpu_gmuw != 0;
++		return gpu_gmuw + (r - 0x10000u) * 4u;
++	}
++	return 0;
++}
++static int
++sysctl_veuxgpureg SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	static uint32_t sel;
++	int error;
++	if (req->newptr != USER_ADDR_NULL) {
++		uint32_t r = 0;
++		error = SYSCTL_IN(req, &r, sizeof(r));
++		if (error) {
++			return error;
++		}
++		sel = r;
++	}
++	if (!gs.ready || gs.gpu == 0) {
++		return EIO;
++	}
++	bool ok;
++	vm_offset_t at = gpu_reg_at(sel, &ok);
++	if (!ok) {
++		return EINVAL;
++	}
++	uint32_t v = gpu_rd(at, 0);
++	return SYSCTL_OUT(req, &v, sizeof(v));
++}
++SYSCTL_PROC(_kern, OID_AUTO, veuxgpureg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
++    sysctl_veuxgpureg, "IU", "VEUX: read a GPU register (write its number)");
++
++/*
++ * kern.veuxgpuregw (root, and only with boot-arg veuxgpuregw=1): write one GPU register, a pair { register, value }.
++ * For trying Linux's a6xx_hw_init settings live; every write is logged. A wrong one can hang the bus (step 7c:
++ * RBBM_SECVID_TRUST_CNTL stalled the CPU) until the phone is forced off: test kernels only.
++ */
++static int
++sysctl_veuxgpuregw SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	uint32_t on = 0;
++	(void)PE_parse_boot_argn("veuxgpuregw", &on, sizeof(on));
++	if (!on) {
++		return EPERM;
++	}
++	if (req->newptr == USER_ADDR_NULL) {
++		return EINVAL;
++	}
++	uint32_t rv[2];
++	int error = SYSCTL_IN(req, rv, sizeof(rv));
++	if (error) {
++		return error;
++	}
++	if (!gs.ready || gs.gpu == 0) {
++		return EINVAL;
++	}
++	bool ok;
++	vm_offset_t at = gpu_reg_at(rv[0], &ok);
++	if (!ok) {
++		return EINVAL;
++	}
++	uint32_t before = gpu_rd(at, 0);
++	gpu_wr(at, 0, rv[1]);
++	__asm__ volatile("dsb sy" ::: "memory");
++	printf("VEUX GPU: register %#x: %#x -> wrote %#x, reads %#x\n", rv[0], before, rv[1], gpu_rd(at, 0));
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, veuxgpuregw, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED, NULL, 0,
++    sysctl_veuxgpuregw, "S", "VEUX: write a GPU register {register, value} (boot-arg veuxgpuregw=1)");
+ #endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/iokit/Kernel/arm/VeuxGPU.cpp b/iokit/Kernel/arm/VeuxGPU.cpp
+--- a/iokit/Kernel/arm/VeuxGPU.cpp
++++ b/iokit/Kernel/arm/VeuxGPU.cpp
+@@ -221,6 +221,12 @@ VeuxGPUUserClient::submit(const uint64_t *in, uint32_t n, uint64_t *seq)
+ 			return kIOReturnNotPermitted;
+ 		}
+ 	}
++	/* the program's writes out of the CPU's caches, for the GPU (k53: it read zeros); see VeuxHakiosGPU.cpp */
++	for (uint32_t b = 0; b < VEUX_GPU_MAX_BUFFERS; b++) {
++		if (fBuf[b].md != NULL) {
++			flush_dcache((vm_offset_t)fBuf[b].md->getBytesNoCopy(), (unsigned)fBuf[b].size, 0);
++		}
++	}
+ 	IOLockUnlock(fLock);
+ 	uint32_t s = veux_gpu_submit(addr, words, count);
+ 	if (s == 0) {
+@@ -304,8 +310,17 @@ VeuxGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
+ 		if (n < 2) {
+ 			return kIOReturnBadArgument;
+ 		}
+-		return veux_gpu_wait((uint32_t)in[0], (unsigned)(in[1] > 10000 ? 10000 : in[1])) ?
+-		       kIOReturnSuccess : kIOReturnTimeout;
++		if (!veux_gpu_wait((uint32_t)in[0], (unsigned)(in[1] > 10000 ? 10000 : in[1]))) {
++			return kIOReturnTimeout;
++		}
++		IOLockLock(fLock);
++		for (uint32_t b = 0; b < VEUX_GPU_MAX_BUFFERS; b++) {
++			if (fBuf[b].md != NULL) {
++				flush_dcache((vm_offset_t)fBuf[b].md->getBytesNoCopy(), (unsigned)fBuf[b].size, 0);
++			}
++		}
++		IOLockUnlock(fLock);
++		return kIOReturnSuccess;
+ 	default:
+ 		return kIOReturnUnsupported;
+ 	}
+diff --git a/iokit/Kernel/arm/VeuxHakiosGPU.cpp b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+--- a/iokit/Kernel/arm/VeuxHakiosGPU.cpp
++++ b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+@@ -101,7 +101,7 @@ struct msm_gem_madvise { uint32_t handle, madv, retained; };
+ struct msm_submitqueue { uint32_t flags, prio, id; };
+ struct drm_gem_close { uint32_t handle, pad; };
+ 
+-#define HK_VA_START     0x4000000000ull         /* veux_gpu.c GMMU_USER_VA */
++#define HK_VA_START     0x40000000ull           /* veux_gpu.c GMMU_USER_VA: below 4 GiB (A619, ADRENO_QUIRK_4GB_VA) */
+ #define HK_VA_PAGES     (262144u)               /* 1 GiB of 4 KiB pages (one level 2 table) */
+ #define HK_BUFFERS      4096u
+ #define HK_BUFFER_MAX   (64ull << 20)
+@@ -446,11 +446,18 @@ HakiosGPUUserClient::submit(struct msm_gem_submit *r)
+ 		addr[n] = b->va + c.submit_offset;
+ 		words[n++] = c.size / 4u;
+ 	}
+-	/* What the program wrote through the kernel's cacheable view is pushed out (its own view is write-combined). */
++	/*
++	 * What the program wrote is pushed out of the CPU's caches to memory, which the GPU reads without them. On k53
++	 * (11/12/2026) the GPU found zeros where veuxgputest had written its command buffer, and stopped with an opcode
++	 * error: the program's view is not reliably write-combined. Clean and invalidate, by the kernel's view (same
++	 * physical lines).
++	 */
+ 	for (uint32_t i = 0; i < nbos && ret == kIOReturnSuccess; i++) {
+ 		Buffer *b = find(bos[i].handle);
+ 		if (b == NULL) {
+ 			ret = kIOReturnBadArgument;
++		} else {
++			flush_dcache((vm_offset_t)b->md->getBytesNoCopy(), (unsigned)b->size, 0);
+ 		}
+ 	}
+ 	uint32_t fence = 0;
+@@ -520,6 +527,10 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		} else {
+ 			ret = hkWait(fence, hkUntil(&r->timeout)) ? kIOReturnSuccess : kIOReturnTimeout;
+ 		}
++		if (ret == kIOReturnSuccess) {
++			/* the CPU is about to read what the GPU wrote: drop any old copy from the caches */
++			flush_dcache((vm_offset_t)b->md->getBytesNoCopy(), (unsigned)b->size, 0);
++		}
+ 		break;
+ 	}
+ 	case kMsmGemCpuFini:
+@@ -531,6 +542,16 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	case kMsmWaitFence: {
+ 		struct msm_wait_fence *r = (struct msm_wait_fence *)req;
+ 		ret = hkWait(r->fence, hkUntil(&r->timeout)) ? kIOReturnSuccess : kIOReturnTimeout;
++		if (ret == kIOReturnSuccess) {
++			/* the buffers this submission (or an earlier one) used: the GPU's writes visible to the CPU */
++			IOLockLock(gHkLock);
++			for (uint32_t i = 0; fBuf && i < HK_BUFFERS; i++) {
++				if (fBuf[i].md != NULL && fBuf[i].fence != 0 && (int32_t)(r->fence - fBuf[i].fence) >= 0) {
++					flush_dcache((vm_offset_t)fBuf[i].md->getBytesNoCopy(), (unsigned)fBuf[i].size, 0);
++				}
++			}
++			IOLockUnlock(gHkLock);
++		}
+ 		break;
+ 	}
+ 	case kMsmGemMadvise:
