@@ -4,6 +4,19 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 11/12/2026 (night, k57): USB works; GPU programs run; Bluetooth's real cause
+
+- USB: with patch 0047 (UTMI clock as pipe clock, VBUS before endpoint 0) the PC enumerates the phone as
+  `1209:0001` (CDC-ECM), ping 192.168.7.2 answers (~1 ms), and the live console log arrives on UDP 5140
+  (`nc -ul 5140`). A normal boot from boot_b, no `fastboot boot`.
+- GPU: the kernel's test with a command buffer behind the tables passes; veuxgputest's submissions finish through
+  both services ("GPU wrote memory", "through its page tables"): patch 0045's cache cleaning was the fix. Arcturus's
+  first submission (CP_MEMCPY 0x75 of 0x10000 and 0xe848 words, then CP_WAIT_MEM_WRITES and CP_WAIT_FOR_ME) still
+  does not finish.
+- Bluetooth: the exit backtrace (0048) leads to bluetoothd's fatal-error path with the context "LeSecurityManager
+  hit a keychain problem." The log shows securityd's aks_wrap_key (AppleKeyStore selector 10) answered unsupported:
+  no keychain item can be written. Patch 0049 adds wrap and unwrap (no SEP here: no real protection).
+
 ## 11/12/2026 (night, k55 with the new root): the programs' output, at last
 
 - GPU: with the root's test programs writing to /dev/null, their lines are in the log. Arcturus opens HakiosGPU and
