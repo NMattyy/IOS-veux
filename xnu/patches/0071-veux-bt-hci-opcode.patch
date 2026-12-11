@@ -1,0 +1,32 @@
+diff --git a/bsd/dev/veux_bt.c b/bsd/dev/veux_bt.c
+--- a/bsd/dev/veux_bt.c
++++ b/bsd/dev/veux_bt.c
+@@ -652,7 +652,27 @@ bt_hci(uint16_t opcode, const uint8_t *par, uint8_t n, unsigned ms)
+ 	if (!bt_tx(cmd, 4u + n)) {
+ 		return false;
+ 	}
+-	return ms == 0 || bt_event_wait(before, ms);
++	if (ms == 0) {
++		return true;
++	}
++	if (opcode == 0xfc00) {
++		return bt_event_wait(before, ms);
++	}
++	/* the command complete (0x0e) or status (0x0f) of this opcode; skip others (k40 on the phone: the
++	 * version request took a late 4-byte command complete as its answer) */
++	for (unsigned t = 0; t < ms; t += 2) {
++		if (bt_event_wait(before, 2)) {
++			before = __atomic_load_n(&st.ev_count, __ATOMIC_ACQUIRE);
++			uint16_t op = st.ev_code == 0x0e ? (uint16_t)(st.ev[1] | st.ev[2] << 8) :
++			    st.ev_code == 0x0f ? (uint16_t)(st.ev[2] | st.ev[3] << 8) : 0;
++			if (op == opcode) {
++				return true;
++			}
++			printf("VEUX BT: while waiting for %#x: event %#x (%u bytes, opcode %#x)\n", opcode, st.ev_code,
++			    st.ev_len, op);
++		}
++	}
++	return false;
+ }
+ 
+ static bool
