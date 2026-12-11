@@ -4,6 +4,24 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 11/12/2026 (night, k61-k63): veuxsh on the phone; Arcturus's hang is CP_WAIT_FOR_IDLE
+
+- New root (VEUXSH=1): `tools/veuxsh.py` reaches the phone over USB (ps, put, run, spawn, dmesg, reboot). Programs
+  are replaced in place without rebuilding the root: the system partition is writable.
+- Bluetooth: securityd's key wraps succeed (0049); bluetoothd stays up instead of crashing every few seconds.
+- GPU: the kernel's CP_MEMCPY works at every size, physical and through the tables (0050, 0053). veuxhkcopy
+  (userland/veuxhkcopy, through HakiosGPU like Arcturus) copies 125000 words in 4 packets correctly. The same 16-word
+  copy followed by CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE, the two words Arcturus's queue ends every command buffer
+  with, never completes, while the copy itself has landed. The GPU does not go idle: RBBM_STATUS reads 0xc00001
+  (GPU_BUSY_IGN_AHB, GPU_BUSY_IGN_AHB_CP) with nothing running. 0055 lets veuxsh read and write registers live.
+- Clocks: CLOCK_MONOTONIC was 5.3 s behind mach_continuous_time (128.4 s vs 133.8 s). HakiosGPU's deadlines are of
+  mach_continuous_time (Arcturus uses it); veuxgputest and veuxhkcopy used CLOCK_MONOTONIC, so their waits ended at
+  once. Fixed in both.
+- reboot fastboot: the PMIC byte is written and reads back (0 -> 0x4), the IMEM word too, and a cold PSCI reset still
+  comes back to iOS. 0056 tries the warm reset.
+- Sensors: the ADSP's sensor framework lists only "suid": no accel, gyro, mag, prox, ambient_light, pressure,
+  sensor_temperature, not even "registry". On Android the sensors daemon gives the ADSP its registry over FastRPC.
+
 ## 11/12/2026 (night, k57): USB works; GPU programs run; Bluetooth's real cause
 
 - USB: with patch 0047 (UTMI clock as pipe clock, VBUS before endpoint 0) the PC enumerates the phone as

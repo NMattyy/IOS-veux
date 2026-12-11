@@ -1,0 +1,82 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -70,6 +70,7 @@
+ #include <pexpert/device_tree.h>
+ #include <kern/thread.h>
+ #include <kern/locks.h>
++#include <sys/sysctl.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ void veux_gpu_init(void);
+@@ -1499,4 +1500,70 @@ veux_gpu_init(void)
+ 		gpu_gx_on(gpucc);
+ 	}
+ }
++
++/*
++ * kern.veuxgpureg (root): read one GPU register live, for finding by hand what the GPU is doing (veuxsh: gpureg).
++ * Write the register's number (in 32-bit words, as Linux's a6xx.xml numbers them, below 0x10000: the 256 KiB this
++ * driver maps at 0x05900000) and read the value in the same call. Reads only, and only once the GPU is up.
++ * k63 (11/12/2026): CP_WAIT_FOR_IDLE never ends, RBBM_STATUS 0xc00001 (GPU_BUSY_IGN_AHB) with nothing running.
++ */
++static int
++sysctl_veuxgpureg SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	static uint32_t sel;
++	int error;
++	if (req->newptr != USER_ADDR_NULL) {
++		uint32_t r = 0;
++		error = SYSCTL_IN(req, &r, sizeof(r));
++		if (error) {
++			return error;
++		}
++		if (r >= 0x10000u) {
++			return EINVAL;
++		}
++		sel = r;
++	}
++	if (!gs.ready || gs.gpu == 0) {
++		return EIO;
++	}
++	uint32_t v = gpu_rd(gs.gpu, sel * 4u);
++	return SYSCTL_OUT(req, &v, sizeof(v));
++}
++SYSCTL_PROC(_kern, OID_AUTO, veuxgpureg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
++    sysctl_veuxgpureg, "IU", "VEUX: read a GPU register (write its number)");
++
++/*
++ * kern.veuxgpuregw (root, and only with boot-arg veuxgpuregw=1): write one GPU register, a pair { register, value }.
++ * For trying Linux's a6xx_hw_init settings live; every write is logged. A wrong one can hang the bus (step 7c:
++ * RBBM_SECVID_TRUST_CNTL stalled the CPU) until the phone is forced off: test kernels only.
++ */
++static int
++sysctl_veuxgpuregw SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	uint32_t on = 0;
++	(void)PE_parse_boot_argn("veuxgpuregw", &on, sizeof(on));
++	if (!on) {
++		return EPERM;
++	}
++	if (req->newptr == USER_ADDR_NULL) {
++		return EINVAL;
++	}
++	uint32_t rv[2];
++	int error = SYSCTL_IN(req, rv, sizeof(rv));
++	if (error) {
++		return error;
++	}
++	if (rv[0] >= 0x10000u || !gs.ready || gs.gpu == 0) {
++		return EINVAL;
++	}
++	uint32_t before = gpu_rd(gs.gpu, rv[0] * 4u);
++	gpu_wr(gs.gpu, rv[0] * 4u, rv[1]);
++	__asm__ volatile("dsb sy" ::: "memory");
++	printf("VEUX GPU: register %#x: %#x -> wrote %#x, reads %#x\n", rv[0], before, rv[1], gpu_rd(gs.gpu, rv[0] * 4u));
++	return 0;
++}
++SYSCTL_PROC(_kern, OID_AUTO, veuxgpuregw, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED, NULL, 0,
++    sysctl_veuxgpuregw, "S", "VEUX: write a GPU register {register, value} (boot-arg veuxgpuregw=1)");
+ #endif /* ARM64_BOARD_CONFIG_VEUX */

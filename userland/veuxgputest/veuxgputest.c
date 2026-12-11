@@ -14,6 +14,19 @@
 #include <unistd.h>
 #include <time.h>
 #include <IOKit/IOKitLib.h>
+#include <mach/mach_time.h>
+
+/*
+ * The deadlines HakiosGPU takes are of mach_continuous_time, as Arcturus gives them. Not CLOCK_MONOTONIC: on k63
+ * (11/12/2026) that was 5.3 s behind (wall time less boot time), so a 3 s deadline was already past for the kernel.
+ */
+static uint64_t
+cont_ns(void)
+{
+	mach_timebase_info_data_t tb;
+	mach_timebase_info(&tb);
+	return mach_continuous_time() * tb.numer / tb.denom;
+}
 
 static uint32_t
 pkt7(uint32_t op, uint32_t cnt)
@@ -104,7 +117,7 @@ hk_test(void)
 		return 1;
 	}
 	struct msm_wait_fence wf = {sub.fence, 0, {0, 0}, 0};
-	uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 1000000000ull;	/* mach_continuous_time's clock */
+	uint64_t now = cont_ns() + 1000000000ull;
 	wf.timeout.seconds = (int64_t)(now / 1000000000ull);
 	wf.timeout.nanoseconds = (int64_t)(now % 1000000000ull);
 	kr = hk(c, 0x47, &wf, sizeof(wf));

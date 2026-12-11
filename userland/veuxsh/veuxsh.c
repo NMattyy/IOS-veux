@@ -13,11 +13,14 @@
  *     ps                       every process: pid, parent, uid, name
  *     kill PID [SIGNAL]        (SIGTERM by default)
  *     run PROGRAM [ARGS...]    posix_spawn it, its output and exit status back (30 s at most, then SIGKILL)
+ *     spawn PROGRAM [ARGS...]  start it and return at once: its pid, its output in /private/var/veux/spawn-PID.log
  *     sysctl NAME              a string or integer sysctl
  *     ioprop PATH KEY          an IORegistry property, as XML (PATH like IODeviceTree:/product, IOService:/...)
  *     put PATH [MODE]          write a file: the bytes after the command line, up to the end of the connection
  *                              (octal MODE, 0644 by default; written beside it, then renamed), e.g.
  *                              { echo 'put /private/var/veux/t 755'; cat t; } | nc -N 192.168.7.2 5142
+ *     gpureg REG [COUNT]       GPU registers, read live (kernel sysctl kern.veuxgpureg; REG in words, hex or decimal)
+ *     gpuregw REG VALUE        write one (kern.veuxgpuregw, only with boot-arg veuxgpuregw=1; logged by the kernel)
  *     dmesg                    the kernel's message buffer (what the console log keeps, from boot)
  *     rm PATH                  remove a file
  *     mkdir PATH
@@ -235,6 +238,29 @@ cmd_run(int fd, char **argv)
 }
 
 static void
+cmd_spawn(int fd, char **argv)
+{
+	mkdir("/private/var/veux", 0755);
+	char tmp[] = "/private/var/veux/spawn-new.log";
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+	posix_spawn_file_actions_addopen(&fa, 1, tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	posix_spawn_file_actions_adddup2(&fa, 1, 2);
+	pid_t pid;
+	int err = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
+	posix_spawn_file_actions_destroy(&fa);
+	if (err != 0) {
+		say(fd, "spawn: %s: %s\n", argv[0], strerror(err));
+		return;
+	}
+	char log[64];
+	snprintf(log, sizeof(log), "/private/var/veux/spawn-%d.log", pid);
+	rename(tmp, log);
+	say(fd, "spawn: pid %d, output in %s\n", pid, log);
+}
+
+static void
 cmd_sysctl(int fd, const char *name)
 {
 	char buf[4096];
@@ -348,6 +374,32 @@ cmd_dmesg(int fd)
 }
 
 static void
+cmd_gpureg(int fd, const char *reg, const char *count)
+{
+	uint32_t r = (uint32_t)strtoul(reg, NULL, 0), n = count ? (uint32_t)strtoul(count, NULL, 0) : 1;
+	for (uint32_t i = 0; i < n && i < 256; i++) {
+		uint32_t sel = r + i, v = 0;
+		size_t len = sizeof(v);
+		if (sysctlbyname("kern.veuxgpureg", &v, &len, &sel, sizeof(sel)) != 0) {
+			say(fd, "gpureg %#x: %s\n", sel, strerror(errno));
+			return;
+		}
+		say(fd, "%#06x = %#010x\n", sel, v);
+	}
+}
+
+static void
+cmd_gpuregw(int fd, const char *reg, const char *value)
+{
+	uint32_t rv[2] = {(uint32_t)strtoul(reg, NULL, 0), (uint32_t)strtoul(value, NULL, 0)};
+	if (sysctlbyname("kern.veuxgpuregw", NULL, NULL, rv, sizeof(rv)) != 0) {
+		say(fd, "gpuregw: %s\n", strerror(errno));
+		return;
+	}
+	cmd_gpureg(fd, reg, NULL);
+}
+
+static void
 cmd_reboot(int fd, const char *mode)
 {
 	int m = 0;
@@ -405,10 +457,14 @@ serve(int fd)
 	}
 	argv[argc] = NULL;
 	if (argc == 0 || strcmp(argv[0], "help") == 0) {
-		say(fd, "ls PATH | cat PATH | stat PATH | ps | kill PID [SIG] | run PROGRAM [ARGS] | sysctl NAME | "
-		    "ioprop PATH KEY | dmesg | put PATH [MODE] | rm PATH | mkdir PATH | reboot [fastboot|recovery]\n");
+		say(fd, "ls PATH | cat PATH | stat PATH | ps | kill PID [SIG] | run PROGRAM [ARGS] | spawn PROGRAM [ARGS] | sysctl NAME | "
+		    "ioprop PATH KEY | gpureg REG [N] | gpuregw REG VAL | dmesg | put PATH [MODE] | rm PATH | mkdir PATH | reboot [fastboot|recovery]\n");
 	} else if (strcmp(argv[0], "put") == 0 && (argc == 2 || argc == 3)) {
 		cmd_put(fd, argv[1], argc == 3 ? argv[2] : NULL, rest, rest_len);
+	} else if (strcmp(argv[0], "gpureg") == 0 && (argc == 2 || argc == 3)) {
+		cmd_gpureg(fd, argv[1], argc == 3 ? argv[2] : NULL);
+	} else if (strcmp(argv[0], "gpuregw") == 0 && argc == 3) {
+		cmd_gpuregw(fd, argv[1], argv[2]);
 	} else if (strcmp(argv[0], "dmesg") == 0) {
 		cmd_dmesg(fd);
 	} else if (strcmp(argv[0], "rm") == 0 && argc == 2) {
@@ -434,6 +490,8 @@ serve(int fd)
 		}
 	} else if (strcmp(argv[0], "run") == 0 && argc >= 2) {
 		cmd_run(fd, argv + 1);
+	} else if (strcmp(argv[0], "spawn") == 0 && argc >= 2) {
+		cmd_spawn(fd, argv + 1);
 	} else if (strcmp(argv[0], "sysctl") == 0 && argc == 2) {
 		cmd_sysctl(fd, argv[1]);
 	} else if (strcmp(argv[0], "ioprop") == 0 && argc == 3) {
@@ -476,6 +534,9 @@ main(void)
 	printf("veuxsh: listening on 192.168.7.2:%d\n", PORT);
 	for (;;) {
 		int c = accept(s, NULL, NULL);
+		/* children from spawn that have ended (run waits for its own inside serve) */
+		while (waitpid(-1, NULL, WNOHANG) > 0) {
+		}
 		if (c < 0) {
 			continue;
 		}
