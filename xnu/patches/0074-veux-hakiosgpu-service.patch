@@ -1,0 +1,643 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -327,7 +327,7 @@ static void gpu_cp_dump(vm_offset_t gpu, const char *when);
+  * TLBSTATUS 0x7f4. A first test (after the ring's) writes through a 4 KiB page mapped only there.
+  */
+ #define GMMU_USER_VA	0x4000000000ull
+-#define GMMU_L3_MAX	64			/* 64 level 3 tables: 128 MiB of 4 KiB pages for now */
++#define GMMU_L3_MAX	512			/* up to 512 level 3 tables (made on demand): 1 GiB of 4 KiB pages */
+ static struct {
+ 	bool on;
+ 	uint64_t *l1, *l2, *l3[GMMU_L3_MAX];
+@@ -405,6 +405,13 @@ gpu_mmu_enable(vm_offset_t cb)
+ 	return true;
+ }
+ 
++bool veux_gpu_mmu_on(void);
++bool
++veux_gpu_mmu_on(void)
++{
++	return gmmu.on;
++}
++
+ bool veux_gpu_map(uint64_t va, uint64_t pa, uint64_t size, bool read_only);
+ uint32_t veux_gpu_submit(const uint64_t *addr, const uint32_t *words, uint32_t count);
+ bool veux_gpu_wait(uint32_t seq, unsigned ms);
+diff --git a/iokit/Kernel/arm/VeuxHakiosGPU.cpp b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+@@ -0,0 +1,586 @@
++/*
++ * HakiosGPU on veux: the Adreno 619 for programs, with the interface of Linux's msm DRM driver the
++ * way HakiOS's kernel offers it (oosexgang/hakios-xnu-kernel, drivers/iokit/BoardGPU.cpp), so that
++ * the programs written for it -- HakiOS's Arcturus Metal engine (graphics/arcturus, its
++ * iokit_transport.cpp) and Mesa freedreno through HakiOS's darwin-drm -- find the same service:
++ * IOServiceMatching("HakiosGPU"), IOServiceOpen type 0, every request one
++ * IOConnectCallStructMethod whose selector is the request's msm/DRM number and whose structure
++ * goes in and comes back, and a buffer's memory the client memory of the type that is its handle.
++ * Written here anew on veux_gpu.c, smaller than BoardGPU.cpp: the numbers and structures are
++ * Linux's include/uapi/drm/msm_drm.h and drm.h, the same both sides.
++ *
++ * What there is: parameters; buffers (any size up to 64 MiB, made of scattered 4 KiB pages,
++ * entered page by page into the GPU's SMMU context from GPU address 0x40_0000_0000, veux_gpu_map,
++ * 1 GiB in all); their GPU address; waiting for and finishing CPU access; submission of command
++ * buffers (types CMD_BUF and CTX_RESTORE_BUF, no relocations); waiting for a submission; closing.
++ * Started when veux_gpu.c has the ring ready and translation on (veuxgpummu=1).
++ *
++ * Not here yet: IOSurface memory as a buffer (BoardGPU.cpp's surfaceBuffer: next, on VeuxSurface),
++ * userptr and host buffers, interrupts (waiting is polling), a GPU hang reset, per-client address
++ * spaces (all clients' buffers are in one). And drawing itself: the fence is a CP_MEM_WRITE after
++ * the command buffer (veux_gpu.c), not yet a cache-flush event, so 3D work is not yet waited for
++ * correctly.
++ */
++#include <pexpert/arm64/board_config.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <libkern/c++/OSNumber.h>
++#include <mach/mach_time.h>
++#include <kern/clock.h>
++#include <sys/errno.h>
++
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++
++extern "C" {
++bool veux_gpu_ready(void);
++bool veux_gpu_mmu_on(void);
++bool veux_gpu_map(uint64_t va, uint64_t pa, uint64_t size, bool read_only);
++bool veux_gpu_unmap(uint64_t va, uint64_t size);
++uint32_t veux_gpu_submit(const uint64_t *addr, const uint32_t *words, uint32_t count);
++bool veux_gpu_done(uint32_t seq);
++bool veux_gpu_wait(uint32_t seq, unsigned ms);
++void flush_dcache(vm_offset_t addr, unsigned count, int phys);
++int copyin(const user_addr_t uaddr, void *kaddr, size_t len);
++}
++
++/* drm.h / msm_drm.h request numbers (the selectors) */
++enum {
++	kDrmGemClose            = 0x09,
++	kMsmGetParam            = 0x40,
++	kMsmSetParam            = 0x41,
++	kMsmGemNew              = 0x42,
++	kMsmGemInfo             = 0x43,
++	kMsmGemCpuPrep          = 0x44,
++	kMsmGemCpuFini          = 0x45,
++	kMsmGemSubmit           = 0x46,
++	kMsmWaitFence           = 0x47,
++	kMsmGemMadvise          = 0x48,
++	kMsmSubmitQueueNew      = 0x4a,
++	kMsmSubmitQueueClose    = 0x4b,
++	kMsmSubmitQueueQuery    = 0x4c,
++};
++
++enum {
++	MSM_PARAM_GPU_ID = 0x01, MSM_PARAM_GMEM_SIZE = 0x02, MSM_PARAM_CHIP_ID = 0x03, MSM_PARAM_MAX_FREQ = 0x04,
++	MSM_PARAM_TIMESTAMP = 0x05, MSM_PARAM_GMEM_BASE = 0x06, MSM_PARAM_PRIORITIES = 0x07, MSM_PARAM_PP_PGTABLE = 0x08,
++	MSM_PARAM_FAULTS = 0x09, MSM_PARAM_SUSPENDS = 0x0a, MSM_PARAM_VA_START = 0x0e, MSM_PARAM_VA_SIZE = 0x0f,
++	MSM_PARAM_HIGHEST_BANK_BIT = 0x10, MSM_PARAM_UBWC_SWIZZLE = 0x12, MSM_PARAM_MACROTILE_MODE = 0x13,
++};
++
++#define MSM_INFO_GET_OFFSET     0
++#define MSM_INFO_GET_IOVA       1
++#define MSM_INFO_SET_NAME       2
++#define MSM_INFO_SET_IOVA       4
++#define MSM_INFO_GET_FLAGS      5
++#define MSM_BO_GPU_READONLY     0x00000002
++#define MSM_PREP_NOSYNC         0x04
++#define MSM_SUBMIT_CMD_BUF      1
++#define MSM_SUBMIT_IB_TARGET_BUF 2
++#define MSM_SUBMIT_CTX_RESTORE_BUF 3
++#define MSM_SUBMIT_FENCE_FD_OUT 0x20000000
++
++struct msm_timespec { int64_t seconds, nanoseconds; };
++struct msm_param { uint32_t pipe, param; uint64_t value; uint32_t len, pad; };
++struct msm_gem_new { uint64_t size; uint32_t flags, handle; };
++struct msm_gem_info { uint32_t handle, info; uint64_t value; uint32_t len, pad; };
++struct msm_gem_cpu_prep { uint32_t handle, op; struct msm_timespec timeout; };
++struct msm_gem_cpu_fini { uint32_t handle; };
++struct msm_gem_submit_cmd { uint32_t type, submit_idx, submit_offset, size, pad, nr_relocs; uint64_t relocs; };
++struct msm_gem_submit_bo { uint32_t flags, handle; uint64_t presumed; };
++struct msm_gem_submit {
++	uint32_t flags, fence, nr_bos, nr_cmds;
++	uint64_t bos, cmds;
++	int32_t fence_fd;
++	uint32_t queueid;
++	uint64_t in_syncobjs, out_syncobjs;
++	uint32_t nr_in_syncobjs, nr_out_syncobjs, syncobj_stride, pad;
++};
++struct msm_wait_fence { uint32_t fence, flags; struct msm_timespec timeout; uint32_t queueid; };
++struct msm_gem_madvise { uint32_t handle, madv, retained; };
++struct msm_submitqueue { uint32_t flags, prio, id; };
++struct drm_gem_close { uint32_t handle, pad; };
++
++#define HK_VA_START     0x4000000000ull         /* veux_gpu.c GMMU_USER_VA */
++#define HK_VA_PAGES     (262144u)               /* 1 GiB of 4 KiB pages (one level 2 table) */
++#define HK_BUFFERS      4096u
++#define HK_BUFFER_MAX   (64ull << 20)
++#define HK_CMDS         64u
++#define HK_BOS          4096u
++#define HK_PATIENCE_MS  5000u
++
++/* The GPU's address space for buffers: one bit a page, first fit (under gHkLock). */
++static IOLock *gHkLock;
++static uint64_t *gHkVaBits;
++static uint32_t gHkVaHint;
++
++static uint64_t
++hkVaAlloc(uint64_t size)
++{
++	uint32_t n = (uint32_t)(size >> 12), run = 0;
++	for (uint32_t k = 0; k < HK_VA_PAGES; k++) {
++		uint32_t p = (gHkVaHint + k) % HK_VA_PAGES;
++		if (p == 0) {
++			run = 0;
++		}
++		if (gHkVaBits[p >> 6] & (1ull << (p & 63))) {
++			run = 0;
++			continue;
++		}
++		if (++run == n) {
++			uint32_t first = p + 1 - n;
++			for (uint32_t q = first; q <= p; q++) {
++				gHkVaBits[q >> 6] |= 1ull << (q & 63);
++			}
++			gHkVaHint = (p + 1) % HK_VA_PAGES;
++			return HK_VA_START + ((uint64_t)first << 12);
++		}
++	}
++	return 0;
++}
++
++static void
++hkVaFree(uint64_t va, uint64_t size)
++{
++	uint32_t first = (uint32_t)((va - HK_VA_START) >> 12), n = (uint32_t)(size >> 12);
++	for (uint32_t q = first; q < first + n && q < HK_VA_PAGES; q++) {
++		gHkVaBits[q >> 6] &= ~(1ull << (q & 63));
++	}
++}
++
++static bool
++hkWait(uint32_t fence, uint64_t ms)
++{
++	if (fence == 0 || veux_gpu_done(fence)) {
++		return true;
++	}
++	return ms != 0 && veux_gpu_wait(fence, (unsigned)(ms > HK_PATIENCE_MS ? HK_PATIENCE_MS : ms));
++}
++
++/* How long from now an msm time (mach_continuous_time's clock, as darwin-drm and Arcturus give it) is, in ms. */
++static uint64_t
++hkUntil(const struct msm_timespec *when)
++{
++	uint64_t now;
++	absolutetime_to_nanoseconds(mach_continuous_time(), &now);
++	if (when->seconds < 0 || when->seconds > (int64_t)(UINT64_MAX / NSEC_PER_SEC) - 1) {
++		return when->seconds > 0 ? HK_PATIENCE_MS : 0;
++	}
++	uint64_t end = (uint64_t)when->seconds * NSEC_PER_SEC + (uint64_t)when->nanoseconds;
++	if (end <= now) {
++		return 0;
++	}
++	uint64_t ms = (end - now) / NSEC_PER_MSEC;
++	return ms > HK_PATIENCE_MS ? HK_PATIENCE_MS : ms;
++}
++
++/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
++
++class HakiosGPU : public IOService {
++	OSDeclareDefaultStructors(HakiosGPU);
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(HakiosGPU, IOService);
++
++bool
++HakiosGPU::start(IOService *provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	if (gHkLock == NULL) {
++		gHkLock = IOLockAlloc();
++		gHkVaBits = IONewZero(uint64_t, HK_VA_PAGES / 64);
++	}
++	if (gHkLock == NULL || gHkVaBits == NULL) {
++		return false;
++	}
++	setProperty("IOUserClientClass", "HakiosGPUUserClient");
++	setProperty("GPU", "Adreno 619");
++	registerService();
++	IOLog("VEUX HKGPU: service up (GPU %s, translation %s)\n", veux_gpu_ready() ? "ready" : "not ready yet",
++	    veux_gpu_mmu_on() ? "on" : "off");
++	return true;
++}
++
++class HakiosGPUUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(HakiosGPUUserClient);
++	struct Buffer {
++		IOBufferMemoryDescriptor *md;
++		uint64_t va, size;
++		uint32_t flags, fence;
++	};
++	Buffer *fBuf;
++	uint32_t fLastFence, fNextQueue, fCount;
++	bool fClosed;
++
++	Buffer *find(uint32_t handle);
++	void drop(Buffer *b);
++	IOReturn gemNew(struct msm_gem_new *r);
++	IOReturn gemInfo(struct msm_gem_info *r);
++	IOReturn submit(struct msm_gem_submit *r);
++	IOReturn getParam(struct msm_param *r);
++public:
++	bool initWithTask(task_t owningTask, void *securityID, UInt32 type) APPLE_KEXT_OVERRIDE;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(HakiosGPUUserClient, IOUserClient);
++
++bool
++HakiosGPUUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
++{
++	if (!IOUserClient::initWithTask(owningTask, securityID, type)) {
++		return false;
++	}
++	fBuf = IONewZero(Buffer, HK_BUFFERS);
++	return fBuf != NULL && gHkLock != NULL;
++}
++
++HakiosGPUUserClient::Buffer *
++HakiosGPUUserClient::find(uint32_t handle)
++{
++	if (handle == 0 || handle > HK_BUFFERS || fBuf[handle - 1].md == NULL) {
++		return NULL;
++	}
++	return &fBuf[handle - 1];
++}
++
++/* With gHkLock held: the GPU done with it (or given up on), out of the tables, the memory let go. */
++void
++HakiosGPUUserClient::drop(Buffer *b)
++{
++	if (b->fence && !veux_gpu_done(b->fence)) {
++		IOLockUnlock(gHkLock);
++		(void)veux_gpu_wait(b->fence, 2000);
++		IOLockLock(gHkLock);
++	}
++	(void)veux_gpu_unmap(b->va, b->size);
++	hkVaFree(b->va, b->size);
++	OSSafeReleaseNULL(b->md);
++	b->va = b->size = 0;
++	b->fence = b->flags = 0;
++	fCount--;
++}
++
++IOReturn
++HakiosGPUUserClient::clientClose(void)
++{
++	IOLockLock(gHkLock);
++	fClosed = true;
++	for (uint32_t i = 0; fBuf && i < HK_BUFFERS; i++) {
++		if (fBuf[i].md) {
++			drop(&fBuf[i]);
++		}
++	}
++	IOLockUnlock(gHkLock);
++	terminate();
++	return kIOReturnSuccess;
++}
++
++void
++HakiosGPUUserClient::free(void)
++{
++	if (fBuf) {
++		IOLockLock(gHkLock);
++		for (uint32_t i = 0; i < HK_BUFFERS; i++) {
++			if (fBuf[i].md) {
++				drop(&fBuf[i]);
++			}
++		}
++		IOLockUnlock(gHkLock);
++		IODelete(fBuf, Buffer, HK_BUFFERS);
++	}
++	IOUserClient::free();
++}
++
++IOReturn
++HakiosGPUUserClient::getParam(struct msm_param *r)
++{
++	uint64_t v;
++	switch (r->param) {
++	case MSM_PARAM_GPU_ID:          v = 619; break;
++	case MSM_PARAM_GMEM_SIZE:       v = 512u << 10; break;
++	case MSM_PARAM_CHIP_ID:         v = 0x06010900u; break;
++	case MSM_PARAM_MAX_FREQ:        v = 266000000u; break;
++	case MSM_PARAM_TIMESTAMP:       v = mach_absolute_time(); break;
++	case MSM_PARAM_GMEM_BASE:       v = 0x100000u; break;
++	case MSM_PARAM_PRIORITIES:      v = 1; break;
++	case MSM_PARAM_PP_PGTABLE:      v = 0; break;
++	case MSM_PARAM_FAULTS:          v = 0; break;
++	case MSM_PARAM_SUSPENDS:        v = 0; break;
++	case MSM_PARAM_VA_START:        v = HK_VA_START; break;
++	case MSM_PARAM_VA_SIZE:         v = (uint64_t)HK_VA_PAGES << 12; break;
++	case MSM_PARAM_HIGHEST_BANK_BIT: v = 14; break;
++	case MSM_PARAM_UBWC_SWIZZLE:    v = 0x6; break;
++	case MSM_PARAM_MACROTILE_MODE:  v = 0; break;
++	default:                        return kIOReturnUnsupported;
++	}
++	r->value = v;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++HakiosGPUUserClient::gemNew(struct msm_gem_new *r)
++{
++	if (r->size == 0 || r->size > HK_BUFFER_MAX) {
++		return kIOReturnBadArgument;
++	}
++	uint64_t size = (r->size + 0xfffu) & ~0xfffull;
++	IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
++	    kIODirectionInOut | kIOMemoryKernelUserShared, size, 0x1000);
++	if (md == NULL) {
++		return kIOReturnNoMemory;
++	}
++	bzero(md->getBytesNoCopy(), size);
++	flush_dcache((vm_offset_t)md->getBytesNoCopy(), (unsigned)size, 0);
++	IOLockLock(gHkLock);
++	uint32_t slot = HK_BUFFERS;
++	for (uint32_t i = 0; i < HK_BUFFERS && !fClosed; i++) {
++		if (fBuf[i].md == NULL) {
++			slot = i;
++			break;
++		}
++	}
++	uint64_t va = slot < HK_BUFFERS ? hkVaAlloc(size) : 0;
++	bool ok = va != 0;
++	for (uint64_t off = 0; ok && off < size;) {
++		IOByteCount len = 0;
++		addr64_t pa = md->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
++		if (pa == 0 || len == 0) {
++			ok = false;
++			break;
++		}
++		if (len > size - off) {
++			len = size - off;
++		}
++		ok = veux_gpu_map(va + off, pa, len, (r->flags & MSM_BO_GPU_READONLY) != 0);
++		off += len;
++	}
++	if (!ok) {
++		if (va) {
++			(void)veux_gpu_unmap(va, size);
++			hkVaFree(va, size);
++		}
++		IOLockUnlock(gHkLock);
++		md->release();
++		return slot < HK_BUFFERS ? kIOReturnNoResources : kIOReturnNoSpace;
++	}
++	fBuf[slot].md = md;
++	fBuf[slot].va = va;
++	fBuf[slot].size = size;
++	fBuf[slot].flags = r->flags;
++	fBuf[slot].fence = 0;
++	fCount++;
++	IOLockUnlock(gHkLock);
++	r->handle = slot + 1;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++HakiosGPUUserClient::gemInfo(struct msm_gem_info *r)
++{
++	IOLockLock(gHkLock);
++	Buffer *b = find(r->handle);
++	IOReturn ret = kIOReturnSuccess;
++	if (b == NULL) {
++		ret = kIOReturnNotFound;
++	} else if (r->info == MSM_INFO_GET_IOVA) {
++		r->value = b->va;
++	} else if (r->info == MSM_INFO_GET_OFFSET) {
++		r->value = (uint64_t)r->handle << 12;   /* (the map is by handle: IOConnectMapMemory64 type = handle) */
++	} else if (r->info == MSM_INFO_GET_FLAGS) {
++		r->value = b->flags;
++	} else if (r->info == MSM_INFO_SET_NAME) {
++		/* accepted, not kept */
++	} else {
++		ret = kIOReturnUnsupported;     /* MSM_INFO_SET_IOVA: the kernel places buffers here */
++	}
++	IOLockUnlock(gHkLock);
++	return ret;
++}
++
++IOReturn
++HakiosGPUUserClient::submit(struct msm_gem_submit *r)
++{
++	if (r->nr_cmds == 0 || r->nr_cmds > HK_CMDS || r->nr_bos > HK_BOS) {
++		return kIOReturnBadArgument;
++	}
++	struct msm_gem_submit_cmd cmds[HK_CMDS];
++	if (copyin((user_addr_t)r->cmds, cmds, r->nr_cmds * sizeof(cmds[0]))) {
++		return kIOReturnBadArgument;
++	}
++	uint32_t nbos = r->nr_bos;
++	struct msm_gem_submit_bo *bos = nbos ? IONew(struct msm_gem_submit_bo, nbos) : NULL;
++	if (nbos && (bos == NULL || copyin((user_addr_t)r->bos, bos, nbos * sizeof(bos[0])))) {
++		if (bos) {
++			IODelete(bos, struct msm_gem_submit_bo, nbos);
++		}
++		return kIOReturnBadArgument;
++	}
++	uint64_t addr[HK_CMDS];
++	uint32_t words[HK_CMDS], n = 0;
++	IOReturn ret = kIOReturnSuccess;
++	IOLockLock(gHkLock);
++	for (uint32_t i = 0; i < r->nr_cmds && ret == kIOReturnSuccess; i++) {
++		const struct msm_gem_submit_cmd &c = cmds[i];
++		if (c.type == MSM_SUBMIT_IB_TARGET_BUF) {
++			continue;               /* reached from another command buffer, not from the ring */
++		}
++		if ((c.type != MSM_SUBMIT_CMD_BUF && c.type != MSM_SUBMIT_CTX_RESTORE_BUF) || c.nr_relocs != 0 ||
++		    c.submit_idx >= nbos || (c.size & 3u) || c.size == 0 || (c.submit_offset & 3u)) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		Buffer *b = find(bos[c.submit_idx].handle);
++		if (b == NULL || (uint64_t)c.submit_offset + c.size > b->size) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		addr[n] = b->va + c.submit_offset;
++		words[n++] = c.size / 4u;
++	}
++	/* What the program wrote through the kernel's cacheable view is pushed out (its own view is write-combined). */
++	for (uint32_t i = 0; i < nbos && ret == kIOReturnSuccess; i++) {
++		Buffer *b = find(bos[i].handle);
++		if (b == NULL) {
++			ret = kIOReturnBadArgument;
++		}
++	}
++	uint32_t fence = 0;
++	if (ret == kIOReturnSuccess && n) {
++		__asm__ volatile("dsb sy" ::: "memory");
++		fence = veux_gpu_submit(addr, words, n);
++		if (fence == 0) {
++			ret = kIOReturnBusy;
++		}
++	}
++	if (fence) {
++		for (uint32_t i = 0; i < nbos; i++) {
++			find(bos[i].handle)->fence = fence;
++		}
++		fLastFence = fence;
++		r->fence = fence;
++		if (r->flags & MSM_SUBMIT_FENCE_FD_OUT) {
++			r->fence_fd = -1;       /* fences as file descriptors: not here */
++		}
++	}
++	IOLockUnlock(gHkLock);
++	if (bos) {
++		IODelete(bos, struct msm_gem_submit_bo, nbos);
++	}
++	return ret;
++}
++
++IOReturn
++HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
++{
++	(void)dispatch; (void)target; (void)reference;
++	if (!veux_gpu_ready() || !veux_gpu_mmu_on()) {
++		return kIOReturnNotReady;
++	}
++	uint8_t req[sizeof(struct msm_gem_submit)];
++	uint32_t in = args->structureInputSize;
++	if (in > sizeof(req) || args->structureInput == NULL) {
++		return kIOReturnBadArgument;
++	}
++	bzero(req, sizeof(req));
++	memcpy(req, args->structureInput, in);
++	IOReturn ret;
++	switch (selector) {
++	case kMsmGetParam:
++		ret = in >= sizeof(struct msm_param) ? getParam((struct msm_param *)req) : kIOReturnBadArgument;
++		break;
++	case kMsmSetParam:
++		ret = kIOReturnUnsupported;
++		break;
++	case kMsmGemNew:
++		ret = in >= sizeof(struct msm_gem_new) ? gemNew((struct msm_gem_new *)req) : kIOReturnBadArgument;
++		break;
++	case kMsmGemInfo:
++		ret = in >= sizeof(struct msm_gem_info) ? gemInfo((struct msm_gem_info *)req) : kIOReturnBadArgument;
++		break;
++	case kMsmGemCpuPrep: {
++		struct msm_gem_cpu_prep *r = (struct msm_gem_cpu_prep *)req;
++		IOLockLock(gHkLock);
++		Buffer *b = find(r->handle);
++		uint32_t fence = b ? b->fence : 0;
++		IOLockUnlock(gHkLock);
++		if (b == NULL) {
++			ret = kIOReturnNotFound;
++		} else if (r->op & MSM_PREP_NOSYNC) {
++			ret = veux_gpu_done(fence) || fence == 0 ? kIOReturnSuccess : kIOReturnBusy;
++		} else {
++			ret = hkWait(fence, hkUntil(&r->timeout)) ? kIOReturnSuccess : kIOReturnTimeout;
++		}
++		break;
++	}
++	case kMsmGemCpuFini:
++		ret = kIOReturnSuccess;
++		break;
++	case kMsmGemSubmit:
++		ret = in >= offsetof(struct msm_gem_submit, queueid) ? submit((struct msm_gem_submit *)req) : kIOReturnBadArgument;
++		break;
++	case kMsmWaitFence: {
++		struct msm_wait_fence *r = (struct msm_wait_fence *)req;
++		ret = hkWait(r->fence, hkUntil(&r->timeout)) ? kIOReturnSuccess : kIOReturnTimeout;
++		break;
++	}
++	case kMsmGemMadvise:
++		((struct msm_gem_madvise *)req)->retained = 1;
++		ret = kIOReturnSuccess;
++		break;
++	case kMsmSubmitQueueNew:
++		((struct msm_submitqueue *)req)->id = ++fNextQueue;
++		ret = kIOReturnSuccess;
++		break;
++	case kMsmSubmitQueueClose:
++		ret = kIOReturnSuccess;
++		break;
++	case kDrmGemClose: {
++		IOLockLock(gHkLock);
++		Buffer *b = find(((struct drm_gem_close *)req)->handle);
++		if (b) {
++			drop(b);
++		}
++		IOLockUnlock(gHkLock);
++		ret = b ? kIOReturnSuccess : kIOReturnNotFound;
++		break;
++	}
++	default:
++		ret = kIOReturnUnsupported;
++		break;
++	}
++	if (ret == kIOReturnSuccess && args->structureOutput != NULL) {
++		uint32_t out = args->structureOutputSize < in ? args->structureOutputSize : in;
++		memcpy(args->structureOutput, req, out);
++		args->structureOutputSize = out;
++	}
++	return ret;
++}
++
++IOReturn
++HakiosGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	IOLockLock(gHkLock);
++	Buffer *b = find(type);
++	if (b == NULL) {
++		IOLockUnlock(gHkLock);
++		return kIOReturnBadArgument;
++	}
++	b->md->retain();
++	*memory = b->md;
++	IOLockUnlock(gHkLock);
++	*options |= kIOMapWriteCombineCache;
++	return kIOReturnSuccess;
++}
++
++#endif /* ARM64_BOARD_CONFIG_VEUX */
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -87,6 +87,11 @@ const char * gIOKernelConfigTables =
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = VeuxGPU;"
+     "   },"
++    "   {"
++    "     'IOClass'         = HakiosGPU;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = HakiosGPU;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -17,6 +17,7 @@ iokit/Kernel/arm/VeuxSurface.cpp                                optional iokitcp
+ iokit/Kernel/arm/VeuxFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/VeuxBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/VeuxGPU.cpp                                    optional iokitcpp
++iokit/Kernel/arm/VeuxHakiosGPU.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/VeuxHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp

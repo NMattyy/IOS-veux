@@ -3,12 +3,16 @@
  * Opens the service, reads the GPU's parameters, makes a 16 KiB buffer, writes into it a
  * command buffer of one CP_MEM_WRITE (a known word to +0x800 of the same buffer), submits it,
  * waits for it and reads the word back. Prints each step; exit code 0 when the GPU wrote it.
+ * Then the same through HakiosGPU (iokit/Kernel/arm/VeuxHakiosGPU.cpp), the msm DRM interface of
+ * HakiOS's kernel that its Arcturus engine and Mesa's darwin-drm use: struct calls whose selector
+ * is the msm request number, a buffer in the GPU's page tables (GET_IOVA), submit and wait fence.
  * tools/veux-root-tweaks.py --gputest runs it once at boot with its output on /dev/console,
  * which the kernel log on disk keeps.
  */
 #include <stdio.h>
 #include <stdint.h>
 #include <unistd.h>
+#include <time.h>
 #include <IOKit/IOKitLib.h>
 
 static uint32_t
@@ -19,8 +23,102 @@ pkt7(uint32_t op, uint32_t cnt)
 	return (7u << 28) | (cnt & 0x7fffu) | (ODD(cnt) << 15) | ((op & 0x7fu) << 16) | (ODD(op) << 23);
 }
 
-int
-main(void)
+/* msm_drm.h structures, as VeuxHakiosGPU.cpp has them */
+struct msm_timespec { int64_t seconds, nanoseconds; };
+struct msm_param { uint32_t pipe, param; uint64_t value; uint32_t len, pad; };
+struct msm_gem_new { uint64_t size; uint32_t flags, handle; };
+struct msm_gem_info { uint32_t handle, info; uint64_t value; uint32_t len, pad; };
+struct msm_gem_submit_cmd { uint32_t type, submit_idx, submit_offset, size, pad, nr_relocs; uint64_t relocs; };
+struct msm_gem_submit_bo { uint32_t flags, handle; uint64_t presumed; };
+struct msm_gem_submit {
+	uint32_t flags, fence, nr_bos, nr_cmds;
+	uint64_t bos, cmds;
+	int32_t fence_fd;
+	uint32_t queueid;
+	uint64_t in_syncobjs, out_syncobjs;
+	uint32_t nr_in_syncobjs, nr_out_syncobjs, syncobj_stride, pad;
+};
+struct msm_wait_fence { uint32_t fence, flags; struct msm_timespec timeout; uint32_t queueid; };
+struct drm_gem_close { uint32_t handle, pad; };
+
+static kern_return_t
+hk(io_connect_t c, uint32_t req, void *data, size_t size)
+{
+	size_t out = size;
+	return IOConnectCallStructMethod(c, req, data, size, data, &out);
+}
+
+static int
+hk_test(void)
+{
+	io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("HakiosGPU"));
+	if (!svc) {
+		printf("veuxgputest: hk: no HakiosGPU service\n");
+		return 1;
+	}
+	io_connect_t c;
+	kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &c);
+	printf("veuxgputest: hk: open %#x\n", kr);
+	if (kr) {
+		return 1;
+	}
+	static const uint32_t params[] = {1, 2, 3, 6, 0xe, 0xf, 0x10};
+	for (unsigned i = 0; i < sizeof(params) / sizeof(params[0]); i++) {
+		struct msm_param p = {0, params[i], 0, 0, 0};
+		kr = hk(c, 0x40, &p, sizeof(p));
+		printf("veuxgputest: hk: param %#x = %#llx (%#x)\n", params[i], p.value, kr);
+	}
+	struct msm_gem_new nb = {0x3000, 0, 0};	/* three pages: scattered memory, one GPU range */
+	kr = hk(c, 0x42, &nb, sizeof(nb));
+	struct msm_gem_info gi = {nb.handle, 1, 0, 0, 0};
+	kern_return_t kr2 = kr ? kr : hk(c, 0x43, &gi, sizeof(gi));
+	printf("veuxgputest: hk: new buffer %#x handle %u, iova %#llx (%#x)\n", kr, nb.handle, gi.value, kr2);
+	if (kr || kr2) {
+		return 1;
+	}
+	mach_vm_address_t va = 0;
+	mach_vm_size_t len = 0;
+	kr = IOConnectMapMemory64(c, nb.handle, mach_task_self(), &va, &len, kIOMapAnywhere);
+	printf("veuxgputest: hk: map %#x at %#llx size %#llx\n", kr, va, len);
+	if (kr) {
+		return 1;
+	}
+	volatile uint32_t *b = (volatile uint32_t *)va;
+	uint64_t dst = gi.value + 0x2400;	/* in the third page */
+	b[0] = pkt7(0x3d, 3);	/* CP_MEM_WRITE */
+	b[1] = (uint32_t)dst;
+	b[2] = (uint32_t)(dst >> 32);
+	b[3] = 0xc0ffee06u;
+	b[0x900] = 0;
+	__asm__ volatile("dsb sy" ::: "memory");
+	struct msm_gem_submit_bo bo = {3, nb.handle, 0};
+	struct msm_gem_submit_cmd cmd = {1, 0, 0, 16, 0, 0, 0};
+	struct msm_gem_submit sub = {0};
+	sub.nr_bos = 1;
+	sub.nr_cmds = 1;
+	sub.bos = (uint64_t)(uintptr_t)&bo;
+	sub.cmds = (uint64_t)(uintptr_t)&cmd;
+	kr = hk(c, 0x46, &sub, sizeof(sub));
+	printf("veuxgputest: hk: submit %#x fence %u\n", kr, sub.fence);
+	if (kr) {
+		return 1;
+	}
+	struct msm_wait_fence wf = {sub.fence, 0, {0, 0}, 0};
+	uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 1000000000ull;	/* mach_continuous_time's clock */
+	wf.timeout.seconds = (int64_t)(now / 1000000000ull);
+	wf.timeout.nanoseconds = (int64_t)(now % 1000000000ull);
+	kr = hk(c, 0x47, &wf, sizeof(wf));
+	uint32_t got = b[0x900];
+	printf("veuxgputest: hk: wait %#x word %#x (%s)\n", kr, got,
+	    got == 0xc0ffee06u ? "GPU wrote memory through its page tables" : "not written");
+	struct drm_gem_close gc = {nb.handle, 0};
+	printf("veuxgputest: hk: close %#x\n", hk(c, 0x09, &gc, sizeof(gc)));
+	IOServiceClose(c);
+	return got == 0xc0ffee06u ? 0 : 1;
+}
+
+static int
+veux_test(void)
 {
 	io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("VeuxGPU"));
 	if (!svc) {
@@ -88,4 +186,13 @@ main(void)
 	uint32_t got = b[0x200];
 	printf("veuxgputest: wait %#x word %#x (%s)\n", kr, got, got == 0xc0ffee04u ? "GPU wrote memory" : "not written");
 	return got == 0xc0ffee04u ? 0 : 1;
+}
+
+int
+main(void)
+{
+	setvbuf(stdout, NULL, _IONBF, 0);
+	int a = veux_test();	/* (waits for the GPU to be ready) */
+	int b = hk_test();
+	return a || b;
 }
