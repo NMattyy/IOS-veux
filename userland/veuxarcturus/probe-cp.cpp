@@ -26,10 +26,10 @@ static void report(bool ok, const std::string& what) {
     failures += !ok;
 }
 
-int main() {
+int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    // (started at boot with veuxgputest: that one goes first, alone with the GPU)
-    std::this_thread::sleep_for(std::chrono::seconds(60));
+    // (started at boot with veuxgputest: that one goes first, alone with the GPU; by hand, through veuxsh, "now")
+    if (argc < 2 || std::string(argv[1]) != "now") std::this_thread::sleep_for(std::chrono::seconds(60));
     std::printf("veux-arcturus: started\n");
     std::string why;
     auto transport = openKernelGpu(&why);
