@@ -61,6 +61,12 @@ if [[ ${ARCTURUS:-0} == 1 ]]; then
   "$(dirname "$T")/userland/veuxarcturus/build.sh" >/dev/null
   torch_arg+=(--arcturus "$(dirname "$T")/userland/veuxarcturus/out/veux-arcturus-cp")
 fi
+# VEUXSH=1: veuxsh (userland/veuxsh), a root command server on the USB network (192.168.7.2:5142), which only
+# listens when the kernel has boot-arg veuxsh=1.
+if [[ ${VEUXSH:-0} == 1 ]]; then
+  "$(dirname "$T")/userland/veuxsh/build.sh" >/dev/null
+  torch_arg+=(--veuxsh "$(dirname "$T")/userland/veuxsh/out/veuxsh")
+fi
 # AUDIO=1: VeuxAudio.driver (userland/veuxaudio), the HAL plug-in with the iPhone X's "Actuator": iOS's
 # vibrations and feedbacks on the motor (kernel with veuxvib=1). Leaves VirtualAudio on. Seen working on
 # the phone 11/12/2026, so on by default; needs SDK= (see userland/veuxaudio/build.sh). AUDIO=0 to leave out.

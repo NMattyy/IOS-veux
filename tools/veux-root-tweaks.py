@@ -2,7 +2,7 @@
 """Apply the VEUX bring-up changes to an iOS root made by tools/mkiosroot.sh.
 
   sudo veux-root-tweaks.py [--system-apps] [--torch LIBVEUXTORCH] [--gputest VEUXGPUTEST]
-                          [--arcturus VEUX_ARCTURUS_CP] [--audio VEUXAUDIO_DRIVER] MOUNTED_ROOT
+                          [--arcturus VEUX_ARCTURUS_CP] [--veuxsh VEUXSH] [--audio VEUXAUDIO_DRIVER] MOUNTED_ROOT
 
 MOUNTED_ROOT is the HFS+ image mounted read-write (Linux: run
 `fsck.hfsplus -fy` on the image, then `mount -t hfsplus -o loop,force`).
@@ -45,8 +45,10 @@ screen (image versions v8-v14 in abujcec/ios-port-veux NOTES.md):
                   Needs a kernel that answers dyld's AMFI policy call (patch 0041) and
                   the boot image made with mkpayload.py --flashlight
   arcturus        only with --arcturus FILE: veux-arcturus-cp (userland/veuxarcturus: HakiOS's Arcturus
-                  engine, command-processor stages only) in /usr/local/bin, run once at boot like
-                  gputest, output on /dev/console
+                  engine with the Adreno 619's tables) in /usr/local/bin, run once at boot like
+                  gputest, output on /dev/null (boot-arg veuxnull keeps it)
+  veuxsh          only with --veuxsh FILE: the USB command server (userland/veuxsh) in /usr/local/bin,
+                  a root daemon kept alive; it listens on 192.168.7.2:5142 only with boot-arg veuxsh=1
   activation      mobileactivationd data ark seeded; the actual Activated state
                   comes from its Hactivation branch, selected by the /chosen
                   security-status properties in tools/mkadt.py
@@ -212,6 +214,30 @@ def gputest(root, binary, name='veuxgputest', label='com.veux.gputest'):
     print(f'{name} installed, run once at boot (its output: veuxnull={name})')
 
 
+def veuxsh(root, binary):
+    """The USB command server (userland/veuxsh), as a root daemon kept alive; it only listens with boot-arg veuxsh=1."""
+    d = os.path.join(root, 'usr/local/bin')
+    os.makedirs(d, exist_ok=True)
+    dst = os.path.join(d, 'veuxsh')
+    shutil.copyfile(binary, dst)
+    os.chown(dst, 0, 0)
+    os.chmod(dst, 0o755)
+    path = os.path.join(root, 'System/Library/xpc/launchd.plist')
+    st = os.stat(path)
+    plist = load(path)
+    plist['LaunchDaemons']['/System/Library/LaunchDaemons/com.veux.sh.plist'] = {
+        'Label': 'com.veux.sh',
+        'ProgramArguments': ['/usr/local/bin/veuxsh'],
+        'RunAtLoad': True,
+        'KeepAlive': True,
+        'UserName': 'root',
+        'StandardOutPath': '/dev/null',
+        'StandardErrorPath': '/dev/null',
+    }
+    save(path, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
+    print('veuxsh installed (listens on 192.168.7.2:5142 only with boot-arg veuxsh=1)')
+
+
 def staged_apps(root):
     src = os.path.join(root, 'private/var/staged_system_apps')
     moved = 0
@@ -246,6 +272,11 @@ def main():
         i = args.index('--arcturus')
         arcturus_bin = args[i + 1]
         del args[i:i + 2]
+    veuxsh_bin = None
+    if '--veuxsh' in args:
+        i = args.index('--veuxsh')
+        veuxsh_bin = args[i + 1]
+        del args[i:i + 2]
     gputest_bin = None
     if '--gputest' in args:
         i = args.index('--gputest')
@@ -266,6 +297,8 @@ def main():
         gputest(root, gputest_bin)
     if arcturus_bin:
         gputest(root, arcturus_bin, 'veux-arcturus-cp', 'com.veux.arcturus-cp')
+    if veuxsh_bin:
+        veuxsh(root, veuxsh_bin)
     merge_pref(root, 'com.apple.migration', {
         'LastSystemVersion': BUILD,
         'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD}})
