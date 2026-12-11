@@ -4,6 +4,22 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 11/12/2026 (night): k52: bluetoothd finds the service and still leaves; USB needs its PHY
+
+- Bluetooth (k52, `veuxiolog=bluetoothd`, `veuxnull=...,bluetoothd`): before the kernel registers the service,
+  bluetoothd matches `marconi-bt` and `bluetooth` by name, finds none, prints "No bluetooth on this device" and exits.
+  After it (from the first run 90 s into the boot), it finds `VeuxBluetooth`, reads its address, opens AppleKeyStore,
+  reads `IODeviceTree:/product` and exits without a crash or a message; launchd starts it again, 20 times. It never
+  opens `com.apple.uart.sk.bluetooth`. Settings has no Bluetooth row; the Control Center button is grey. Patch 0041
+  logs exit statuses and the registry properties it reads, to find what it misses.
+- GPU (k52): patch 0040 works: both kernel tests passed, then "open to programs". The first program submission
+  (veuxgputest's CP_MEM_WRITE through VeuxGPU, submission 3) did not finish and every later one waited behind it. The
+  programs' own output never reached the log (launchd sends it to /dev/console); the root tweak now sends it to
+  /dev/null, which `veuxnull` keeps. Patch 0042 logs the stuck command buffer as the GPU sees it.
+- USB (`veuxusb=2`): ue0 is up on the phone, the controller resets, then endpoint 0's first command times out; the
+  ahb2phy clock is off and the QUSB2 PHY unread. abujcec's port enumerated with `fastboot boot`, where the bootloader
+  leaves the PHY running; a normal boot from boot_b does not. Next: the same kernel with `fastboot boot`.
+
 ## 11/12/2026 (evening): k50 log: Bluetooth stops at iOS, the GPU stops at the first program
 
 - k50 with the new root (bluetoothd KeepAlive true, GPU tests, Arcturus): the Bluetooth firmware runs, the service

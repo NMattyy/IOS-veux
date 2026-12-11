@@ -63,7 +63,9 @@ brackets, for the notes and commits written before that.
 | 0037 | Bluetooth to iOS | The controller handed to bluetoothd: service `bluetooth`, `com.apple.uart.sk.bluetooth`, `/dev/btwake` (HakiOS bt_host), `veuxbthost=1`. Seen: k49, service registered; bluetoothd not yet connected. |
 | 0038 | display smoothing | Uniform scale with bars and bilinear smoothing, `veuxfb_fit=3`, `veuxfb_smooth=1`. Seen: k50, laggy. |
 | 0039 | display full height | Default fit: all rows, middle `veuxfb_cols` (1105) columns, nearest pixel. Not yet seen. |
-| 0040 | GPU open after self-test | Programs' submissions refused until the kernel's own command buffer went through (an early veuxgputest stopped the CP: k43, k49, k50). Not yet seen. |
+| 0040 | GPU open after self-test | Programs' submissions refused until the kernel's own command buffer went through (an early veuxgputest stopped the CP: k43, k49, k50). Seen: k52, "open to programs: yes" after both kernel tests. |
+| 0041 | diagnostics: exits, properties | With `veuxverbose=1` an `exit name[pid] status/signal` line per process; the `veuxiolog` trace also lists registry property reads (key, found or not, never the value), up to 1500 lines; the `veuxnull` tee drops lines that mention an address. Not yet seen. |
+| 0042 | GPU stuck dump | Once per boot, for a submission that does not finish: its first command buffer's address and words and the CP's IB1 position. Not yet seen. |
 
 ## Order
 

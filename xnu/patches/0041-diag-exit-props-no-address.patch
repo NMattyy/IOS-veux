@@ -1,0 +1,106 @@
+diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
+--- a/bsd/dev/mem.c
++++ b/bsd/dev/mem.c
+@@ -264,6 +264,19 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+ 					if (error) {
+ 						break;
+ 					}
++					/* never a device address (bluetoothd prints its own) */
++					bool addr = false;
++					for (size_t k = 0; k + 7 <= c && !addr; k++) {
++						size_t m = 0;
++						while (m < 7 && (buf[k + m] | 0x20) == "address"[m]) {
++							m++;
++						}
++						addr = m == 7;
++					}
++					if (addr) {
++						printf("|%s| (a line about an address, not kept)\n", name);
++						continue;
++					}
+ 					printf("|%s| %.*s%s", name, (int)c, buf,
+ 					    (c > 0 && buf[c - 1] == '\n') ? "" : "\n");
+ 					continue;
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2152,6 +2152,19 @@ proc_exit(proc_t p)
+ 	proc_unlock(p);
+ 	pid = proc_getpid(p);
+ 	exitval = p->p_xstat;
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	/* VEUX: the other half of the exec log (kern_exec.c): how each process ended. */
++	{
++		extern int veux_verbose(void);
++		if (veux_verbose()) {
++			if (WIFSIGNALED(exitval)) {
++				printf("exit %s[%d] signal %d\n", p->p_comm, proc_getpid(p), WTERMSIG(exitval));
++			} else {
++				printf("exit %s[%d] status %d\n", p->p_comm, proc_getpid(p), WEXITSTATUS(exitval));
++			}
++		}
++	}
++#endif
+ 	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_COMMON,
+ 	    BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXIT) | DBG_FUNC_START,
+ 	    pid, exitval, 0, 0, 0);
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2624,7 +2624,7 @@ veux_iolog(char *name, size_t len)
+ 		}
+ 		veux_iolog_parsed = 1;
+ 	}
+-	if (veux_iolog_lines >= 400) {
++	if (veux_iolog_lines >= 1500) {
+ 		return false;
+ 	}
+ 	proc_selfname(name, (int)len);
+@@ -2656,6 +2656,17 @@ veux_iolog_dict(const char *name, const char *what, OSObject *dict, const char *
+ 	IOLog("IOK %s: %s %.240s -> %s\n", name, what, text, result);
+ 	OSSafeReleaseNULL(ser);
+ }
++
++/* A property read: which entry, which key, found or not. Never the value (it can be an address). */
++static void
++veux_iolog_prop(IORegistryEntry *entry, const char *key, OSObject *obj)
++{
++	char sname[32];
++	if (veux_iolog(sname, sizeof(sname))) {
++		IOLog("IOK %s: prop %s \"%.64s\" -> %s\n", sname, entry ? entry->getName() : "?", key,
++		    obj ? obj->getMetaClass()->getClassName() : "none");
++	}
++}
+ #endif
+ 
+ kern_return_t
+@@ -3662,6 +3673,9 @@ is_io_registry_entry_get_property_bytes(
+ #endif
+ 
+ 	obj = IOCopyPropertyCompatible(entry, property_name);
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	veux_iolog_prop(entry, property_name, obj);
++#endif
+ 	if (!obj) {
+ 		return kIOReturnNoResources;
+ 	}
+@@ -3730,6 +3744,9 @@ is_io_registry_entry_get_property(
+ #endif
+ 
+ 	obj = IOCopyPropertyCompatible(entry, property_name);
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	veux_iolog_prop(entry, property_name, obj);
++#endif
+ 	if (!obj) {
+ 		return kIOReturnNotFound;
+ 	}
+@@ -4002,6 +4019,9 @@ is_io_registry_entry_get_property_bin_buf(
+ 			entry->removeProperty(sym);
+ 		}
+ 	}
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++	veux_iolog_prop(entry, property_name, obj);
++#endif
+ 
+ 	sym->release();
+ 	if (!obj) {

@@ -203,11 +203,13 @@ def gputest(root, binary, name='veuxgputest', label='com.veux.gputest'):
         'ProgramArguments': ['/usr/local/bin/' + name],
         'RunAtLoad': True,
         'UserName': 'root',
-        'StandardOutPath': '/dev/console',
-        'StandardErrorPath': '/dev/console',
+        # /dev/null, not /dev/console: what goes to the console from a program does not reach the kept log (k49-k52,
+        # 11/12/2026); the kernel copies writes to /dev/null of the programs named in boot-arg veuxnull into it.
+        'StandardOutPath': '/dev/null',
+        'StandardErrorPath': '/dev/null',
     }
     save(path, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
-    print(f'{name} installed, run once at boot')
+    print(f'{name} installed, run once at boot (its output: veuxnull={name})')
 
 
 def staged_apps(root):
