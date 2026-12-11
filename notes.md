@@ -4,6 +4,20 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 11/12/2026: iOS vibrates, Bluetooth firmware downloaded
+
+Seen on the phone (k40, root built with `AUDIO=1`): iOS's own haptics work. Every touch interaction vibrates
+(felt; the log shows `VEUX VIB: play 1` to `play 100` and more). The path: the root's VeuxAudio plug-in
+(`userland/veuxaudio`) offers iOS the "Actuator" output; iOS plays its haptic waveforms there; the plug-in writes
+them to `/dev/veux-haptic` (xnu 0069), which drives the AW8624 in continuous mode while the samples are loud. The
+device tree's `/product/haptics` node (closed-loop) tells iOS the phone has haptics. Felt weak and on every
+interaction: the motor is an ERM-like coin, not a Taptic Engine, and the driver only switches it on and off.
+Once a write was not acked (`play 5`); the next ones worked.
+
+Bluetooth (k40, `veuxbtfw=1`): the firmware from the phone's `bluetooth_a` partition was sent (ROM patch 231
+segments, configuration 6) and the chip answered HCI_Reset with status 0. The version read took a late event as
+its answer (fixed in 0071, k41).
+
 ## 10/12/2026: vibration felt, Bluetooth answers, GPU page tables
 
 Seen on the phone (k37): the AW8624 motor buzzes at boot (`veuxvib=1`) and the Bluetooth chip powers on and

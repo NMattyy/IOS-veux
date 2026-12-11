@@ -22,11 +22,11 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 | Touch (Goodix GT9896) | Works |
 | Buttons (Power, Volume up, Volume down) | Work |
 | Wi-Fi, Modem | Not working (In progress) |
-| Bluetooth (Qualcomm WCN39xx) | Not working (In progress): the chip powers on and answers its version request (`veuxrpmbt=1`); no firmware download yet |
+| Bluetooth (Qualcomm WCN39xx) | Not working (In progress): the chip powers on, takes its firmware and answers HCI_Reset (`veuxrpmbt=1 veuxbtfw=1`); not connected to iOS yet |
 | Battery level, Charging | Battery level and charger state work; normal charging works, fast charging doesn't |
 | Camera | Not working |
 | Sound, Mic | Not working |
-| Vibration (AW8624) | The motor buzzes once at boot with `veuxvib=1`; iOS's own haptics not yet (In progress) |
+| Vibration (AW8624) | Working: iOS haptics drive the motor (`veuxvib=1`, root built with `AUDIO=1`); on/off only, no waveform shaping |
 | Sensors | Not working (In progress) |
 | Temperatures | Work |
 | Date and time | Work |
@@ -146,14 +146,16 @@ python3 tools/unpack_bootv2.py shim/out/shim-boot.img shim/out/check && cmp shim
 
 ```sh
 cd ~/veux/IOS-veux
-SIZE=43000M SYSTEM_APPS=1 bash tools/build-ios-root.sh . \
+SDK=~/veux/sdk/iPhoneOS16.5.sdk SIZE=43000M SYSTEM_APPS=1 bash tools/build-ios-root.sh . \
     ~/veux/ipsw/087-86698-044.dmg ~/veux/ipsw/087-86593-047.dmg ~/veux/ipsw/087-86715-047.dmg ~/veux/out
 ```
 
 Run it as your normal user, **not** with `sudo` in front; it asks for the password itself. The script:
 
 1. builds an HFS+ image of `SIZE` (default 20 GB) from the three DMGs;
-2. applies the veux tweaks (with `SYSTEM_APPS=1`, also moves the removable system apps into `/Applications`);
+2. applies the veux tweaks (with `SYSTEM_APPS=1`, also moves the removable system apps into `/Applications`) and
+   installs the VeuxAudio plug-in, which gives iOS its vibrations (built with LLVM clang against the public iOS 16.5
+   SDK from theos/sdks, set as `SDK`; `AUDIO=0` leaves it out);
 3. checks for empty files;
 4. runs fsck;
 5. writes the sparse image.

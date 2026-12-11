@@ -56,8 +56,9 @@ if [[ ${GPUTEST:-0} == 1 ]]; then
   torch_arg+=(--gputest "$(dirname "$T")/userland/veuxgputest/out/veuxgputest")
 fi
 # AUDIO=1: VeuxAudio.driver (userland/veuxaudio), the HAL plug-in with the iPhone X's "Actuator": iOS's
-# vibrations and feedbacks on the motor (kernel with veuxvib=1). Leaves VirtualAudio on. Not yet on a phone.
-if [[ ${AUDIO:-0} == 1 ]]; then
+# vibrations and feedbacks on the motor (kernel with veuxvib=1). Leaves VirtualAudio on. Seen working on
+# the phone 11/12/2026, so on by default; needs SDK= (see userland/veuxaudio/build.sh). AUDIO=0 to leave out.
+if [[ ${AUDIO:-1} == 1 ]]; then
   "$(dirname "$T")/userland/veuxaudio/build.sh" >/dev/null
   torch_arg+=(--audio "$(dirname "$T")/userland/veuxaudio/out/VeuxAudio.driver")
 fi
