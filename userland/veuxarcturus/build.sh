@@ -1,7 +1,8 @@
 #!/bin/bash
 # Builds veux-arcturus-cp for iOS 16 arm64: HakiOS's Arcturus engine (MIT, github.com/oosexgang/hakios-xnu-kernel,
-# graphics/arcturus at the commit below, fetched into out/, never committed) and our probe-cp.cpp, which runs only its
-# command-processor stages: no shaders, so nothing of Arcturus's A635-only tables (a6xx.hpp) reaches our Adreno 619.
+# graphics/arcturus at the commit below, fetched into out/, never committed) with a619.patch (its A635 tables changed
+# to the Adreno 619's, Mesa 25.0.7's freedreno_devices.py entry for 619: one CCU, gen1's instruction cache and
+# fibers, the 619's magic registers, 32-row tiles, no LPAC copies) and our probe-cp.cpp.
 # SDK=path to iPhoneOS16.x.sdk (github.com/theos/sdks), never committed.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -15,8 +16,10 @@ if [[ ! -d $SRC/graphics/arcturus ]]; then
 	git -C "$SRC" checkout -q "$COMMIT"
 fi
 [[ $(git -C "$SRC" rev-parse HEAD) == "$COMMIT" ]] || { echo "out/hakios is not at $COMMIT" >&2; exit 1; }
+git -C "$SRC" checkout -q -- graphics/arcturus
+git -C "$SRC/graphics/arcturus" apply "$PWD/a619.patch"
 A=$SRC/graphics/arcturus
-CXX=(clang++ -target arm64-apple-ios16.0 -isysroot "$SDK" -std=c++17 -O2 -Wall -Wextra -I"$A/include")
+CXX=(clang++ -target arm64-apple-ios16.0 -isysroot "$SDK" -std=c++17 -O2 -Wall -Wextra -I"$A/include" -I"$A")
 mkdir -p out/obj
 for f in pm4 gpu command compute texture render link compiler metallib c_api fake_gpu iokit_transport; do
 	"${CXX[@]}" -c "$A/src/$f.cpp" -o "out/obj/$f.o"

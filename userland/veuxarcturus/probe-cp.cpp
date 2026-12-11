@@ -1,7 +1,8 @@
-// veux-arcturus-cp: the command-processor stages of Arcturus's probe (HakiOS, graphics/arcturus/tools/probe.cpp,
-// stages 1-4; MIT, Copyright (c) 2025-2026 the HakiOS authors) on veux's Adreno 619 through the kernel's HakiosGPU
-// service: a copy of half a megabyte, fills, forty command buffers in flight, the copy speed. No shader runs: those
-// stages of the probe are written for the A635 (Mesa's a6xx gen4), the 619 is gen1. One line per check
+// veux-arcturus-cp: the first stages of Arcturus's probe (HakiOS, graphics/arcturus/tools/probe.cpp, stages 1-4 and
+// 5a/5b; MIT, Copyright (c) 2025-2026 the HakiOS authors) on veux's Adreno 619 through the kernel's HakiosGPU
+// service, with Arcturus's tables changed for the 619 (a619.patch): a copy of half a megabyte, fills, forty command
+// buffers in flight, the copy speed; then, only if all of those passed, the two smallest compute kernels (end_only:
+// one `end`; fill_id: out[gid] = gid * K + c), whose code is plain a6xx, the 619's too. One line per check
 // ("veux-arcturus: ok ..." or "FAIL ..."), the exit status is the number of failures.
 #include <chrono>
 #include <cstdio>
@@ -12,6 +13,8 @@
 #include <vector>
 
 #include "arcturus-engine/command.hpp"
+#include "validation/fixtures/end_only.hpp"
+#include "validation/fixtures/fill_id.hpp"
 
 using namespace arcturus::engine;
 
@@ -139,6 +142,68 @@ int main() {
                                                   : "16 MB by CP_MEMCPY: " + why);
         } else {
             report(false, "two buffers of 16 MB: " + why);
+        }
+    }
+    // 5. compute, only on a command processor that did all of the above
+    if (failures != 0) {
+        std::printf("veux-arcturus: %d failed (no shader tried)\n", failures);
+        return failures;
+    }
+    {
+        const uint32_t words = 1024, c = 0x00001234, canary = 0xa5a5a5a5u;
+        auto out = newBuffer(gpu, 4 * words, &why);
+        if (out == nullptr) {
+            report(false, "a buffer for the dispatches: " + why);
+            return failures;
+        }
+        compute::Options chosen;
+        auto prefill = [&] {
+            auto* w = static_cast<uint32_t*>(out->contents());
+            for (uint32_t i = 0; i < words; i++) w[i] = canary;
+        };
+        auto count = [&](uint32_t want_c, uint32_t* right, uint32_t* untouched) {
+            std::vector<uint32_t> back(words);
+            memcpy(back.data(), out->contents(), 4 * words);
+            *right = *untouched = 0;
+            for (uint32_t g = 0; g < words; g++) {
+                *right += back[g] == g * 0x9E3779B1u + want_c;
+                *untouched += back[g] == canary;
+            }
+        };
+        // 5a. one `end`: the fence must pass and nothing may be written
+        prefill();
+        {
+            const uint32_t g[3] = {1, 1, 1};
+            auto cb = queue->commandBuffer();
+            cb->dispatch(kernels::end_only, g, nullptr, std::vector<Binding>{}, nullptr, chosen);
+            cb->commit();
+            cb->waitUntilCompleted();
+            uint32_t right, untouched;
+            count(c, &right, &untouched);
+            report(cb->status() == CommandBuffer::kCompleted && untouched == words,
+                   "dispatch of end_only: " + std::string(cb->status() == CommandBuffer::kCompleted ? "completed" : "did NOT complete") +
+                       ", " + std::to_string(untouched) + " of " + std::to_string(words) + " words untouched" +
+                       (cb->error().empty() ? "" : " (" + cb->error() + ")"));
+            if (cb->status() != CommandBuffer::kCompleted) {
+                std::printf("veux-arcturus: %d failed (stopped after end_only)\n", failures);
+                return failures;
+            }
+        }
+        // 5b. fill_id over 16 groups of 64: every word says which invocation wrote it
+        prefill();
+        {
+            const uint32_t g[3] = {16, 1, 1};
+            uint32_t imm[4] = {c, 0, 0, 0};
+            auto cb = queue->commandBuffer();
+            cb->dispatch(kernels::fill_id, g, nullptr, std::vector<Binding>{Binding{out.get(), 0}}, imm, chosen);
+            cb->commit();
+            cb->waitUntilCompleted();
+            uint32_t right, untouched;
+            count(c, &right, &untouched);
+            report(cb->status() == CommandBuffer::kCompleted && right == words,
+                   "dispatch of fill_id, 16 groups of 64: " + std::to_string(right) + " of " + std::to_string(words) +
+                       " words right, " + std::to_string(untouched) + " untouched" +
+                       (cb->error().empty() ? "" : " (" + cb->error() + ")"));
         }
     }
     std::printf("veux-arcturus: %d failed\n", failures);
