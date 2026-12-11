@@ -20,7 +20,7 @@ diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
  int veux_spmi_init(void);
  int veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
  extern int veux_spmi_last_error;
-@@ -1141,6 +1142,7 @@ veux_gpu_init(void)
+@@ -1160,6 +1161,7 @@ veux_gpu_init(void)
  	(void)PE_parse_boot_argn("veuxgpu", &on, sizeof(on));
  	gpu_mode = on;
  	veux_scm_probe();	/* TrustZone's PAS: zap shader, ADSP, modem (read-only questions) */
@@ -32,11 +32,11 @@ diff --git a/bsd/dev/veux_haptic.c b/bsd/dev/veux_haptic.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/veux_haptic.c
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,428 @@
 +/*
 + * veux vibration motor: an Awinic AW8624 LRA driver (vendor DT i2c@4a80000 = qupv3_se0, pins
 + * gpio0 SDA / gpio1 SCL; aw8624_haptic@5a, reset gpio2 active low, interrupt gpio3). Boot-arg
-+ * veuxvib=1: 25 s after boot, a hardware reset, the chip id (0x24), then one 300 ms buzz in the
++ * veuxvib=1: 12 s after boot, a hardware reset, the chip id (0x24), then one 300 ms buzz in the
 + * chip's "continuous" mode, which drives the motor at its resonance with no waveform library
 + * (the RAM mode needs Awinic's vendor binary, never committed). Parameters from the vendor DT:
 + * vib_f0_pre 0x802 (205.0 Hz), vib_f0_coeff 0x104, vib_cont_td 0xf06c, vib_tset 0x11,
@@ -53,6 +53,13 @@ new file mode 100644
 +#include <sys/systm.h>
 +#include <kern/thread.h>
 +#include <pexpert/pexpert.h>
++#include <sys/conf.h>
++#include <sys/errno.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/clock.h>
++#include <kern/sched_prim.h>
++#include <mach/mach_time.h>
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +extern void IOSleep(unsigned int milliseconds);
@@ -62,7 +69,7 @@ new file mode 100644
 +void veux_haptic_start(void);
 +bool veux_haptic_buzz(unsigned ms);
 +
-+#define TLMM_PA		0x00400000u
++#define TLMM_PA		0x00500000u	/* TLMM pins: resource 0x400000 + Blair REG_BASE 0x100000 */
 +#define GPIO_CFG(n)	((uint32_t)(n) * 0x1000u)
 +#define GPIO_IO(n)	(GPIO_CFG(n) + 4u)
 +#define SDA		0
@@ -233,16 +240,14 @@ new file mode 100644
 +	IOSleep(5);
 +}
 +
-+bool
-+veux_haptic_buzz(unsigned ms)
++/* The continuous-mode setup (k37 on the phone: every write acked, buzz felt), without GO. */
++static bool
++hap_configure(void)
 +{
-+	if (!ready) {
-+		return false;
-+	}
 +	uint32_t f0 = 1000000000u / (0x802u * 0x104u);
 +	bool ok = true;
 +	ok &= reg_w(0x04, 0x08);		/* SYSCTRL: play mode continuous (2 << 2), active (bit 0 = 0) */
-+	ok &= reg_w(0x02, 0xff);		/* SYSINT: clear (read-to-clear on some revisions; harmless) */
++	ok &= reg_w(0x02, 0xff);		/* SYSINT: clear */
 +	ok &= reg_w(0x49, (uint8_t)(f0 >> 8));	/* F_PRE */
 +	ok &= reg_w(0x4a, (uint8_t)f0);
 +	ok &= reg_w(0x2b, 0xe0);		/* DATCTRL: low-pass 1000 Hz (3 << 6), on (1 << 5) */
@@ -259,9 +264,19 @@ new file mode 100644
 +	ok &= reg_w(0x7a, 0x23);		/* TIME_NZC */
 +	ok &= reg_w(0x7b, 0x6a);		/* DRV_LVL */
 +	ok &= reg_w(0x7c, 0x9b);		/* DRV_LVL_OV */
-+	ok &= reg_w(0x05, 0x01);		/* GO */
-+	IOSleep(ms);
-+	ok &= reg_w(0x05, 0x00);		/* stop */
++	return ok;
++}
++
++static bool
++hap_go(void)
++{
++	return hap_configure() && reg_w(0x05, 0x01);	/* GO */
++}
++
++static bool
++hap_stop(uint8_t *state)
++{
++	bool ok = reg_w(0x05, 0x00);		/* GO off */
 +	uint8_t st = 0xff;
 +	for (int i = 0; i < 50; i++) {
 +		if (reg_r(0x47, &st) && (st & 0x0f) == 0) {	/* GLB_STATE: standby */
@@ -270,15 +285,143 @@ new file mode 100644
 +		IOSleep(2);
 +	}
 +	ok &= reg_w(0x04, 0x01);		/* SYSCTRL: standby */
++	if (state) {
++		*state = st;
++	}
++	return ok;
++}
++
++bool
++veux_haptic_buzz(unsigned ms)
++{
++	if (!ready) {
++		return false;
++	}
++	uint8_t st = 0xff;
++	bool ok = hap_go();
++	IOSleep(ms);
++	ok &= hap_stop(&st);
 +	printf("VEUX VIB: buzz %u ms: %s, state after %#x\n", ms, ok ? "all writes acked" : "a write was NOT acked", st);
 +	return ok;
++}
++
++/*
++ * /dev/veux-haptic: what iOS plays on its haptic actuator (the iPhone X's Taptic Engine is an audio
++ * device, "Actuator", to which iOS 16 sends its vibrations and feedbacks as waveforms; our HAL
++ * plug-in presents it), written here as 16-bit samples of one channel at HAP_RATE. The motor
++ * cannot play a waveform through a bit-banged bus, so it follows the waveform's envelope: on while
++ * a stretch of samples is louder than HAP_THRESHOLD, plus HAP_TAIL_MS, off after. A write never
++ * waits: it only moves the time until which the motor should run, and wakes the player thread,
++ * which alone talks to the chip. At most HAP_MAX_MS of buzzing in one go, then HAP_MAX_MS of rest.
++ */
++#define HAP_RATE	48000u
++#define HAP_THRESHOLD	1000
++#define HAP_TAIL_MS	15u
++#define HAP_MAX_MS	1500u
++
++static volatile uint64_t hap_until;	/* mach absolute time until which the motor should run */
++static uint64_t hap_written, hap_loud;
++static int hap_event;		/* what the player thread waits on */
++
++static int
++hap_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	return ready ? 0 : ENXIO;
++}
++
++static int
++hap_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
++{
++	return 0;
++}
++
++static int
++hap_write(__unused dev_t dev, struct uio *uio, __unused int flag)
++{
++	int16_t buf[256];
++	while (uio_resid(uio) > 0) {
++		size_t n = MIN((size_t)uio_resid(uio), sizeof(buf));
++		int err = uiomove((caddr_t)buf, (int)n, uio);
++		if (err) {
++			return err;
++		}
++		unsigned frames = (unsigned)(n / 2), peak = 0;
++		for (unsigned i = 0; i < frames; i++) {
++			int v = buf[i] < 0 ? -(int)buf[i] : buf[i];
++			peak = (unsigned)v > peak ? (unsigned)v : peak;
++		}
++		hap_written += frames;
++		if (peak > HAP_THRESHOLD) {
++			hap_loud += frames;
++			uint64_t ticks;
++			nanoseconds_to_absolutetime(((uint64_t)frames * 1000000000ull) / HAP_RATE + HAP_TAIL_MS * 1000000ull, &ticks);
++			uint64_t until = mach_absolute_time() + ticks;
++			if (until > hap_until) {
++				hap_until = until;
++			}
++			thread_wakeup((event_t)&hap_event);
++		}
++	}
++	return 0;
++}
++
++static const struct cdevsw hap_cdevsw = {
++	.d_open       = hap_open,
++	.d_close      = hap_close,
++	.d_read       = eno_rdwrt,
++	.d_write      = hap_write,
++	.d_ioctl      = eno_ioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = 0,
++};
++
++/* The player: motor on while hap_until is ahead, off when it has passed. */
++static void
++hap_player(void)
++{
++	bool on = false;
++	uint64_t on_since = 0, max_ticks, rest_until = 0;
++	unsigned plays = 0;
++	nanoseconds_to_absolutetime(HAP_MAX_MS * 1000000ull, &max_ticks);
++	for (;;) {
++		uint64_t now = mach_absolute_time();
++		bool want = now < hap_until && now >= rest_until;
++		if (want && !on) {
++			on = hap_go();
++			on_since = now;
++			if (++plays <= 5 || plays % 100 == 0) {
++				printf("VEUX VIB: play %u for iOS (%s; %llu of %llu frames loud so far)\n", plays,
++				    on ? "on" : "a write was NOT acked", hap_loud, hap_written);
++			}
++		} else if (on && (!want || now - on_since > max_ticks)) {
++			if (want) {
++				rest_until = now + max_ticks;	/* longer than HAP_MAX_MS: rest as long */
++				printf("VEUX VIB: play %u cut at %u ms\n", plays, HAP_MAX_MS);
++			}
++			(void)hap_stop(NULL);
++			on = false;
++		}
++		if (on || (now < hap_until)) {
++			IOSleep(3);
++		} else {
++			assert_wait_timeout((event_t)&hap_event, THREAD_UNINT, 1000, 1000 * NSEC_PER_USEC);
++			thread_block(THREAD_CONTINUE_NULL);
++		}
++	}
 +}
 +
 +static void
 +vib_thread(void *arg __unused, wait_result_t wr_ __unused)
 +{
-+	IOSleep(25000);
-+	tlmm = ml_io_map(TLMM_PA, 0x300000u);
++	IOSleep(12000);	/* before the GPU's CP thread (20 s), which may freeze the SoC in a test */
++	tlmm = ml_io_map(TLMM_PA, 0x5b000u);
 +	if (!tlmm) {
 +		return;
 +	}
@@ -295,6 +438,13 @@ new file mode 100644
 +	IOSleep(2);
 +	ready = true;
 +	veux_haptic_buzz(300);
++	int major = cdevsw_add(-1, &hap_cdevsw);
++	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "veux-haptic") == NULL) {
++		printf("VEUX VIB: /dev/veux-haptic not made (major %d)\n", major);
++		return;
++	}
++	printf("VEUX VIB: /dev/veux-haptic ready (16-bit samples, one channel, %u Hz)\n", HAP_RATE);
++	hap_player();
 +}
 +
 +void

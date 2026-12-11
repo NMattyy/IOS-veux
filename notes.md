@@ -6,6 +6,10 @@ phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/
 
 ## 11/12/2026: iOS vibrates, Bluetooth firmware downloaded
 
+Patches combined per finished feature (same kernel tree, checked): 0062 GPU page tables (was 0062, 0065, 0068),
+0063 vibration (was 0063, 0066, 0069 and the haptic half of 0067), 0064 Bluetooth power and firmware (was 0064, 0070,
+0071 and the Bluetooth half of 0067). Numbers 0065-0071 below refer to the patches before that.
+
 Seen on the phone (k40, root built with `AUDIO=1`): iOS's own haptics work. Every touch interaction vibrates
 (felt; the log shows `VEUX VIB: play 1` to `play 100` and more). The path: the root's VeuxAudio plug-in
 (`userland/veuxaudio`) offers iOS the "Actuator" output; iOS plays its haptic waveforms there; the plug-in writes

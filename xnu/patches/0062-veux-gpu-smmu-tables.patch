@@ -1,7 +1,7 @@
 diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
 --- a/bsd/dev/veux_gpu.c
 +++ b/bsd/dev/veux_gpu.c
-@@ -309,6 +309,168 @@ static void gpu_clk_try(vm_offset_t gpu, uint32_t *rb, uint64_t rb_pa);
+@@ -309,6 +309,186 @@ static void gpu_clk_try(vm_offset_t gpu, uint32_t *rb, uint64_t rb_pa);
  static vm_offset_t gpu_cb_va;	/* the SMMU context bank the GPU's stream 0 goes through */
  static vm_offset_t gpu_smmu;	/* the GPU SMMU's global registers */
  static void gpu_cp_dump(vm_offset_t gpu, const char *when);
@@ -39,9 +39,19 @@ diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
 +	}
 +}
 +
++/* k35 on the phone (10/12/2026): with veuxgpummu=1 the SoC froze right after "stage 2", and the
++ * log (flushed once a second) lost the last lines. Each step now logs and waits 1.5 s first. */
++static void
++gmmu_step(const char *what)
++{
++	printf("VEUX GPU: mmu step: %s\n", what);
++	IOSleep(1500);
++}
++
 +static bool
 +gpu_mmu_enable(vm_offset_t cb)
 +{
++	gmmu_step("tables");
 +	gmmu.cb = cb;
 +	gmmu.l1 = (uint64_t *)gpu_contig(0x1000, &gmmu.l1_pa);
 +	gmmu.l2 = (uint64_t *)gpu_contig(0x1000, &gmmu.l2_pa);
@@ -59,15 +69,21 @@ diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
 +	flush_dcache((vm_offset_t)gmmu.l1, 0x1000, 0);
 +	flush_dcache((vm_offset_t)gmmu.l2, 0x1000, 0);
 +	__asm__ volatile("dsb sy" ::: "memory");
++	gmmu_step("registers (translation still off)");
 +	gpu_wr(cb, 0x0, 0);					/* SCTLR: off while programming */
 +	gpu_wr(cb, 0x38, 0x44u);				/* MAIR0: attr0 Normal NC */
 +	gpu_wr(cb, 0x3c, 0);
-+	gpu_wr(cb, 0x10, 2u);					/* TCR2: PASize 40 bits */
++	/* TCR2: PASize 40 bits, SEP 7 (sign-extension bit = the bus's top bit, as Linux arm-smmu sets).
++	 * k37 on the phone (10/12/2026): with SEP 0 (bit 31) every address above 4 GiB failed the
++	 * sign-extension check: translation fault (FSR 0x402) at the SQE microcode, FAR 0x105fb4000. */
++	gpu_wr(cb, 0x10, 2u | (7u << 15));
 +	gpu_wr(cb, 0x30, 25u | (1u << 23));			/* TCR: T0SZ 25, 4K, walks NC, EPD1 */
 +	gpu_wr(cb, 0x20, (uint32_t)gmmu.l1_pa);			/* TTBR0, ASID 0 */
 +	gpu_wr(cb, 0x24, (uint32_t)(gmmu.l1_pa >> 32));
 +	gpu_wr(cb, 0x58, gpu_rd(cb, 0x58));			/* FSR: clear */
++	gmmu_step("tlb invalidate");
 +	gmmu_tlb_sync();
++	gmmu_step("SCTLR.M on");
 +	gpu_wr(cb, 0x0, 0x67u);					/* SCTLR: M TRE AFE CFRE CFIE */
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	uint32_t sctlr = gpu_rd(cb, 0x0), tcr = gpu_rd(cb, 0x30), lo = gpu_rd(cb, 0x20), hi = gpu_rd(cb, 0x24);
@@ -79,6 +95,7 @@ diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
 +		return false;
 +	}
 +	gmmu.on = true;
++	gmmu_step("translation on, nothing froze");
 +	return true;
 +}
 +
@@ -157,6 +174,7 @@ diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
 +	flush_dcache((vm_offset_t)ib, 0x1000, 0);
 +	uint64_t a = ibpa;
 +	uint32_t n = 4;
++	gmmu_step(mapped ? "test submission through a translated page" : "test page NOT mapped");
 +	uint32_t seq = mapped ? veux_gpu_submit(&a, &n, 1) : 0;
 +	bool ok = seq && veux_gpu_wait(seq, 100);
 +	flush_dcache((vm_offset_t)page, 0x1000, 0);
@@ -170,19 +188,20 @@ diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
  static void gpu_submit_setup(vm_offset_t gpu, uint32_t *rb, uint64_t rb_pa);
  
  static void
-@@ -366,6 +528,11 @@ gpu_cp_try(vm_offset_t gpu)
+@@ -366,6 +546,12 @@ gpu_cp_try(vm_offset_t gpu)
  			printf("VEUX GPU: smmu writes not taken; CP not started\n");
  			return;
  		}
 +		uint32_t mmu_on = 0;
 +		PE_parse_boot_argn("veuxgpummu", &mmu_on, sizeof(mmu_on));
 +		if (mmu_on == 1) {
++			IOSleep(1500);
 +			(void)gpu_mmu_enable(cbb);
 +		}
  	}
  	printf("VEUX GPU: secvid_trust=%#x sqe_cntl=%#x hw_fault=%#x status1=%#x\n",
  	    gpu_rd(gpu, 0xf400u * 4u), gpu_rd(gpu, 0x808u * 4u), gpu_rd(gpu, 0x821u * 4u), gpu_rd(gpu, 0x825u * 4u));
-@@ -933,6 +1100,8 @@ gpu_submit_setup(vm_offset_t gpu, uint32_t *rb, uint64_t rb_pa)
+@@ -933,6 +1119,8 @@ gpu_submit_setup(vm_offset_t gpu, uint32_t *rb, uint64_t rb_pa)
  	if (!ok) {
  		gs.ready = false;
  		gpu_cp_dump(gpu, "after command buffer");
