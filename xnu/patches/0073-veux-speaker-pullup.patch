@@ -1,0 +1,53 @@
+diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
+--- a/bsd/dev/veux_speaker.c
++++ b/bsd/dev/veux_speaker.c
+@@ -54,10 +54,16 @@ wr(uint32_t off, uint32_t v)
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
++/*
++ * k42: with no pull the bus read SDA low and every address "answered". Android leaves these pins in
++ * their serial function with the SoC's pull-up (cfg 0xb: pull 3 = up): the board has no pull-up of
++ * its own here. So released = GPIO input with the pull-up, low = output 0 (with it).
++ */
++#define PULL_UP	3u
+ static void
+ line(unsigned pin, bool hi)
+ {
+-	wr(GPIO_CFG(pin), hi ? 0u : 0x200u);
++	wr(GPIO_CFG(pin), hi ? PULL_UP : (0x200u | PULL_UP));
+ }
+ 
+ static bool
+@@ -188,9 +194,9 @@ spk_thread(void *arg, wait_result_t wr_)
+ 	    rd(GPIO_IO(SDA)), rd(GPIO_CFG(SCL)), rd(GPIO_IO(SCL)));
+ 	wr(GPIO_IO(SDA), 0);
+ 	wr(GPIO_IO(SCL), 0);
+-	wr(GPIO_CFG(SDA), 0);
+-	wr(GPIO_CFG(SCL), 0);
+-	delay(50);
++	wr(GPIO_CFG(SDA), PULL_UP);
++	wr(GPIO_CFG(SCL), PULL_UP);
++	delay(200);
+ 	for (int i = 0; i < 9 && !get(SDA); i++) {
+ 		line(SCL, false);
+ 		delay(BB_US);
+@@ -199,6 +205,10 @@ spk_thread(void *arg, wait_result_t wr_)
+ 	}
+ 	bb_stop();
+ 	printf("VEUX SPK: bus idle: SDA %d SCL %d\n", get(SDA), get(SCL));
++	if (!get(SDA) || !get(SCL)) {
++		printf("VEUX SPK: a line stays low: no scan (it would read every address as answering)\n");
++		goto release;
++	}
+ 	char found[160];
+ 	unsigned n = 0, len = 0;
+ 	found[0] = 0;
+@@ -222,6 +232,7 @@ spk_thread(void *arg, wait_result_t wr_)
+ 		printf("VEUX SPK: %#x: reg 0x00 = %s%#06x%s, reg 0x03 = %s%#06x\n", addrs[i], ok0 ? "" : "(no ack) ", id0,
+ 		    ok0 && id0 == 0x2113 ? " (AW88261)" : "", ok3 ? "" : "(no ack) ", id3);
+ 	}
++release:
+ 	/* Leave the lines released. */
+ 	line(SDA, true);
+ 	line(SCL, true);
