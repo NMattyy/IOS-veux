@@ -18,6 +18,11 @@ fi
 [[ $(git -C "$SRC" rev-parse HEAD) == "$COMMIT" ]] || { echo "out/hakios is not at $COMMIT" >&2; exit 1; }
 git -C "$SRC" checkout -q -- graphics/arcturus
 git -C "$SRC/graphics/arcturus" apply "$PWD/a619.patch"
+# (git apply in a subdirectory skips, silently, every file of the patch outside it: on 11/12/2026 a patch with paths
+# relative to graphics/arcturus built Arcturus with none of the 619's tables. Check that it took.)
+grep -q "kChipId = 0x06010900" "$SRC/graphics/arcturus/include/arcturus-engine/a6xx.hpp" &&
+	grep -q "kMemcpyMax = 32 \* 1024" "$SRC/graphics/arcturus/src/command.cpp" ||
+	{ echo "a619.patch did not apply" >&2; exit 1; }
 A=$SRC/graphics/arcturus
 CXX=(clang++ -target arm64-apple-ios16.0 -isysroot "$SDK" -std=c++17 -O2 -Wall -Wextra -I"$A/include" -I"$A")
 mkdir -p out/obj
