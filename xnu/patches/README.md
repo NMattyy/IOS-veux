@@ -74,6 +74,7 @@ brackets, for the notes and commits written before that.
 | 0048 | exit backtrace | A process named in boot-arg `veuxexitbt` that calls exit() with a non-zero status gets the crash reporter's lines (registers, backtrace, slide). For bluetoothd, which exits 1 without a message. Seen: k57, bluetoothd's exit from its fatal-error path ("LeSecurityManager hit a keychain problem"). |
 | 0049 | keychain key wrap | AppleKeyStore selectors 10/11 (aks_wrap_key/aks_unwrap_key) for securityd: an 8-byte tag and the key itself (no SEP: no protection, the keychain is as readable as the data partition). k57: securityd's wraps were unsupported, so no keychain item could be written and bluetoothd crashed on purpose. Not yet seen. |
 | 0050 | GPU CP_MEMCPY sizes | Before the GPU opens to programs: CP_MEMCPY (as Arcturus sends it, with CP_WAIT_MEM_WRITES and CP_WAIT_FOR_ME) of 16 words at physical addresses and through the tables, then 0x400, 0x8000, 0xffff and 0x10000 words; the first that fails stops the rest. k57: Arcturus's 0x10000 + 0xe848-word copy never finished. Boot-arg `veuxgpumemcpy=0` skips it. Not yet seen. |
+| 0051 | sensor lookups retried | SUID lookups every 10 s for 2 minutes until the accelerometer is found; the first round also asks for gyro, mag, prox, ambient_light, pressure, sensor_temperature, registry and suid, and every answer logs how many sensors it has. k57: "accel" answered with none at t=100 ms, nothing later. Not yet seen. |
 
 ## Order
 
