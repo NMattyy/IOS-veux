@@ -1,0 +1,330 @@
+diff --git a/bsd/dev/veux_gauge.c b/bsd/dev/veux_gauge.c
+--- a/bsd/dev/veux_gauge.c
++++ b/bsd/dev/veux_gauge.c
+@@ -19,6 +19,7 @@ int veux_gauge_read(uint8_t cmd, uint16_t *out);
+ int veux_charger_read(uint8_t reg, uint8_t *out);
+ int veux_charger_write(uint8_t reg, uint8_t val);
+ int veux_i2c_scan(uint32_t sda_pin, uint32_t scl_pin, uint8_t *found, unsigned max);
++int veux_i2c_read16(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint16_t *val);
+ int veux_i2c_read(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint8_t *out);
+ int veux_i2c_write(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint8_t val);
+ 
+@@ -378,6 +379,49 @@ bus_restore(void)
+ 	gauge_scl_pin = 1;
+ }
+ 
++/*
++ * One 16-bit register (high byte first) of the chip at addr on the bus sda_pin/scl_pin: a pointer
++ * write, a repeated START, two bytes read. Under the gauge's lock, so it never meets the gauge's or
++ * the charger's reads on a shared bus (the speaker amplifiers share the charger's, GPIO 4/5).
++ */
++int
++veux_i2c_read16(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint16_t *val)
++{
++	if (!gauge_lock || sda_pin >= 48 || scl_pin >= 48) {
++		return ENXIO;
++	}
++	IOLockLock(gauge_lock);
++	bus_select(sda_pin, scl_pin);
++	int err = 0;
++	uint8_t hi = 0, lo = 0;
++	gauge_stuck = false;
++	start();
++	if (!wbyte((uint8_t)(addr << 1))) {
++		err = ENXIO;
++	} else if (!wbyte(reg)) {
++		err = EIO;
++	} else {
++		start();
++		if (!wbyte((uint8_t)((addr << 1) | 1u))) {
++			err = EIO;
++		} else {
++			hi = rbyte(true);
++			lo = rbyte(false);
++		}
++	}
++	stop();
++	if (gauge_stuck) {
++		err = ETIMEDOUT;
++		recover();
++	}
++	bus_restore();
++	IOLockUnlock(gauge_lock);
++	if (!err) {
++		*val = (uint16_t)(hi << 8 | lo);
++	}
++	return err;
++}
++
+ /*
+  * Addresses 0x08..0x77 that acknowledge an address-only write (nothing is written).
+  * Leaves the two pins as GPIO inputs with pull-up. Returns how many were found, or
+diff --git a/bsd/dev/veux_speaker.c b/bsd/dev/veux_speaker.c
+--- a/bsd/dev/veux_speaker.c
++++ b/bsd/dev/veux_speaker.c
+@@ -1,14 +1,14 @@
+ /*
+  * veux speakers, step 1: who is on the amplifiers' I2C bus. Read only. Boot-arg veuxspk=1.
+  *
+- * The phone's Android device tree (qupv3_se10, i2c@4c90000, pins gpio25 SDA / gpio26 SCL) lists two
+- * speaker amplifier pairs, of which a unit has one: Awinic AW88261 "smart PA" at 0x34 and 0x35
++ * The phone's Android device tree (qupv3_se10, i2c@4c90000; its pinctrl-0 qupv3_se10_i2c_active:
++ * gpio4 SDA, gpio5 SCL, pull-up) lists two speaker amplifier pairs, of which a unit has one: Awinic AW88261 "smart PA" at 0x34 and 0x35
+  * (sound-channel 0 and 1), or FourSemi FS19xx at 0x36 and 0x37 (reset gpio12 and gpio11). Android's
+  * mixer paths for this board (sku "holi") feed them from the audio DSP's secondary MI2S port.
+- * This step: 15 s after boot, the bus taken over as GPIOs (bit-banged, open drain, as the vibration
+- * driver does: nothing else uses this serial engine here), a scan of every address (an address byte
+- * and a STOP: nothing is written), then, where a chip answers, its 16-bit register 0x00 (AW88261: chip
+- * id 0x2113) and 0x03 (FS19xx: device id). The reset pins are not touched. Logged "VEUX SPK:".
++ * This step: 15 s after boot, through veux_gauge.c's software I2C (this is the charger's bus), a scan
++ * of every address (an address byte and a STOP: nothing is written), then, where an amplifier
++ * answers, its 16-bit register 0x00 (AW88261: chip id 0x2113) and 0x03 (FS19xx: device id). The
++ * reset pins are not touched. Logged "VEUX SPK:".
+  */
+ #include <pexpert/arm64/board_config.h>
+ #if defined(ARM64_BOARD_CONFIG_VEUX)
+@@ -24,219 +24,52 @@
+ #include <kern/sched_prim.h>
+ #include <mach/mach_time.h>
+ 
+-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern void IOSleep(unsigned int milliseconds);
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+-extern void delay(int usec);
+ extern kern_return_t thread_terminate(thread_t);
+ void veux_speaker_start(void);
+ 
+-#define TLMM_PA		0x00500000u	/* TLMM pins: resource 0x400000 + Blair REG_BASE 0x100000 */
+-#define GPIO_CFG(n)	((uint32_t)(n) * 0x1000u)
+-#define GPIO_IO(n)	(GPIO_CFG(n) + 4u)
+-#define SDA		25
+-#define SCL		26
+-#define BB_US		5
+-
+-static vm_offset_t tlmm;
+-
+-static uint32_t
+-rd(uint32_t off)
+-{
+-	return *(volatile uint32_t *)(tlmm + off);
+-}
+-
+-static void
+-wr(uint32_t off, uint32_t v)
+-{
+-	*(volatile uint32_t *)(tlmm + off) = v;
+-	__asm__ volatile("dsb sy" ::: "memory");
+-}
++int veux_i2c_scan(uint32_t sda_pin, uint32_t scl_pin, uint8_t *found, unsigned max);
++int veux_i2c_read16(uint32_t sda_pin, uint32_t scl_pin, uint8_t addr, uint8_t reg, uint16_t *val);
+ 
+ /*
+- * k42: with no pull the bus read SDA low and every address "answered". Android leaves these pins in
+- * their serial function with the SoC's pull-up (cfg 0xb: pull 3 = up): the board has no pull-up of
+- * its own here. So released = GPIO input with the pull-up, low = output 0 (with it).
++ * The bus is the charger's (bq25890 at 0x6a, read by veux_gauge.c, GPIO 4/5): k42/k43 probed GPIO
++ * 25/26 by mistake (another node's pins) and found nothing. Everything here goes through the gauge
++ * driver's software I2C and its lock, so this never meets the charger's reads.
+  */
+-#define PULL_UP	3u
+-static void
+-line(unsigned pin, bool hi)
+-{
+-	wr(GPIO_CFG(pin), hi ? PULL_UP : (0x200u | PULL_UP));
+-}
+-
+-static bool
+-get(unsigned pin)
+-{
+-	return (rd(GPIO_IO(pin)) & 1u) != 0;
+-}
+-
+-static bool
+-scl_rise(void)
+-{
+-	line(SCL, true);
+-	for (unsigned i = 0; i < 1000; i++) {
+-		if (get(SCL)) {
+-			return true;
+-		}
+-		delay(1);
+-	}
+-	return false;
+-}
+-
+-static void
+-bb_start(void)
+-{
+-	line(SDA, true);
+-	delay(BB_US);
+-	scl_rise();
+-	delay(BB_US);
+-	line(SDA, false);
+-	delay(BB_US);
+-	line(SCL, false);
+-	delay(BB_US);
+-}
+-
+-static void
+-bb_stop(void)
+-{
+-	line(SDA, false);
+-	delay(BB_US);
+-	scl_rise();
+-	delay(BB_US);
+-	line(SDA, true);
+-	delay(BB_US);
+-}
+-
+-static bool
+-bb_w(uint8_t b)
+-{
+-	for (int i = 7; i >= 0; i--) {
+-		line(SDA, (b >> i) & 1);
+-		delay(BB_US);
+-		scl_rise();
+-		delay(BB_US);
+-		line(SCL, false);
+-		delay(BB_US);
+-	}
+-	line(SDA, true);
+-	delay(BB_US);
+-	scl_rise();
+-	delay(BB_US);
+-	bool ack = !get(SDA);
+-	line(SCL, false);
+-	delay(BB_US);
+-	return ack;
+-}
+-
+-static uint8_t
+-bb_r(bool ack)
+-{
+-	uint8_t v = 0;
+-	line(SDA, true);
+-	for (int i = 0; i < 8; i++) {
+-		delay(BB_US);
+-		scl_rise();
+-		delay(BB_US);
+-		v = (uint8_t)((v << 1) | (get(SDA) ? 1 : 0));
+-		line(SCL, false);
+-	}
+-	line(SDA, !ack);
+-	delay(BB_US);
+-	scl_rise();
+-	delay(BB_US);
+-	line(SCL, false);
+-	line(SDA, true);
+-	delay(BB_US);
+-	return v;
+-}
+-
+-static bool
+-probe(uint8_t addr)
+-{
+-	bb_start();
+-	bool ok = bb_w((uint8_t)(addr << 1));
+-	bb_stop();
+-	return ok;
+-}
+-
+-/* A 16-bit register, high byte first (both chips' register format). */
+-static bool
+-reg16(uint8_t addr, uint8_t reg, uint16_t *val)
+-{
+-	bb_start();
+-	bool ok = bb_w((uint8_t)(addr << 1)) && bb_w(reg);
+-	if (ok) {
+-		bb_start();
+-		ok = bb_w((uint8_t)((addr << 1) | 1));
+-		if (ok) {
+-			uint8_t hi = bb_r(true);
+-			uint8_t lo = bb_r(false);
+-			*val = (uint16_t)(hi << 8 | lo);
+-		}
+-	}
+-	bb_stop();
+-	return ok;
+-}
++#define SDA		4
++#define SCL		5
+ 
+ static void
+ spk_thread(void *arg, wait_result_t wr_)
+ {
+ 	(void)arg; (void)wr_;
+ 	IOSleep(15000);
+-	tlmm = ml_io_map(TLMM_PA, 0x5b000);
+-	if (!tlmm) {
+-		printf("VEUX SPK: TLMM not mapped\n");
+-		goto out;
+-	}
+-	printf("VEUX SPK: pins before: gpio25 cfg %#x io %#x, gpio26 cfg %#x io %#x\n", rd(GPIO_CFG(SDA)),
+-	    rd(GPIO_IO(SDA)), rd(GPIO_CFG(SCL)), rd(GPIO_IO(SCL)));
+-	wr(GPIO_IO(SDA), 0);
+-	wr(GPIO_IO(SCL), 0);
+-	wr(GPIO_CFG(SDA), PULL_UP);
+-	wr(GPIO_CFG(SCL), PULL_UP);
+-	delay(200);
+-	for (int i = 0; i < 9 && !get(SDA); i++) {
+-		line(SCL, false);
+-		delay(BB_US);
+-		scl_rise();
+-		delay(BB_US);
++	uint8_t found[112];
++	int n = veux_i2c_scan(SDA, SCL, found, sizeof(found));
++	char list[200];
++	unsigned len = 0;
++	list[0] = 0;
++	for (int i = 0; i < n && len + 6 < sizeof(list); i++) {
++		len += (unsigned)snprintf(list + len, sizeof(list) - len, " %#x", found[i]);
+ 	}
+-	bb_stop();
+-	printf("VEUX SPK: bus idle: SDA %d SCL %d\n", get(SDA), get(SCL));
+-	if (!get(SDA) || !get(SCL)) {
+-		printf("VEUX SPK: a line stays low: no scan (it would read every address as answering)\n");
+-		goto release;
+-	}
+-	char found[160];
+-	unsigned n = 0, len = 0;
+-	found[0] = 0;
+-	for (uint8_t a = 0x08; a < 0x78; a++) {
+-		if (probe(a)) {
+-			n++;
+-			if (len + 6 < sizeof(found)) {
+-				len += (unsigned)snprintf(found + len, sizeof(found) - len, " %#x", a);
+-			}
+-		}
+-	}
+-	printf("VEUX SPK: %u addresses answer:%s\n", n, n ? found : " none");
++	printf("VEUX SPK: %d addresses answer on GPIO 4/5:%s\n", n, n > 0 ? list : " none");
+ 	static const uint8_t addrs[] = {0x34, 0x35, 0x36, 0x37};
+ 	for (unsigned i = 0; i < sizeof(addrs); i++) {
+-		uint16_t id0 = 0, id3 = 0;
+-		if (!probe(addrs[i])) {
++		bool there = false;
++		for (int k = 0; k < n; k++) {
++			there |= found[k] == addrs[i];
++		}
++		if (!there) {
+ 			continue;
+ 		}
+-		bool ok0 = reg16(addrs[i], 0x00, &id0);
+-		bool ok3 = reg16(addrs[i], 0x03, &id3);
+-		printf("VEUX SPK: %#x: reg 0x00 = %s%#06x%s, reg 0x03 = %s%#06x\n", addrs[i], ok0 ? "" : "(no ack) ", id0,
+-		    ok0 && id0 == 0x2113 ? " (AW88261)" : "", ok3 ? "" : "(no ack) ", id3);
++		uint16_t id0 = 0, id3 = 0;
++		int e0 = veux_i2c_read16(SDA, SCL, addrs[i], 0x00, &id0);
++		int e3 = veux_i2c_read16(SDA, SCL, addrs[i], 0x03, &id3);
++		printf("VEUX SPK: %#x: reg 0x00 = %#06x (err %d)%s, reg 0x03 = %#06x (err %d)\n", addrs[i], id0, e0,
++		    !e0 && id0 == 0x2113 ? " = AW88261" : "", id3, e3);
+ 	}
+-release:
+-	/* Leave the lines released. */
+-	line(SDA, true);
+-	line(SCL, true);
+-out:
+ 	(void)thread_terminate(current_thread());
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
