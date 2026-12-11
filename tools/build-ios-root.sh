@@ -55,6 +55,12 @@ if [[ ${GPUTEST:-0} == 1 ]]; then
   "$(dirname "$T")/userland/veuxgputest/build.sh" >/dev/null
   torch_arg+=(--gputest "$(dirname "$T")/userland/veuxgputest/out/veuxgputest")
 fi
+# ARCTURUS=1: veux-arcturus-cp (userland/veuxarcturus: HakiOS's Arcturus engine, command-processor stages only)
+# run once at boot, output in the kernel log. Needs SDK= and git (it fetches Arcturus at a pinned commit).
+if [[ ${ARCTURUS:-0} == 1 ]]; then
+  "$(dirname "$T")/userland/veuxarcturus/build.sh" >/dev/null
+  torch_arg+=(--arcturus "$(dirname "$T")/userland/veuxarcturus/out/veux-arcturus-cp")
+fi
 # AUDIO=1: VeuxAudio.driver (userland/veuxaudio), the HAL plug-in with the iPhone X's "Actuator": iOS's
 # vibrations and feedbacks on the motor (kernel with veuxvib=1). Leaves VirtualAudio on. Seen working on
 # the phone 11/12/2026, so on by default; needs SDK= (see userland/veuxaudio/build.sh). AUDIO=0 to leave out.

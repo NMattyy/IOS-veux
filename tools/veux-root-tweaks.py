@@ -2,7 +2,7 @@
 """Apply the VEUX bring-up changes to an iOS root made by tools/mkiosroot.sh.
 
   sudo veux-root-tweaks.py [--system-apps] [--torch LIBVEUXTORCH] [--gputest VEUXGPUTEST]
-                          [--audio VEUXAUDIO_DRIVER] MOUNTED_ROOT
+                          [--arcturus VEUX_ARCTURUS_CP] [--audio VEUXAUDIO_DRIVER] MOUNTED_ROOT
 
 MOUNTED_ROOT is the HFS+ image mounted read-write (Linux: run
 `fsck.hfsplus -fy` on the image, then `mount -t hfsplus -o loop,force`).
@@ -42,6 +42,9 @@ screen (image versions v8-v14 in abujcec/ios-port-veux NOTES.md):
                   through the kernel's VeuxGPU service.
                   Needs a kernel that answers dyld's AMFI policy call (patch 0041) and
                   the boot image made with mkpayload.py --flashlight
+  arcturus        only with --arcturus FILE: veux-arcturus-cp (userland/veuxarcturus: HakiOS's Arcturus
+                  engine, command-processor stages only) in /usr/local/bin, run once at boot like
+                  gputest, output on /dev/console
   activation      mobileactivationd data ark seeded; the actual Activated state
                   comes from its Hactivation branch, selected by the /chosen
                   security-status properties in tools/mkadt.py
@@ -175,26 +178,26 @@ def torch(root, dylib):
     print(f'torch: libveuxtorch.dylib installed, SpringBoard jobs changed: {len(jobs)}')
 
 
-def gputest(root, binary):
+def gputest(root, binary, name='veuxgputest', label='com.veux.gputest'):
     d = os.path.join(root, 'usr/local/bin')
     os.makedirs(d, exist_ok=True)
-    dst = os.path.join(d, 'veuxgputest')
+    dst = os.path.join(d, name)
     shutil.copyfile(binary, dst)
     os.chown(dst, 0, 0)
     os.chmod(dst, 0o755)
     path = os.path.join(root, 'System/Library/xpc/launchd.plist')
     st = os.stat(path)
     plist = load(path)
-    plist['LaunchDaemons']['/System/Library/LaunchDaemons/com.veux.gputest.plist'] = {
-        'Label': 'com.veux.gputest',
-        'ProgramArguments': ['/usr/local/bin/veuxgputest'],
+    plist['LaunchDaemons'][f'/System/Library/LaunchDaemons/{label}.plist'] = {
+        'Label': label,
+        'ProgramArguments': ['/usr/local/bin/' + name],
         'RunAtLoad': True,
         'UserName': 'root',
         'StandardOutPath': '/dev/console',
         'StandardErrorPath': '/dev/console',
     }
     save(path, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
-    print('gputest: veuxgputest installed, run once at boot')
+    print(f'{name} installed, run once at boot')
 
 
 def staged_apps(root):
@@ -226,6 +229,11 @@ def main():
         i = args.index('--audio')
         audio_driver = args[i + 1]
         del args[i:i + 2]
+    arcturus_bin = None
+    if '--arcturus' in args:
+        i = args.index('--arcturus')
+        arcturus_bin = args[i + 1]
+        del args[i:i + 2]
     gputest_bin = None
     if '--gputest' in args:
         i = args.index('--gputest')
@@ -244,6 +252,8 @@ def main():
         torch(root, torch_lib)
     if gputest_bin:
         gputest(root, gputest_bin)
+    if arcturus_bin:
+        gputest(root, arcturus_bin, 'veux-arcturus-cp', 'com.veux.arcturus-cp')
     merge_pref(root, 'com.apple.migration', {
         'LastSystemVersion': BUILD,
         'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD}})
