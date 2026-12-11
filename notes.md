@@ -31,7 +31,10 @@ its answer (fixed in 0071, k41).
 - Audio: the speakers are a pair of Awinic AW88261 amplifiers (0x34, 0x35) or, on other units, FourSemi FS19xx
   (0x36, 0x37), on the I2C bus of qupv3_se10 (gpio25 SDA, gpio26 SCL); the mixer paths (`sku_holi`) feed them from the
   ADSP's secondary MI2S port, through the ADSP's audio service (its `apr_audio_svc` channel opens here already).
-  Step 1 (0072, `veuxspk=1`): which chips answer, read only. HakiOS's legacy redwood port drives the same AW88261
+  Step 1 (0072, `veuxspk=1`): which chips answer, read only. Seen on the phone (k45, after two wrong tries on
+  GPIO 25/26, another node's pins): the bus is GPIO 4/5, the charger's, and **two AW88261** answer at 0x34 and
+  0x35 (chip id 0x2113), with the charger (0x6a) and two chips not yet named (0x4e, 0x66). k45 also registers
+  the HakiosGPU service (0074/0076); a program has not used it yet (needs a root with `GPUTEST=1`). HakiOS's legacy redwood port drives the same AW88261
   the same way (MI2S from the ADSP); a reference for the next steps.
 - GPU: next is a service programs can draw with: Linux msm DRM requests as IOKit user client selectors over
   veux_gpu.c's map, submit and wait (the HakiosGPU design), then Mesa freedreno for the A619.
