@@ -1,0 +1,216 @@
+diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+--- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
++++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+@@ -77,11 +77,13 @@ enum {
+  * screens (UIKit: "No status bar visual provider for screen", the red
+  * rdar://45025538 bar for 360x800 points). The display is therefore
+  * presented as the iPhone X panel, 1125x2436 (375x812 points @3x), and the
+- * whole of it is shown on the 1080x2400 panel, scaled down (1125 -> 1080 across, 2436 -> 2400 down,
+- * nearest pixel: every 25th column and about every 68th row are left out). Until 11/12/2026 only the
+- * centred 1080x2400 part was shown, which cut 22 pixels off each side (on the phone: the battery
+- * icon and the keyboard's outer keys ran off the edges). Boot-arg veuxfb_fit=0 brings the crop back;
+- * veuxfb_native=1 presents the real panel size instead. Touch follows (VeuxHID.cpp).
++ * whole of it is shown on the 1080x2400 panel, scaled down by the same factor both ways (1125 -> 1080,
++ * 2436 -> 2339, centred: black bars of 30 and 31 rows above and below), each panel pixel blended from
++ * the four display pixels around it (veuxfb_smooth=0: the nearest one). On the phone (11/12/2026): the
++ * centred 1080x2400 crop cut 22 pixels off each side (battery icon, the keyboard's outer keys), and the
++ * first fit, 1125 -> 1080 across but 2436 -> 2400 down, nearest pixel, looked stretched and rough.
++ * Boot-arg veuxfb_fit=0 brings the crop back, veuxfb_fit=2 that first stretch; veuxfb_native=1 (the
++ * panel's own size) does not boot. Touch follows (VeuxHID.cpp).
+  */
+ #define VEUX_FB_LOGICAL_W              1125
+ #define VEUX_FB_LOGICAL_H              2436
+@@ -110,7 +112,11 @@ public:
+ 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
+ 	int32_t       fOffX, fOffY;             /* logical origin of the panel (crop) */
+ 	bool          fFit;                     /* scale the logical display onto the panel */
+-	uint16_t     *fColMap;                  /* fFit: panel column -> logical column */
++	uint16_t     *fColMap;                  /* fFit: panel column -> logical column (left of the pair) */
++	uint16_t     *fColW;                    /* fFit: weight of the right one, 0..256 */
++	uint32_t      fScaledW, fScaledH;       /* fFit: the display's size on the panel */
++	uint32_t      fScaledY;                 /* fFit: its first panel row */
++	bool          fSmooth, fBarsCleared;
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
+ 	IOMemoryMap  *fMap;
+ 	VeuxSurface *fSurface;         /* the panel memory as an IOSurface */
+@@ -548,20 +554,44 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	fOffX = (int32_t)(fLogicalW - fWidth) / 2;
+ 	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+-	int fit = 1;
++	int fit = 1, smooth = 1;
+ 	PE_parse_boot_argn("veuxfb_fit", &fit, sizeof(fit));
++	PE_parse_boot_argn("veuxfb_smooth", &smooth, sizeof(smooth));
+ 	if (fit && (fLogicalW != fWidth || fLogicalH != fHeight)) {
++		fScaledW = fWidth;
++		fScaledH = fHeight;
++		fScaledY = 0;
++		if (fit != 2) {
++			/* the same factor both ways: the narrower of the two */
++			uint32_t h = (uint32_t)(((uint64_t)fLogicalH * fWidth + fLogicalW / 2) / fLogicalW);
++			if (h <= fHeight) {
++				fScaledH = h;
++				fScaledY = (fHeight - h) / 2;
++			} else {
++				fScaledW = (uint32_t)(((uint64_t)fLogicalW * fHeight + fLogicalH / 2) / fLogicalH);
++			}
++		}
+ 		fColMap = IONew(uint16_t, fWidth);
+-		if (fColMap != NULL) {
++		fColW = IONew(uint16_t, fWidth);
++		if (fColMap != NULL && fColW != NULL) {
+ 			for (uint32_t x = 0; x < fWidth; x++) {
+-				fColMap[x] = (uint16_t)(((uint64_t)x * fLogicalW + fLogicalW / 2) / fWidth);
++				/* the panel pixel's centre in display pixels, 8 fraction bits */
++				uint64_t f = (((uint64_t)x * 2 + 1) * fLogicalW * 128) / fScaledW;
++				f = f >= 128 ? f - 128 : 0;
++				fColMap[x] = (uint16_t)(f >> 8);
++				fColW[x] = (uint16_t)(smooth ? (f & 0xff) : 0);
++				if (!smooth) {
++					fColMap[x] = (uint16_t)(((uint64_t)x * fLogicalW + fLogicalW / 2) / fScaledW);
++				}
+ 			}
++			fSmooth = smooth != 0;
+ 			fFit = true;
+ 			fOffX = fOffY = 0;
+ 		}
+ 	}
+-	IOLog("VEUX FB: panel %ux%u, presented %ux%u, %s\n", fWidth, fHeight, fLogicalW, fLogicalH,
+-	    fFit ? "scaled to fit" : (fLogicalW != fWidth ? "centre cropped" : "native"));
++	IOLog("VEUX FB: panel %ux%u, presented %ux%u, %s (%ux%u at row %u, %s)\n", fWidth, fHeight, fLogicalW, fLogicalH,
++	    fFit ? "scaled to fit" : (fLogicalW != fWidth ? "centre cropped" : "native"), fScaledW, fScaledH, fScaledY,
++	    fSmooth ? "smoothed" : "nearest pixel");
+ 	fLock = IOLockAlloc();
+ 	fClients = OSArray::withCapacity(4);
+ 	fSurface = veux_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, VEUX_FB_FORMAT_BGRA);
+@@ -780,8 +810,18 @@ AppleCLCD::swap(const uint8_t *rec)
+ 
+ /*
+  * fFit: the layer's rectangle (dx, dy, w x h, logical) from its surface at (sx, sy), scaled onto the
+- * panel: each panel pixel takes the logical pixel nearest to it (fColMap across; rows likewise).
++ * panel's fScaledW x fScaledH at row fScaledY. fSmooth: each panel pixel blended from the four display
++ * pixels around its centre (fColMap/fColW across, the same down); else the nearest one.
+  */
++static inline uint32_t
++veux_mix(uint32_t p, uint32_t q, uint32_t a)
++{
++	uint32_t b = 256u - a;
++	uint32_t rb = (((p & 0x00ff00ffu) * b + (q & 0x00ff00ffu) * a) >> 8) & 0x00ff00ffu;
++	uint32_t ga = ((((p >> 8) & 0x00ff00ffu) * b + ((q >> 8) & 0x00ff00ffu) * a)) & 0xff00ff00u;
++	return rb | ga;
++}
++
+ void
+ AppleCLCD::presentScaled(VeuxSurface *s, int32_t sx, int32_t sy, int32_t dx, int32_t dy, int32_t w, int32_t h)
+ {
+@@ -800,34 +840,65 @@ AppleCLCD::presentScaled(VeuxSurface *s, int32_t sx, int32_t sy, int32_t dx, int
+ 	if (w <= 0 || h <= 0) {
+ 		return;
+ 	}
++	if (!fBarsCleared) {
++		/* the rows above and below the scaled display: black, once (nothing draws there again) */
++		for (uint32_t y = 0; y < fHeight; y++) {
++			if (y < fScaledY || y >= fScaledY + fScaledH) {
++				bzero((void *)(fPixels + (uint64_t)y * fRowBytes), fWidth * 4);
++			}
++		}
++		fBarsCleared = true;
++	}
+ 	uint64_t len = s->memory->getLength();
+-	/* panel rows and columns whose nearest logical pixel is inside the rectangle */
+-	uint32_t py0 = (uint32_t)(((uint64_t)dy * fHeight) / fLogicalH);
+-	uint32_t py1 = (uint32_t)(((uint64_t)(dy + h) * fHeight + fLogicalH - 1) / fLogicalH);
+-	uint32_t px0 = (uint32_t)(((uint64_t)dx * fWidth) / fLogicalW);
+-	uint32_t px1 = (uint32_t)(((uint64_t)(dx + w) * fWidth + fLogicalW - 1) / fLogicalW);
+-	if (py1 > fHeight) {
+-		py1 = fHeight;
++	/* panel rows and columns that show some of the rectangle */
++	uint32_t py0 = fScaledY + (uint32_t)(((uint64_t)dy * fScaledH) / fLogicalH);
++	uint32_t py1 = fScaledY + (uint32_t)(((uint64_t)(dy + h) * fScaledH + fLogicalH - 1) / fLogicalH);
++	uint32_t px0 = (uint32_t)(((uint64_t)dx * fScaledW) / fLogicalW);
++	uint32_t px1 = (uint32_t)(((uint64_t)(dx + w) * fScaledW + fLogicalW - 1) / fLogicalW);
++	if (py1 > fScaledY + fScaledH) {
++		py1 = fScaledY + fScaledH;
+ 	}
+-	if (px1 > fWidth) {
+-		px1 = fWidth;
++	if (px1 > fScaledW) {
++		px1 = fScaledW;
+ 	}
+ 	for (uint32_t py = py0; py < py1; py++) {
+-		int32_t ly = (int32_t)(((uint64_t)py * fLogicalH + fLogicalH / 2) / fHeight) - dy;
++		uint32_t ry = py - fScaledY;
++		int32_t ly;
++		uint32_t wy = 0;
++		if (fSmooth) {
++			uint64_t f = (((uint64_t)ry * 2 + 1) * fLogicalH * 128) / fScaledH;
++			f = f >= 128 ? f - 128 : 0;
++			ly = (int32_t)(f >> 8) - dy;
++			wy = (uint32_t)(f & 0xff);
++		} else {
++			ly = (int32_t)(((uint64_t)ry * fLogicalH + fLogicalH / 2) / fScaledH) - dy;
++		}
+ 		if (ly < 0 || ly >= h) {
+ 			continue;
+ 		}
++		int32_t ly2 = ly + 1 < h ? ly + 1 : ly;
+ 		uint64_t row = (uint64_t)s->offset + (uint64_t)(sy + ly) * s->bytesPerRow;
+-		if (row + (uint64_t)(sx + w) * 4 > len) {
++		uint64_t row2 = (uint64_t)s->offset + (uint64_t)(sy + ly2) * s->bytesPerRow;
++		if (row2 + (uint64_t)(sx + w) * 4 > len) {
+ 			break;
+ 		}
+ 		const uint32_t *in = (const uint32_t *)(src + row);
++		const uint32_t *in2 = (const uint32_t *)(src + row2);
+ 		uint32_t *out = (uint32_t *)(fPixels + (uint64_t)py * fRowBytes);
+ 		for (uint32_t px = px0; px < px1; px++) {
+ 			int32_t lx = (int32_t)fColMap[px] - dx;
+-			if (lx >= 0 && lx < w) {
++			if (lx < 0 || lx >= w) {
++				continue;
++			}
++			if (!fSmooth) {
+ 				out[px] = in[sx + lx];
++				continue;
+ 			}
++			int32_t lx2 = lx + 1 < w ? lx + 1 : lx;
++			uint32_t wx = fColW[px];
++			uint32_t top = veux_mix(in[sx + lx], in[sx + lx2], wx);
++			uint32_t bottom = veux_mix(in2[sx + lx], in2[sx + lx2], wx);
++			out[px] = veux_mix(top, bottom, wy);
+ 		}
+ 	}
+ }
+diff --git a/iokit/Kernel/arm/hid/VeuxHID.cpp b/iokit/Kernel/arm/hid/VeuxHID.cpp
+--- a/iokit/Kernel/arm/hid/VeuxHID.cpp
++++ b/iokit/Kernel/arm/hid/VeuxHID.cpp
+@@ -442,11 +442,13 @@ VeuxHIDTouch::start(IOService *provider)
+ 	int fit = 1;
+ 	PE_parse_boot_argn("veuxfb_fit", &fit, sizeof(fit));
+ 	if (fit && !native) {
+-		/* VeuxFramebuffer.cpp scales the whole presented display onto the panel: a panel pixel
+-		 * stands for the same fraction of the display, so touch is the panel's own fraction. */
++		/* VeuxFramebuffer.cpp scales the whole presented display onto the panel: veuxfb_fit=2 onto all
++		 * of it (touch is the panel's own fraction), else by the same factor both ways, onto 1080x2339
++		 * from row 30 (touch is the fraction of that rectangle; above or below it, its edge). */
+ 		fLogicalW = 1080;
+-		fLogicalH = 2400;
+-		fOffX = fOffY = 0;
++		fLogicalH = fit == 2 ? 2400 : (int)((2436 * 1080 + 1125 / 2) / 1125);
++		fOffX = 0;
++		fOffY = -(2400 - fLogicalH) / 2;
+ 	}
+ 	/* The digitizer covers the main display (backboardd maps it 1:1). */
+ 	setProperty("DisplayIntegrated", kOSBooleanTrue);
+@@ -476,6 +478,11 @@ VeuxHIDTouch::touch(int finger, bool down, int x, int y)
+ 	/* Panel pixels -> the presented 1125x2436 display (VeuxFramebuffer.cpp). */
+ 	IOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
+ 	IOFixed ny = (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
++	if (ny < 0) {
++		ny = 0;
++	} else if (ny > 0xffff) {
++		ny = 0xffff;
++	}
+ 	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
+ 	if (was == down && !moved) {
+ 		IOLockUnlock(fLock);
