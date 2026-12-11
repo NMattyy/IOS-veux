@@ -42,7 +42,7 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 | `.github/workflows/xnu-arm.yml` | the same build on an Apple Silicon runner |
 | `xnu/patches/` | the XNU patches for veux (shim console, UFS root, keys, touch, ...) |
 | `shim/` | the boot shim that loads XNU from Android's boot image format; [shim/README.md](shim/README.md) lists every boot-arg |
-| `tools/` | the Apple device tree and payload tools, the root builder (`build-ios-root.sh`), the log reader (`veux-log-pull.sh`) |
+| `tools/` | the Apple device tree and payload tools, the root builder (`build-ios-root.sh`), the log reader (`veux-log-pull.sh`); for other phones, a minimal root builder (`minimal-build-ios-root.sh`) with only the generic tweaks (`generic-root-tweaks.py`) |
 | [notes.md](notes.md) | what worked, day by day |
 
 The repository holds sources only. Nothing built goes into git, and nothing from Apple or Xiaomi either:
