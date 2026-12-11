@@ -4,6 +4,7 @@
  * 192.168.7.2:5142; the answer comes back on the same connection, which then closes. From the PC:
  *
  *     echo 'ps' | nc 192.168.7.2 5142
+ *     tools/veuxsh.py ps           (the repository's client: also sends files for put)
  *
  * Commands:
  *     ls PATH                  the entries of a directory (type, mode, owner, size, name)
@@ -14,6 +15,13 @@
  *     run PROGRAM [ARGS...]    posix_spawn it, its output and exit status back (30 s at most, then SIGKILL)
  *     sysctl NAME              a string or integer sysctl
  *     ioprop PATH KEY          an IORegistry property, as XML (PATH like IODeviceTree:/product, IOService:/...)
+ *     put PATH [MODE]          write a file: the bytes after the command line, up to the end of the connection
+ *                              (octal MODE, 0644 by default; written beside it, then renamed), e.g.
+ *                              { echo 'put /private/var/veux/t 755'; cat t; } | nc -N 192.168.7.2 5142
+ *     rm PATH                  remove a file
+ *     mkdir PATH
+ *     reboot [fastboot|recovery]   restart now (kernel patch 0052, sysctl kern.veuxreboot); the mode is a request to
+ *                              the bootloader, which may not honour it
  *     help
  *
  * Arguments are separated by spaces; no quoting. Runs as root (launchd job from tools/veux-root-tweaks.py --veuxsh),
@@ -267,6 +275,68 @@ cmd_ioprop(int fd, const char *path, const char *key)
 }
 
 static void
+cmd_put(int fd, const char *path, const char *mode, const char *have, size_t have_len)
+{
+	char tmp[MAXPATHLEN];
+	snprintf(tmp, sizeof(tmp), "%s.veuxsh-put", path);
+	int f = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	if (f < 0) {
+		say(fd, "put: %s: %s\n", tmp, strerror(errno));
+		return;
+	}
+	size_t total = 0;
+	bool ok = true;
+	if (have_len > 0) {
+		ok = write(f, have, have_len) == (ssize_t)have_len;
+		total += have_len;
+	}
+	char buf[16384];
+	while (ok) {
+		struct pollfd pf = {fd, POLLIN, 0};
+		if (poll(&pf, 1, 30000) <= 0) {
+			say(fd, "put: no data for 30 s\n");
+			ok = false;
+			break;
+		}
+		ssize_t n = read(fd, buf, sizeof(buf));
+		if (n == 0) {
+			break;
+		}
+		if (n < 0 || write(f, buf, (size_t)n) != n) {
+			ok = false;
+			break;
+		}
+		total += (size_t)n;
+	}
+	mode_t m = mode ? (mode_t)strtoul(mode, NULL, 8) : 0644;
+	if (close(f) != 0 || !ok || fchmodat(AT_FDCWD, tmp, m & 07777, 0) != 0 || rename(tmp, path) != 0) {
+		say(fd, "put: %s: failed (%s)\n", path, strerror(errno));
+		unlink(tmp);
+		return;
+	}
+	say(fd, "put: %s: %zu bytes, mode %04o\n", path, total, m & 07777);
+}
+
+static void
+cmd_reboot(int fd, const char *mode)
+{
+	int m = 0;
+	if (mode && strcmp(mode, "fastboot") == 0) {
+		m = 1;
+	} else if (mode && strcmp(mode, "recovery") == 0) {
+		m = 2;
+	} else if (mode) {
+		say(fd, "reboot: fastboot or recovery, or nothing\n");
+		return;
+	}
+	say(fd, "reboot: now\n");
+	sync();
+	if (sysctlbyname("kern.veuxreboot", NULL, NULL, &m, sizeof(m)) != 0) {
+		say(fd, "reboot: kern.veuxreboot: %s\n", strerror(errno));
+	}
+}
+
+static void
 serve(int fd)
 {
 	char line[MAX_LINE];
@@ -286,9 +356,17 @@ serve(int fd)
 		}
 	}
 	line[len] = 0;
-	char *nl = strpbrk(line, "\r\n");
+	char *rest = NULL;
+	size_t rest_len = 0;
+	char *nl = memchr(line, '\n', len);
 	if (nl) {
+		rest = nl + 1;
+		rest_len = len - (size_t)(rest - line);
 		*nl = 0;
+	}
+	char *cr = strchr(line, '\r');
+	if (cr) {
+		*cr = 0;
 	}
 	char *argv[MAX_ARGS + 1];
 	int argc = 0;
@@ -298,7 +376,15 @@ serve(int fd)
 	argv[argc] = NULL;
 	if (argc == 0 || strcmp(argv[0], "help") == 0) {
 		say(fd, "ls PATH | cat PATH | stat PATH | ps | kill PID [SIG] | run PROGRAM [ARGS] | sysctl NAME | "
-		    "ioprop PATH KEY\n");
+		    "ioprop PATH KEY | put PATH [MODE] | rm PATH | mkdir PATH | reboot [fastboot|recovery]\n");
+	} else if (strcmp(argv[0], "put") == 0 && (argc == 2 || argc == 3)) {
+		cmd_put(fd, argv[1], argc == 3 ? argv[2] : NULL, rest, rest_len);
+	} else if (strcmp(argv[0], "rm") == 0 && argc == 2) {
+		say(fd, unlink(argv[1]) == 0 ? "ok\n" : "rm: failed\n");
+	} else if (strcmp(argv[0], "mkdir") == 0 && argc == 2) {
+		say(fd, mkdir(argv[1], 0755) == 0 ? "ok\n" : "mkdir: failed\n");
+	} else if (strcmp(argv[0], "reboot") == 0 && argc <= 2) {
+		cmd_reboot(fd, argc == 2 ? argv[1] : NULL);
 	} else if (strcmp(argv[0], "ls") == 0 && argc == 2) {
 		cmd_ls(fd, argv[1]);
 	} else if (strcmp(argv[0], "cat") == 0 && argc == 2) {
