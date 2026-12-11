@@ -1,0 +1,113 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -914,6 +914,101 @@ gpu_ring_free(void)
+ 	return (rptr - gs.wptr - 1u) & (GPU_RING_WORDS - 1u);
+ }
+ 
++/*
++ * CP_MEMCPY by size, the command Arcturus (HakiOS's engine) starts with. On k57 (11/12/2026) its first submission, two
++ * CP_MEMCPY of 0x10000 and 0xe848 words (500000 bytes) then CP_WAIT_MEM_WRITES and CP_WAIT_FOR_ME, never finished:
++ * the command buffer read in full, the CP busy, no fault, no memory traffic. Arcturus was written for the Adreno
++ * 7c+ Gen3's firmware; this is the A619's. One test per size, smallest first; the first that does not finish stops the
++ * rest (there is no GPU recovery yet, so it is also the last thing the GPU does this boot). If 0xffff words copy and
++ * 0x10000 does not, the firmware takes the size as 16 bits and 0x10000 is a copy of "0" words, which does not end.
++ * Boot-arg veuxgpumemcpy=0 skips it.
++ */
++static bool
++gpu_memcpy_one(uint32_t *ib, uint64_t ibpa, uint32_t *src, uint64_t src_gpu, uint32_t *dst, uint64_t dst_gpu,
++    uint32_t n, const char *what)
++{
++	for (uint32_t i = 0; i < n + 16u; i++) {
++		src[i] = 0x5a000000u ^ (i * 2654435761u);
++		dst[i] = 0xdeadbeefu;
++	}
++	flush_dcache((vm_offset_t)src, (n + 16u) * 4u, 0);
++	flush_dcache((vm_offset_t)dst, (n + 16u) * 4u, 0);
++	ib[0] = gpu_pkt7(0x75, 5);		/* CP_MEMCPY */
++	ib[1] = n;
++	ib[2] = (uint32_t)src_gpu;
++	ib[3] = (uint32_t)(src_gpu >> 32);
++	ib[4] = (uint32_t)dst_gpu;
++	ib[5] = (uint32_t)(dst_gpu >> 32);
++	ib[6] = gpu_pkt7(0x12, 0);		/* CP_WAIT_MEM_WRITES */
++	ib[7] = gpu_pkt7(0x13, 0);		/* CP_WAIT_FOR_ME */
++	flush_dcache((vm_offset_t)ib, 64, 0);
++	uint64_t a = ibpa;
++	uint32_t words = 8;
++	uint64_t t0 = mach_absolute_time();
++	uint32_t seq = gpu_submit(&a, &words, 1);
++	bool ok = seq && veux_gpu_wait(seq, 1000);
++	uint64_t ns = 0;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	flush_dcache((vm_offset_t)dst, (n + 16u) * 4u, 0);
++	uint32_t bad = 0, first_bad = 0, past = 0;
++	for (uint32_t i = 0; i < n; i++) {
++		if (dst[i] != src[i]) {
++			if (bad++ == 0) {
++				first_bad = i;
++			}
++		}
++	}
++	for (uint32_t i = n; i < n + 16u; i++) {
++		past += dst[i] != 0xdeadbeefu;
++	}
++	printf("VEUX GPU: memcpy %#x words %s: %s in %llu us, %u words wrong (first %u: %#x), %u words past the end touched\n",
++	    n, what, ok ? "done" : "NOT DONE", ns / 1000, bad, first_bad, bad ? dst[first_bad] : 0, past);
++	if (!ok) {
++		gpu_cp_dump(gs.gpu, "memcpy");
++	}
++	return ok && bad == 0 && past == 0;
++}
++
++static void
++gpu_memcpy_test(void)
++{
++	uint32_t on = 1;
++	(void)PE_parse_boot_argn("veuxgpumemcpy", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	const uint32_t max = 0x10000u;
++	uint64_t ibpa, spa, dpa;
++	uint32_t *ib = (uint32_t *)gpu_contig(0x1000, &ibpa);
++	uint32_t *src = (uint32_t *)gpu_contig((max + 1024u) * 4u, &spa);
++	uint32_t *dst = (uint32_t *)gpu_contig((max + 1024u) * 4u, &dpa);
++	if (!ib || !src || !dst) {
++		printf("VEUX GPU: memcpy test: no memory\n");
++		return;
++	}
++	if (!gpu_memcpy_one(ib, ibpa, src, spa, dst, dpa, 16, "(physical)")) {
++		return;
++	}
++	if (gmmu.on) {
++		uint64_t sva = GMMU_USER_VA + 0x8000, dva = GMMU_USER_VA + 0x9000;
++		if (veux_gpu_map(sva, spa, 0x1000, true) && veux_gpu_map(dva, dpa, 0x1000, false)) {
++			bool ok = gpu_memcpy_one(ib, ibpa, src, sva, dst, dva, 16, "(through the tables)");
++			veux_gpu_unmap(sva, 0x1000);
++			veux_gpu_unmap(dva, 0x1000);
++			if (!ok) {
++				return;
++			}
++		}
++	}
++	static const uint32_t sizes[] = { 0x400, 0x8000, 0xffff, 0x10000 };
++	for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
++		if (!gpu_memcpy_one(ib, ibpa, src, spa, dst, dpa, sizes[i], "(physical)")) {
++			return;
++		}
++	}
++	printf("VEUX GPU: memcpy test: every size copied\n");
++}
++
+ /*
+  * Ready for programs (VeuxGPU, HakiosGPU) only once the kernel's own first command buffer has gone through. On the
+  * phone (k43, k49, k50, 11/12/2026) veuxgputest, started by launchd while the GPU was still being brought up, got its
+@@ -1225,6 +1320,7 @@ gpu_submit_setup(vm_offset_t gpu, uint32_t *rb, uint64_t rb_pa)
+ 	if (gmmu.on) {
+ 		gpu_mmu_test();
+ 	}
++	gpu_memcpy_test();
+ 	gs.open = gs.ready;
+ 	printf("VEUX GPU: open to programs: %s\n", gs.open ? "yes" : "no");
+ }
