@@ -4,6 +4,14 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 13/12/2026 (k83): Bluetooth's download in 4.4 s; its address at boot
+
+- 0060: the UART went to 460800 baud (EDL_SET_BAUDRATE code 7, divider 1) and the ROM patch went in 2901 ms; patch
+  and NVM 4447 ms in all. After the NVM the chip answered no HCI_Reset at 460800: it had gone back to 115200, as the
+  NVM's UART tag says (bt_nvm_fix); the host followed and HCI_Reset answered. The firmware runs as before.
+- 0059: the NVM's address (tag 2) and the controller's: "the same". Published at boot, so neither MobileGestaltHelper
+  nor SpringBoard was restarted (0 and 0).
+
 ## 13/12/2026: charging slowly; the USB network after a replug
 
 - The user: a 120 W charger gives about 2% in half an hour. On the PC the charger reads `input 4900 mV (type 1),
