@@ -1,5 +1,4 @@
 diff --git a/graphics/arcturus/include/arcturus-engine/a6xx.hpp b/graphics/arcturus/include/arcturus-engine/a6xx.hpp
-index 66245078..48bb19a7 100644
 --- a/graphics/arcturus/include/arcturus-engine/a6xx.hpp
 +++ b/graphics/arcturus/include/arcturus-engine/a6xx.hpp
 @@ -27,14 +27,14 @@ namespace arcturus::engine::a6xx {
@@ -76,7 +75,6 @@ index 66245078..48bb19a7 100644
  // hardware binning (fd6_gmem.cc emit_binning_pass, update_vsc_pipe, fd6_emit_tile_prep): the binning pass runs every draw's
  // vertex stage once over the whole window and the VSC writes, for each pipe of bins, which draws and primitives reach
 diff --git a/graphics/arcturus/include/arcturus-engine/compute.hpp b/graphics/arcturus/include/arcturus-engine/compute.hpp
-index 94968766..d8930e95 100644
 --- a/graphics/arcturus/include/arcturus-engine/compute.hpp
 +++ b/graphics/arcturus/include/arcturus-engine/compute.hpp
 @@ -110,7 +110,7 @@ static_assert(kTableIbosAt + kMaxIbos * 64 <= kTableTexConstAt && kTableTexConst
@@ -89,7 +87,6 @@ index 94968766..d8930e95 100644
      bool invalidate = true;     // CP_EVENT_WRITE CACHE_INVALIDATE before the dispatch (Gallium's barrier)
      bool marker = true;         // CP_SET_MARKER RM6_COMPUTE
 diff --git a/graphics/arcturus/src/command.cpp b/graphics/arcturus/src/command.cpp
-index 316d8d1f..5da59adb 100644
 --- a/graphics/arcturus/src/command.cpp
 +++ b/graphics/arcturus/src/command.cpp
 @@ -21,7 +21,10 @@ constexpr uint32_t kFillHead = 64;                 // words written by CP_MEM_WR
@@ -115,3 +112,53 @@ index 316d8d1f..5da59adb 100644
  }  // namespace
  
  std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave, PrivateMemory* out, std::string* why) {
+diff --git a/graphics/arcturus/tools/mesa/air/air_module.c b/graphics/arcturus/tools/mesa/air/air_module.c
+--- a/graphics/arcturus/tools/mesa/air/air_module.c
++++ b/graphics/arcturus/tools/mesa/air/air_module.c
+@@ -623,6 +623,18 @@ read_constants_block(struct reader *r)
+       case CST_CODE_INTEGER:
+          if (e.num_ops < 1)
+             return fail(r, "INTEGER constant without a value");
++         if (cur->kind == AIR_TYPE_VECTOR && cur->elem && cur->elem->kind == AIR_TYPE_INT) {
++            /* veux: llvm-as 23 writes a splat <N x iM> as one INTEGER record of the vector's type: as DATA, N copies */
++            if (!(c = new_constant(r, cur, AIR_CONST_DATA)))
++               return false;
++            c->data = rzalloc_array(r->m, uint64_t, MAX2(cur->count, 1));
++            if (!c->data)
++               return fail(r, "no memory for a splat of %u elements", (unsigned)cur->count);
++            c->num_elems = cur->count;
++            for (unsigned i = 0; i < cur->count; i++)
++               c->data[i] = truncate_to(cur->elem, (uint64_t)decode_signed(e.ops[0]));
++            break;
++         }
+          if (!(c = new_constant(r, cur, AIR_CONST_INT)))
+             return false;
+          c->u = truncate_to(cur, (uint64_t)decode_signed(e.ops[0]));
+@@ -632,6 +644,19 @@ read_constants_block(struct reader *r)
+       case CST_CODE_FLOAT:
+          if (e.num_ops < 1)
+             return fail(r, "FLOAT constant without a value");
++         if (cur->kind == AIR_TYPE_VECTOR && cur->elem && air_type_is_float(cur->elem)) {
++            /* veux: llvm-as 23 writes a splat <N x float> as one FLOAT record of the vector's type: as DATA (the
++             * elements' bit patterns, as a ConstantDataVector holds them), N copies */
++            if (!(c = new_constant(r, cur, AIR_CONST_DATA)))
++               return false;
++            c->data = rzalloc_array(r->m, uint64_t, MAX2(cur->count, 1));
++            if (!c->data)
++               return fail(r, "no memory for a splat of %u elements", (unsigned)cur->count);
++            c->num_elems = cur->count;
++            for (unsigned i = 0; i < cur->count; i++)
++               c->data[i] = e.ops[0];
++            break;
++         }
+          if (!air_type_is_float(cur))
+             return fail(r, "FLOAT constant of a non-float type");
+          if (!(c = new_constant(r, cur, AIR_CONST_FLOAT)))
+@@ -2181,6 +2206,7 @@ read_module_block(struct reader *r)
+       case MODULE_CODE_VSTOFFSET:
+       case MODULE_CODE_HASH:
+       case MODULE_CODE_GCNAME:
++      case 20: /* veux: MODULE_CODE_GUIDLIST, written by llvm-as 23: function GUIDs, nothing the compiler reads */
+          break;
+       default:
+          return fail(r, "unsupported module record %u", e.id);

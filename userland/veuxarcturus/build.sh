@@ -25,6 +25,23 @@ grep -q "kChipId = 0x06010900" "$SRC/graphics/arcturus/include/arcturus-engine/a
 	! grep -q "cb->stream_.waitForMe();" "$SRC/graphics/arcturus/src/command.cpp" ||
 	{ echo "a619.patch did not apply" >&2; exit 1; }
 A=$SRC/graphics/arcturus
+# The kernels the probes run (validation/fixtures) are compiled by Mesa's ir3 for a chip: upstream's are for the A635.
+# Some of those hang the 619 (12/12/2026: chain160_air, tex_sample_gid), so they are compiled again here for chip
+# 0x06010900, with a host build of Mesa 25.0.7 and the AIR front end (Arcturus's tools/mk-mesa-host.sh: needs meson,
+# ninja, bison, flex and libdrm-devel; XNUDEPS is where it builds, default ~/ios-veux/work/xnudeps). FIXTURES=0 skips
+# it and keeps the A635 fixtures (the compute and draw probes then hang the GPU).
+if [[ ${FIXTURES:-1} != 0 ]]; then
+	export XNUDEPS=${XNUDEPS:-$HOME/ios-veux/work/xnudeps}
+	mkdir -p "$XNUDEPS"
+	# (only the fixtures upstream has: some kernels, as clz_id, are compiled on the phone from their bitcode and have none)
+	(cd "$A" && bash tools/mk-mesa-host.sh >/dev/null && rm -f out/host/ir3_compiler &&
+		make -s out/host/ir3-kernel out/host/ir3_compiler && touch tools/kernels/*.asm tools/kernels/*.ll &&
+		make -s CHIP_ID=0x06010900 $(ls validation/fixtures/*.hpp | grep -v '_bc.hpp$') >/dev/null)
+	if grep -l "chip id 0x6030500" "$A"/validation/fixtures/*.hpp; then
+		echo "fixtures above still compiled for the A635" >&2
+		exit 1
+	fi
+fi
 CXX=(clang++ -target arm64-apple-ios16.0 -isysroot "$SDK" -std=c++17 -O2 -Wall -Wextra -I"$A/include" -I"$A")
 mkdir -p out/obj
 for f in pm4 gpu command compute texture render link compiler metallib c_api fake_gpu iokit_transport; do
@@ -32,4 +49,7 @@ for f in pm4 gpu command compute texture render link compiler metallib c_api fak
 done
 "${CXX[@]}" -fuse-ld=lld -Wl,-adhoc_codesign -o out/veux-arcturus-cp probe-cp.cpp out/obj/*.o \
 	-framework IOKit -framework CoreFoundation -framework IOSurface
-echo out/veux-arcturus-cp
+# Arcturus's own hardware probe (tools/probe.cpp): compute, textures, draws, GMEM, each checked against its rule
+"${CXX[@]}" -I"$A/validation" -fuse-ld=lld -Wl,-adhoc_codesign -o out/veux-arcturus-probe "$A/tools/probe.cpp" out/obj/*.o \
+	-framework IOKit -framework CoreFoundation -framework IOSurface
+echo out/veux-arcturus-cp out/veux-arcturus-probe

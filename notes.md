@@ -4,6 +4,22 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 12/12/2026 (k68): Arcturus's hardware probe: compute, textures and draws on the A619
+
+- tools/probe.cpp built for the phone (build.sh: out/veux-arcturus-probe). With upstream's fixtures (compiled by ir3
+  for the A635) the first long program, chain160_air, hung the GPU and every later test failed after it.
+- The fixtures compiled again for chip 0x06010900 (Mesa 25.0.7 host build, tools/mk-mesa-host.sh; needs meson and
+  libdrm-devel). llvm-as 23 writes two things the AIR reader refused: module record 20 (GUIDLIST) and splat vector
+  constants as one INTEGER/FLOAT record of the vector's type; a619.patch now reads both.
+- With all 75 fixtures for the 619: 164 checks pass before the first hang. Compute: programs of 103-500 units with
+  64 preloaded, private and threadgroup memory, pointer phis, indirect dispatch, up to 262144 words. Textures:
+  tex_fill (R32Uint, RGBA32Uint, RGBA16Float), tex_copy through isaml, samplers. Draws: tri_flat (one, the pair,
+  half viewport), tri_cflat, tri_color, tri_attr in three vertex formats, clears in 7 formats, 6 blend modes and a
+  write mask, tri_tex (2D, ASTC LDR and HDR, 3D, 2D array, cube, cube array, 1D array, 1D), depth Less + write.
+- Failed without a hang: bicubic (Linux sets the bicubic weights only from the A650 on), and "a depth test with no
+  depth attachment" accepted (Arcturus's own check).
+- First hang: framebuffer fetch in GMEM (tiled rendering). Everything after it failed with the GPU hung.
+
 ## 12/12/2026 (k68): the first shader writes memory
 
 - k68 = the merged series (0037-0044), built by CI. SP/TP powered at boot.
