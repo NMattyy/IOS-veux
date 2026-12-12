@@ -20,6 +20,13 @@ phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/
 - iOS 16.7's QuartzCore default.metallib (taken from the phone), compiled on the PC by Arcturus's sweep: vertex 39 of
   39, fragment 95 of 95, kernel 3 of 7 (the 4 others are tile shaders, which CoreAnimation asks only of a GPU with
   tile support).
+- backboardd on Metal (boot-args veuxmetal=1 metal_ws=1, k79): backboardd starts before the GPU is open to programs
+  (stages 11 and 12), gets EIO for its submission queue and ends on signal 11; launchd restarts it, 7 times. The one
+  started after the GPU was open (pid 275) took the device, read QuartzCore's default.pipelinelib (451 variants,
+  986 pipelines), compiled its pipelines and stayed up (minutes; ps). The GPU's ring went from 27 (the kernel's
+  own tests) to 0x83 and then stood still while nothing on the screen changed. Whether the screen is right was not
+  seen (nobody at the phone). To do: backboardd should not be given the device before the GPU is open (wait,
+  or no device), and a look at the screen.
 - Boot-args are cut at about 620 characters: with all of bootargs.sh, `metal_procs=veuxmtl` arrived as `veuxm`. For
   Metal runs, the Bluetooth trace boot-args (bt_trace, veuxsample, veuxiolog, veuxexitbt) were left out.
 
