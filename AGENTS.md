@@ -14,9 +14,9 @@ boot the phone lives here.
   switches, which the user allowed.
 - Only claim what a log, capture or pushed doc shows. "Builds", "host-tested" and "seen on the phone" are three
   different statements.
-- Three build workflows run on each patch push (`xnu.yml`, `xnu-intel-cache.yml`, `xnu-arm.yml`); a new run of a
-  workflow cancels its own run in progress. Use the first kernel that builds, then cancel the other runs of that
-  commit, but never `xnu-intel-cache.yml` (it must finish to fill its cache).
+- Three build workflows run on each patch push (`xnu.yml`, `xnu-intel-cache.yml`, `xnu-arm.yml`). Never cancel a
+  build, neither by hand nor through `concurrency: cancel-in-progress`: every run finishes, even when a newer push
+  started its own. Use the first kernel that builds. A commit that changes only a workflow file says `[skip ci]`.
 
 ## iOSOnAnd tracker
 
