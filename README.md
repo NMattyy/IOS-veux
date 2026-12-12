@@ -16,17 +16,17 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 | What | State |
 | --- | --- |
 | Boot to the lock screen and the Home Screen | Works; the first boot of a new root takes ~15 min |
-| CPU | All 8 cores at full speed with `cpus=8 veuxcpufreq=1` (2.2 GHz A78, 1.8 GHz A55), with a temperature limit |
+| CPU | All 8 cores at full speed with `cpus=8` (2.2 GHz A78, 1.8 GHz A55), with a temperature limit |
 | GPU (Adreno 619) | In progress: the GPU runs compute, textures and draws (Arcturus's hardware probe, no failures), and iOS's Metal finds it (`veuxmetal=1`) and runs a blit through it; the interface is still drawn by the CPU (CoreAnimation on Metal draws no frame yet) |
 | Wi-Fi, Modem | Not working (In progress): the modem boots (`veuxmodem=1`) and opens its storage service (rmtfs), then stops; no Wi-Fi yet |
 | Display | Works; Auto-brightness doesn't |
 | Touch (Goodix GT9896) | Works |
 | Buttons (Power, Volume up, Volume down) | Work |
-| Bluetooth (Qualcomm WCN39xx) | Works: pairs with a phone and with headphones, which play audio (`veuxrpmbt=1 veuxbtfw=1 veuxbthost=1`); the Control Center toggle needs xnu 0058/0059 (address published at boot) |
+| Bluetooth (Qualcomm WCN39xx) | Works: pairs with a phone and with headphones, which play audio (on by default, `veuxbt=0` turns it off); the Control Center toggle needs xnu 0058/0059 (address published at boot) |
 | Battery level, Charging | Battery level and charger state work; normal charging works, fast charging doesn't |
 | Camera | Not working |
 | Sound, Mic | In progress: Bluetooth headphones play; the phone's own speaker and mic are not done |
-| Vibration (AW8624) | Working: iOS haptics drive the motor (`veuxvib=1`, root built with `AUDIO=1`); on/off only, no waveform shaping |
+| Vibration (AW8624) | Working: iOS haptics drive the motor (on by default, root built with `AUDIO=1`); on/off only, no waveform shaping |
 | Sensors | Not working (In progress) |
 | Temperatures | Work |
 | Date and time | Work |
@@ -137,10 +137,15 @@ python3 tools/mkadt.py shim/out/veux.adt --highmem
 # kernel + device tree + boot-args -> shim boot image
 python3 tools/mkpayload.py ci/veux-kernel/kernel.development.veux.unstripped shim/out/veux.adt shim/out/payload.bin \
     --logo ~/veux/ipsw/applelogo@3x~iphone.im4p \
-    --cmdline 'debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 veuxfb_noconsole=1 veuxfb_hz=30 veuxtouchrawx=8640 veuxtouchrawy=19200 veuxcpufreq=1'
+    --cmdline 'debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 veuxfb_hz=30'
 (cd shim && ./build.sh ../shim/out/payload.bin)      # -> shim/out/shim-boot.img (~22 MB)
 python3 tools/unpack_bootv2.py shim/out/shim-boot.img shim/out/check && cmp shim/out/check/ramdisk shim/out/payload.bin
 ```
+
+What works is on by default: the writable disk and root, full CPU speed, the touch range, USB networking, vibration,
+Bluetooth, and the GPU and ADSP when their firmware is given (`--gpufw`, `--zapfw`, `--adspfw`). A kernel older than
+xnu 0021 also needs `ufsrw=1 rootrw=1 veuxfb_noconsole=1 veuxtouchrawx=8640 veuxtouchrawy=19200 veuxcpufreq=1` in
+the line above. All the boot-args are in [shim/README.md](shim/README.md).
 
 ### 5. The iOS root
 
@@ -222,8 +227,7 @@ build is needed):
 | Boot-arg | Effect |
 | --- | --- |
 | `veuxconsole=1` | kernel and iOS boot text is drawn on the screen again |
-| `veuxverbose=1` | the log also gets one line per event: every program started, AppleKeyStore calls, IOKit lookups, touches, graphics surfaces |
-| `ufslogsecs=N` | the log is written to the disk every N seconds (default 10); 1 shows the last line before a freeze |
+| `veuxdebug=1` | the log also gets one line per event (every program started, AppleKeyStore calls, IOKit lookups, touches, graphics surfaces), traces of SpringBoard and backboardd, and is written to the disk every second instead of every 10 |
 
 ### Date and time
 
@@ -245,11 +249,11 @@ until the clock chip loses power (a fully drained battery).
 | `fastboot boot` answers "unknown command" | normal on veux: flash to `boot_b` instead |
 | Fastboot hangs after flashing `userdata` | Power + Volume down, then continue |
 | Apple logo forever, on later boots too | the root has empty files: rebuild it with the new apfs-fuse (step 1) |
-| Touch lands in the wrong place | the boot-args `veuxtouchrawx=8640 veuxtouchrawy=19200` are missing |
+| Touch lands in the wrong place | a kernel before xnu 0021 needs the boot-args `veuxtouchrawx=8640 veuxtouchrawy=19200` |
 | Date and time not correct | If you can access date and time setting from iOS, fix it from there |
 | Only Settings, App Store, Safari, Phone and Photos on the Home Screen | rebuild the root with `SYSTEM_APPS=1` (step 5) |
 | iOS shows only 20 GB of storage | rebuild the root with `SIZE=` (step 5) |
-| Phone slow | use `cpus=8 veuxcpufreq=1` (step 4) |
+| Phone slow | use `cpus=8` (step 4); a kernel before xnu 0021 also needs `veuxcpufreq=1` |
 | `fastboot flash userdata` with the raw `.img` ends in `std::bad_alloc` | flash the `.simg` |
 
 ### Back to Android
