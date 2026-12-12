@@ -13,8 +13,13 @@ phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/
 - veuxmtl, as `veuxm` (metal_procs=veuxm): device "Adreno 642L (Arcturus Engine 2.0, chip 0x6010900)" (the name is
   now the 619's), a 64 KiB shared buffer, a command queue, a blit fill of 0xAB: command buffer status 4
   (completed), 65536 of 65536 bytes right. SpringBoard, not named, got no device and went on as before.
-- No shaders yet: the plug-in is built without Mesa ("every pipeline will be refused"). Next: Mesa's ir3 cross-built
-  for iOS arm64 (Arcturus's tools/mk-mesa.sh), then a compute and a draw through Metal, then backboardd (metal_ws=1).
+- Shaders: build.sh now cross-builds Mesa 25.0.7's compiler (Arcturus's tools/mk-mesa.sh, arm64, through an
+  xnu-clang wrapper) and links it into the plug-in and the probe. On the phone the probe compiles 10 of 11 fixture
+  kernels to the same words as the host; tex_fill.ll comes out different (96 words), not yet looked at. A kernel
+  compiled on the phone runs right (1024 of 1024).
+- iOS 16.7's QuartzCore default.metallib (taken from the phone), compiled on the PC by Arcturus's sweep: vertex 39 of
+  39, fragment 95 of 95, kernel 3 of 7 (the 4 others are tile shaders, which CoreAnimation asks only of a GPU with
+  tile support).
 - Boot-args are cut at about 620 characters: with all of bootargs.sh, `metal_procs=veuxmtl` arrived as `veuxm`. For
   Metal runs, the Bluetooth trace boot-args (bt_trace, veuxsample, veuxiolog, veuxexitbt) were left out.
 
