@@ -85,4 +85,7 @@ cp "$A/runtime/ArcturusEngine.plist" "$B/Info.plist"
 # and the program that asks Metal for that device (userland/veuxmtl)
 clang -target arm64-apple-ios16.0 -isysroot "$SDK" -fno-objc-arc -O2 -Wall -fuse-ld=lld -Wl,-adhoc_codesign \
 	-o out/veuxmtl ../veuxmtl/veuxmtl.m -framework Foundation -framework Metal
-echo out/veux-arcturus-cp out/veux-arcturus-probe "$B" out/veuxmtl
+# and CoreAnimation's Metal renderer off the screen, a CARenderer into a texture (userland/veuxca)
+clang -target arm64-apple-ios16.0 -isysroot "$SDK" -fobjc-arc -O2 -Wall -fuse-ld=lld -Wl,-adhoc_codesign \
+	-o out/veuxca ../veuxca/veuxca.m -framework Foundation -framework Metal -framework QuartzCore -framework CoreGraphics
+echo out/veux-arcturus-cp out/veux-arcturus-probe "$B" out/veuxmtl out/veuxca

@@ -1,0 +1,30 @@
+diff --git a/iokit/Kernel/arm/VeuxBattery.cpp b/iokit/Kernel/arm/VeuxBattery.cpp
+--- a/iokit/Kernel/arm/VeuxBattery.cpp
++++ b/iokit/Kernel/arm/VeuxBattery.cpp
+@@ -124,6 +124,26 @@ charger_manage(int batt_dc)
+ 	    veux_charger_read(0x13, &lim) || veux_charger_read(0x0b, &st)) {
+ 		return;
+ 	}
++	/*
++	 * The input limit. The bq25890 sets it from what it finds on D+/D- (VBUS_STAT): 500 mA for a computer's port
++	 * (type 1) and for an adapter it does not know (type 5), which is what a USB-C charger looks like here: it says
++	 * its current on CC, read by another chip. On 12/12/2026 a 120 W charger gave about 2% in half an hour (user): with
++	 * the screen on, 500 mA at 5 V is about what the phone draws. So with veuxcharge=2, for every type but a computer's
++	 * port (1) and OTG (7), 2000 mA (REG00 IINLIM 5:0: 100 + 50n mA, 38), and EN_ILIM (bit 6) off so that the ILIM
++	 * pin's resistor does not cap it. The chip's own input voltage regulation (VINDPM) takes the current down if the
++	 * charger cannot give it. Fast charging (the charge pumps, USB PD) is not this.
++	 */
++	if (veux_charge_mode >= 2 && (vb & 0x80u)) {
++		unsigned type = st >> 5;
++		if (type >= 2 && type <= 6) {
++			uint8_t r0;
++			if (veux_charger_read(0x00, &r0) == 0 && (r0 & 0x7fu) != 38u) {
++				int e = charger_rmw(0x00, 0x7fu, 38u);
++				IOLog("VEUX CHARGER: input type %u: limit %u -> 2000 mA, ILIM pin off (%s)\n", type,
++				    100u + 50u * (r0 & 0x3fu), e ? "NOT taken" : "taken");
++			}
++		}
++	}
+ 	static uint32_t last = 0xffffffffu;
+ 	unsigned vbus = (vb & 0x80u) ? 2600u + 100u * (vb & 0x7fu) : 0u;
+ 	uint32_t key = ((uint32_t)(st >> 5) << 24) | ((vbus / 500u) << 16) | (((ic & 0x7fu) / 4u) << 8) | (lim & 0x3fu);

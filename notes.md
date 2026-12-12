@@ -4,6 +4,16 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 13/12/2026: charging slowly; the USB network after a replug
+
+- The user: a 120 W charger gives about 2% in half an hour. On the PC the charger reads `input 4900 mV (type 1),
+  limit 500 mA, charge 100-200 mA`: the bq25890 limits the input by what it finds on D+/D-, and the phone with its
+  screen on draws about that. With the 120 W charger the type was not read (below). 0061 raises the limit to 2 A
+  for every type but a computer's port.
+- After the user unplugged the PC's cable and plugged it back (twice), the phone enumerated again (1209:0001) but
+  the USB network did not work: the PC's interface counted thousands of receive errors and no packet. A bug of the
+  phone's USB device side on a reconnect; not looked at yet.
+
 ## 12/12/2026 (k79–k81): Bluetooth headphones play; the Bluetooth address at boot
 
 - The user, k79: Bluetooth headphones connected and played audio (Settings' ringtones), with 0055 (Skywalk
