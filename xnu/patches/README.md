@@ -85,6 +85,8 @@ brackets, for the notes and commits written before that.
 | 0059 | Bluetooth address at boot | The address is chosen in veux_bt_init, before launchd: tag 2 of the NVM file (image/apnv10.bin on bluetooth_a), else a random static one given to the controller later; put in /chosen at once, so MobileGestalt's bluetooth is true from SpringBoard's first question. When the controller runs, the restarts of 0051/0058 happen only if the address changed. Not yet seen. |
 | 0060 | Bluetooth UART at 460800 for the download | The ROM patch (56 KB, 231 segments) and the NVM are sent at 460800 baud (EDL_SET_BAUDRATE 0xfc48, code 7, then the host's divider 1 of 7372800 Hz), then the UART goes back to 115200 for the hand-over. Boot-arg veuxbtbaud (0 or 115200: off); the download's time is logged. Not yet seen. |
 | 0061 | Charger input limit 2 A for wall adapters | With veuxcharge=2, for every bq25890 input type but a computer's port (1) and OTG (7), REG00 IINLIM 2000 mA and EN_ILIM off; VINDPM takes it down for a weak charger. A 120 W charger gave about 2% in half an hour (500 mA limit). Not yet seen. |
+| 0062 | USB network after a replug | On a bus reset or a disconnect the data endpoints are ended (End Transfer), turned off and the send queue dropped, so the host's next SET_CONFIGURATION sets them up again; before, a replug enumerated but no frame passed. Not yet seen. |
+| 0063 | Bluetooth earlier | The RPM requests for the Bluetooth supplies 3 s after the storage instead of 30 (boot-arg veuxrpmdelay), and the Bluetooth thread waits for their acks instead of a fixed 60 s. If the controller still comes after SpringBoard, SpringBoard is restarted once (k83: the address at boot alone left the Control Center toggle dimmed). Not yet seen. |
 
 ## Order
 

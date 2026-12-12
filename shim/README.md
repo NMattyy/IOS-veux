@@ -101,7 +101,8 @@ These are for working on the port; a normal boot does not need them.
 | `veuxrpm=N` | 0 | RPM memory reads: 1 and 2 freeze the phone (still being studied) |
 | `veuxusb=N` | 1 | USB: 0 off; 1 report its state; 2 also start the USB device |
 | `veuxusblog=0` | 1 | no USB log lines |
-| `veuxbt=0`, `veuxbtdelay=N` | 1, 0 | Bluetooth bring-up: skip it; wait N seconds first |
+| `veuxbt=0`, `veuxbtdelay=N` | 1, 0 | Bluetooth bring-up: skip it; wait N more seconds after its supplies are on |
+| `veuxrpmdelay=N` | 3 | seconds before the RPM requests for the Bluetooth supplies (`veuxrpmbt=1`); 30 was the old timing |
 | `veuxsample=LIST` | SpringBoard,backboardd | every 2 minutes, log where the threads of these processes are (comma separated; `-` = off) |
 | `veuxscan=LIST` | backboardd,SpringBoard | when one of these crashes on an assertion, log the text found in its memory (`-` = off) |
 | `veuxiolog=LIST` | backboardd,SpringBoard | log the IOKit lookups these processes make (`-` = off) |

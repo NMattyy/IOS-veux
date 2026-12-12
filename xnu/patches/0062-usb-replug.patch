@@ -1,0 +1,73 @@
+diff --git a/bsd/dev/veux_usb.c b/bsd/dev/veux_usb.c
+--- a/bsd/dev/veux_usb.c
++++ b/bsd/dev/veux_usb.c
+@@ -242,6 +242,8 @@ veux_usb_probe(void)
+ #define DEPCMD_SETSTALL         4
+ #define DEPCMD_STARTTRANSFER    6
+ #define DEPCMD_DEPSTARTCFG      9
++#define DEPCMD_ENDTRANSFER      8
++#define DEPCMD_HIPRI_FORCERM    (1u << 11)
+ #define DEPCMD_CMDACT           (1u << 10)
+ 
+ #define TRB_HWO         (1u << 0)
+@@ -475,6 +477,44 @@ ud_configure(void)
+ 	printf("VEUX USB: ECM endpoints configured\n");
+ }
+ 
++/*
++ * A bus reset or a disconnect (the cable out and in again): the data endpoints as they were before SET_CONFIGURATION,
++ * so that the host's next SET_CONFIGURATION sets them up again (ud_configure returns at once while ud.configured).
++ * Before this, on 13/12/2026 a replug enumerated (1209:0001) but no frame went either way: the endpoints were never
++ * set up again, the receive transfer was never armed again, and a send cut by the unplug left tx_busy set. As Linux's
++ * dwc3 does on a reset: End Transfer on each data endpoint (its transfer resource index is in DEPCMD 22:16 since its
++ * Start Transfer), the endpoints off in DALEPENA, the queue dropped.
++ */
++static void
++ud_unconfigure(const char *why)
++{
++	static const unsigned eps[] = {EP_RX, EP_TX, EP_INT};
++	unsigned dropped = 0;
++
++	if (!ud.configured) {
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(eps) / sizeof(eps[0]); i++) {
++		uint32_t idx = (dwc_rd(DEPCMD(eps[i])) >> 16) & 0x7fu;
++		(void)ud_epcmd(eps[i], DEPCMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | (idx << 16), 0, 0, 0);
++	}
++	dwc_wr(DALEPENA, dwc_rd(DALEPENA) & 0x3u);
++	lck_mtx_lock(ud.lock);
++	ud.configured = false;
++	ud.tx_busy = false;
++	while (ud.txq_count > 0) {
++		mbuf_freem(ud.txq[ud.txq_head]);
++		ud.txq_head = (ud.txq_head + 1) % UD_TXQ;
++		ud.txq_count--;
++		dropped++;
++	}
++	lck_mtx_unlock(ud.lock);
++	ud.data_alt = 0;
++	ud_link_event(false);
++	printf("VEUX USB: %s: data endpoints off, %u queued frames dropped; set up again at the next SET_CONFIGURATION\n",
++	    why, dropped);
++}
++
+ static void
+ ud_setup(void)
+ {
+@@ -771,6 +811,7 @@ ud_event(uint32_t ev)
+ 		if (type == 1) {        /* USB reset */
+ 			dwc_wr(DCFG, dwc_rd(DCFG) & ~(0x7fu << 3));
+ 			printf("VEUX USB: bus reset\n");
++			ud_unconfigure("bus reset");
+ 		} else if (type == 2) { /* connect done */
+ 			uint32_t speed = dwc_rd(DSTS) & 7;
+ 			/* ep0 max packet: 64 at high/full speed (modify action) */
+@@ -781,6 +822,7 @@ ud_event(uint32_t ev)
+ 			printf("VEUX USB: connected, speed %u\n", speed);
+ 		} else if (type == 0) {
+ 			printf("VEUX USB: disconnect\n");
++			ud_unconfigure("disconnect");
+ 		}
+ 		return;
+ 	}
