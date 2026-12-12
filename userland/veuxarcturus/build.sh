@@ -22,7 +22,7 @@ git -C "$SRC/graphics/arcturus" apply "$PWD/a619.patch"
 # relative to graphics/arcturus built Arcturus with none of the 619's tables. Check that it took.)
 grep -q "kChipId = 0x06010900" "$SRC/graphics/arcturus/include/arcturus-engine/a6xx.hpp" &&
 	grep -q "kMemcpyMax = 32 \* 1024" "$SRC/graphics/arcturus/src/command.cpp" &&
-	grep -q "cb->stream_.waitForMe();" "$SRC/graphics/arcturus/src/command.cpp" ||
+	! grep -q "cb->stream_.waitForMe();" "$SRC/graphics/arcturus/src/command.cpp" ||
 	{ echo "a619.patch did not apply" >&2; exit 1; }
 A=$SRC/graphics/arcturus
 CXX=(clang++ -target arm64-apple-ios16.0 -isysroot "$SDK" -std=c++17 -O2 -Wall -Wextra -I"$A/include" -I"$A")

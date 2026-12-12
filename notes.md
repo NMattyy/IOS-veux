@@ -4,6 +4,27 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 12/12/2026 (k68): the first shader writes memory
+
+- k68 = the merged series (0037-0044), built by CI. SP/TP powered at boot.
+- Without the zap shader fill_id still wrote nothing. Where the stores go:
+  - GPU SMMU (0059, gpureg 0x20016/0x20018): FSR 0x400 from boot, unchanged, FAR 0. No fault.
+  - GBIF AXI beats (GBIF_PERF_CNT_SEL 0x3cc2 = 46|47<<8|34<<16|35<<24, enable 0x3cc0 = 0xf, counters
+    0x3cc4-0x3cc7): end_only + fill_id only, 6 write beats (the fences); the full test with its copies,
+    2.67 million. The 1024 stores never leave the GPU.
+  - Not the cause (each tried, no change): fd6_emit_restore's static state before the dispatch; 64-bit address
+    mode written for SP/TPL1/HLSQ/VFD/VPC from the command stream; the IBO descriptors inside the packet;
+    one workgroup, with and without the workgroup id. The descriptor matches turnip's for chips without
+    16-bit storage.
+  - RBBM_SECVID_TRUST_CNTL (0xf400) read 1: the GPU was still in secure mode (the kernel's write of 0 is ignored).
+- k68 with `veuxzap=1` and `mkpayload.py --zapfw a615_zap.mdt`: PAS init/mem setup/auth all rc 0, then
+  "after CP_SET_SECURE_MODE 0: rptr=19 secvid_trust=0 hw_fault=0 rbbm_status=0x1", "open to programs: yes".
+  On k64 the same step stalled the CP: the zap is a shader and SP/TP were off then.
+- Arcturus, all builds (with and without the waitForMe tail): 0 failed. fill_id, 16 groups of 64: 1024 of 1024
+  words right. RBBM_STATUS 0x1 after. The waitForMe workaround is out of a619.patch (CP_WAIT_FOR_IDLE ends now);
+  the clean build from the repo passes the same way.
+- The GPU needs both: SP/TP power (0058) before the zap, then the zap to leave secure mode.
+
 ## 11/12/2026 (late night): patches 0037-0059 merged into 0037-0044
 
 The 23 step patches are now 8 component patches; the README table lists each with its old numbers in brackets

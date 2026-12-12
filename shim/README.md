@@ -86,9 +86,11 @@ These are for working on the port; a normal boot does not need them.
 
 | Boot-arg | Default | What it does |
 | --- | --- | --- |
-| `veuxgpu=N` | 2 | GPU steps: 0 nothing; 1 only read its state; 2 power its always-on side; 3 also the rest (the GPU core answers); 4 also try to start it, with `mkpayload.py --gpufw` and your phone's own `a630_sqe.fw` (froze the phone so far); 6 also tries to leave the GPU's trusted mode (stalls a CPU: the register is protected) |
+| `veuxgpu=N` | 2 | GPU steps: 0 nothing; 1 only read its state; 2 power its always-on side; 3 also the rest (the GPU core answers); 4 also start it, with `mkpayload.py --gpufw` and your phone's own `a630_sqe.fw` (seen on k68: the command processor runs, copies and fills work); 6 also tries to leave the GPU's trusted mode (stalls a CPU: the register is protected) |
 | `veuxgpustop=N` | — | with `veuxgpu=4`, stop before stage N of the GPU start (1 SMMU read, 2 SMMU setup, 3 buffers, 4 GPU registers, 5 start, 6 first command) |
-| `veuxgpummu=1` | 0 | with `veuxgpu=4`: the GPU's addresses through page tables (RAM at its own addresses, programs' buffers from 0x40_0000_0000) instead of bypass; a test write logs "mmu test" |
+| `veuxgpummu=1` | 0 | with `veuxgpu=4`: the GPU's addresses through page tables (RAM at its own addresses, programs' buffers from 0x4000_0000) instead of bypass; a test write logs "mmu test" |
+| `veuxsptp=0` | 1 | with `veuxgpu=4`: leaves the GPU's shader blocks (SP/TP) unpowered; with them off no shader runs |
+| `veuxzap=1` | 0 | with `veuxgpu=4` and `mkpayload.py --zapfw`: loads the zap shader and takes the GPU out of its secure mode. Without it shaders run but nothing they write reaches memory (seen on k68: with it, Arcturus's compute test writes all its words) |
 | `veuxvib=1` | 0 | vibration motor (AW8624): 12 s after boot one 0.3 s buzz, then `/dev/veux-haptic` for iOS's haptics (felt on the phone on 10/12/2026) |
 | `veuxadsp=1` | 0 | start the audio DSP (sensors go through it); needs `mkpayload.py --adspfw` with your phone's own `adsp.mdt` |
 | `veuxrpmbt=1` | 0 | Bluetooth supplies and clocks through the RPM, 30 s after boot |
@@ -120,6 +122,7 @@ These are not boot-args: they are set when the shim boot image is built (`./buil
 | `--cmdline '...'` | the boot-args above |
 | `--logo FILE` | Apple's boot logo (`applelogo@3x~iphone.im4p` from the IPSW), shown from the start of the boot |
 | `--gpufw FILE` | your phone's own `a630_sqe.fw` (vendor partition), only for `veuxgpu=4` |
+| `--zapfw FILE` | your phone's own `a615_zap.mdt` (vendor partition, with its `.bNN` files next to it), for `veuxzap=1` |
 | `--adspfw FILE` | your phone's own `image/adsp.mdt` (modem partition, with its `.bNN` files next to it), only for `veuxadsp=1` |
 | `--serial TEXT` | the serial number iOS reads (Settings > General > About). Default `VEUX00000000`, made up. The model number (MQA52), region (LL/A) and regulatory model (A1901) are an iPhone X's, like the rest of the identity iOS sees |
 | `--ramdisk FILE` | a root image in memory, booted with `rd=md0` instead of `rd=ufsroot0` |

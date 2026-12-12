@@ -71,6 +71,9 @@ int main(int argc, char** argv) {
     for (auto& w : pattern) w = rng();
     memcpy(a->contents(), pattern.data(), mb);
     memset(b->contents(), 0, mb);
+    // "now fill": the dispatches alone (for counting what one dispatch does on the GPU's counters)
+    const bool fillOnly = argc > 2 && std::string(argv[2]) == "fill";
+    if (!fillOnly) {
     {
         auto cb = queue->commandBuffer();
         bool recorded = cb->copy(*a, 4096, *b, 8192, 500000);
@@ -153,6 +156,7 @@ int main(int argc, char** argv) {
         } else {
             report(false, "two buffers of 16 MB: " + why);
         }
+    }
     }
     // 5. compute, only on a command processor that did all of the above
     if (failures != 0) {

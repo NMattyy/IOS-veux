@@ -115,15 +115,3 @@ index 316d8d1f..5da59adb 100644
  }  // namespace
  
  std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave, PrivateMemory* out, std::string* why) {
-@@ -857,7 +860,10 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
-     cb->closePass(true);   // the last pass's tail
-     // every command buffer ends with the GPU idle: what Metal's completion promises, that the work is done
-     cb->stream_.waitMemWrites();
--    cb->stream_.waitForIdle();
-+    // veux (A619, k63-k64 11/12/2026): CP_WAIT_FOR_IDLE never ends on this phone, RBBM_STATUS reads GPU_BUSY with
-+    // nothing running (the GPU is still in secure mode: the zap shader loads but CP_SET_SECURE_MODE 0 stalls). The
-+    // command processor's own wait is enough for what runs on it (copies, fills); shaders and draws still need the idle.
-+    cb->stream_.waitForMe();
-     const std::vector<uint32_t>& w = cb->stream_.words();
-     // the stream as runs the GPU's IB_SIZE can count, cut between packets: one IB1 a run, run in order (a stream of
-     // more than 2^20 words -- some thousands of draws in one command buffer -- was handed over as one, and the command
