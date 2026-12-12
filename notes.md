@@ -4,6 +4,20 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 12/12/2026 (k73): why MobileGestalt said no Bluetooth; services for the modem
+
+- MobileGestalt's `bluetooth` (key XSLlJd/8sMyXO0qtvvUTBQ) is "an address of at least 6 bytes, not all zero", read
+  from IODeviceTree /chosen mac-address-bluetooth0, then a bluetooth node, then syscfg BMac. With 0049 the kernel puts
+  the controller's address there (seen: 6 bytes, not all zero; the bytes are never printed). Calling MobileGestalt's
+  own function gave 1, as root and as mobile, yet MGGetBoolAnswer still said 0: the key goes to MobileGestaltHelper
+  (MGSCopyAnswerFromServer), which had answered at boot, before the address existed, and keeps its answer. After a
+  SIGKILL of the helper (launchd starts it again), `bluetooth = 1`, and CoreBluetooth's state went from unsupported
+  (2) to unauthorized (3). BluetoothManager still says available 0. 0051 makes the kernel restart the helper.
+- The modem on k73 (0048: servreg locator and TFTP offered): our NEW_SERVER packets were sent; the modem's receive
+  buffers are 128 bytes each. It asked for nothing. A modem without rmtfs waits for its EFS, so 0050 adds rmtfs
+  with a blank EFS in RAM only (no partition read or written), and a 3 MiB buffer given to the modem through SCM
+  MP_ASSIGN.
+
 ## 12/12/2026 (k71): the modem runs; IOSurface planes; Bluetooth's MobileGestalt answer
 
 - Modem (veuxmodem=1, the code of 0023/0025, first time on the phone): firmware read from modem_a (FAT16, 36
