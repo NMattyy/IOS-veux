@@ -4,6 +4,13 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 13/12/2026: the patches regrouped, one per component (0001-0020)
+
+The 63 patches are now 20, one per component; every changed file belongs to one patch, which holds all its changes.
+Applied from scratch on the staged base they give the same tree as 0001-0063 (a5629798), the source of k84. The
+stage scripts follow their patches (0004 BearSSL, 0005 libpthread, 0006 HFS). The notes below keep the old
+numbers; `xnu/patches/README.md` lists them in brackets for each component.
+
 ## 13/12/2026 (k83): Bluetooth's download in 4.4 s; its address at boot
 
 - 0060: the UART went to 460800 baud (EDL_SET_BAUDRATE code 7, divider 1) and the ROM patch went in 2901 ms; patch
