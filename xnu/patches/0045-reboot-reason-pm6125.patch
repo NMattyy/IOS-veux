@@ -1,0 +1,136 @@
+diff --git a/bsd/dev/veux_spmi.c b/bsd/dev/veux_spmi.c
+--- a/bsd/dev/veux_spmi.c
++++ b/bsd/dev/veux_spmi.c
+@@ -1,7 +1,8 @@
+ /*
+  * Battery-only adaptation of input/veux_keys.c, observer EXT_READL.
+  * PMIC READ ONLY, with one exception: veux_spmi_reboot_reason writes the
+- * restart-reason byte (PMK8350 SID 6, SDAM 0x7148) and nothing else.
++ * restart-reason bytes (PM6125 SID 0 PON SOFT_RB_SPARE 0x88F, and PMK8350 SID 6
++ * SDAM 0x7148) and nothing else.
+  * No interrupt clear, peripheral enable, charger config, or other PMIC writes.
+  * Init is serialized by the single built-in VeuxBattery personality.
+  * Battery APIDs are disjoint from the existing keys' 008/489 APIDs.
+@@ -99,7 +100,7 @@ veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 	/* Read-only windows: battery blocks on SID 0; PM6125 S8, the GPU's GX rail
+ 	 * (SID 0, 0x29); PMK8350 RTC (SID 6, 0x61). */
+ 	bool sid0_ok = sid == 0 && (peripheral == 0x10 || peripheral == 0x11 || peripheral == 0x12 ||
+-	    peripheral == 0x13 || peripheral == 0x48 || peripheral == 0x29);
++	    peripheral == 0x13 || peripheral == 0x48 || peripheral == 0x29 || peripheral == 0x08);	/* 0x08: PM6125 PON */
+ 	bool sid6_ok = sid == 6 && (peripheral == 0x61 || addr == 0x7148);
+ 	/* PM6125's regulators are on its second SID (the arbiter's channel list): S8 there. */
+ 	bool sid1_ok = sid == 1 && peripheral == 0x29;
+@@ -151,16 +152,16 @@ veux_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+  */
+ #define SP_CHNLS_PA 0x01e00000u
+ 
+-int
+-veux_spmi_reboot_reason(unsigned reason)
++/*
++ * One restart-reason byte: bits 7-1 = REASON (Linux's pon reasons: 0 none, 1 recovery, 2 bootloader), bit 0 kept.
++ * Only through the arbiter's read-write channel of that peripheral, and only if its owner is EE 0 (ours).
++ */
++static int
++sp_reason_byte(unsigned sid, unsigned addr, unsigned reason, const char *name)
+ {
+-	const unsigned sid = 6, addr = 0x7148;
+-	if (reason > 2 || veux_spmi_init() != 0) {
+-		return -1;
+-	}
+ 	uint8_t old = 0;
+ 	if (veux_spmi_read(sid, addr, &old) != 0) {
+-		printf("VEUX SPMI: restart reason: read failed (error %d)\n", veux_spmi_last_error);
++		printf("VEUX SPMI: restart reason: %s read failed (error %d)\n", name, veux_spmi_last_error);
+ 		return -1;
+ 	}
+ 	uint8_t val = (uint8_t)((old & 1u) | (reason << 1));
+@@ -169,8 +170,8 @@ veux_spmi_reboot_reason(unsigned reason)
+ 	unsigned owner = apid == SP_NO_APID ? 7 : (sp_rd(sp_cfg, 0x700u + 4u * apid) & 7u);
+ 	if (apid == SP_NO_APID || owner != 0) {
+ 		IOLockUnlock(sp_lock);
+-		printf("VEUX SPMI: restart reason: SDAM channel %u owned by EE %u, not ours: not written (byte %#x)\n",
+-		    apid, owner, old);
++		printf("VEUX SPMI: restart reason: %s channel %u owned by EE %u, not ours: not written (byte %#x)\n",
++		    name, apid, owner, old);
+ 		return -1;
+ 	}
+ 	vm_offset_t ch = ml_io_map(SP_CHNLS_PA + 0x10000u * apid, 0x1000);
+@@ -193,11 +194,45 @@ veux_spmi_reboot_reason(unsigned reason)
+ 	IOLockUnlock(sp_lock);
+ 	uint8_t now = 0xff;
+ 	(void)veux_spmi_read(sid, addr, &now);
+-	printf("VEUX SPMI: restart reason %u: SDAM 0x7148 was %#x, wrote %#x, status %#x, reads %#x\n",
+-	    reason, old, val, status, now);
++	printf("VEUX SPMI: restart reason %u: %s was %#x, wrote %#x, status %#x, reads %#x\n",
++	    reason, name, old, val, status, now);
+ 	return (status & 0x0fu) == 1u && now == val ? 0 : -1;
+ }
+ 
++/*
++ * The PON that Android's qpnp-power-on drives on veux is the PM6125's (vendor DT: qcom,power-on@800 on SID 0, the
++ * one with qcom,system-reset; the PMK8350's pon_hlos/pon_pbs are disabled and nothing names the SDAM restart cell),
++ * so its SOFT_RB_SPARE (0x800 + 0x8f) is where the bootloader looks. k63/k64 wrote only the SDAM byte and came
++ * back to iOS. Both are written; the PM6125 one first.
++ */
++int
++veux_spmi_reboot_reason(unsigned reason)
++{
++	if (reason > 2 || veux_spmi_init() != 0) {
++		return -1;
++	}
++	int a = sp_reason_byte(0, 0x88f, reason, "PM6125 PON SOFT_RB_SPARE 0x88f");
++	int b = sp_reason_byte(6, 0x7148, reason, "PMK8350 SDAM 0x7148");
++	return a == 0 ? 0 : b;
++}
++
++/* At boot: the PM6125 PON's spare byte and why the PMIC last powered on or reset (read only). */
++void veux_spmi_pon_log(void);
++void
++veux_spmi_pon_log(void)
++{
++	if (veux_spmi_init() != 0) {
++		return;
++	}
++	uint8_t v[6] = {0};
++	static const unsigned at[6] = {0x88f, 0x808, 0x809, 0x80a, 0x80b, 0x80c};
++	for (unsigned i = 0; i < 6; i++) {
++		(void)veux_spmi_read(0, at[i], &v[i]);
++	}
++	printf("VEUX SPMI: PM6125 PON: spare 0x88f=%#x, reasons 0x808-0x80c: %#x %#x %#x %#x %#x\n",
++	    v[0], v[1], v[2], v[3], v[4], v[5]);
++}
++
+ /* Log which peripherals lo..hi of a PMIC have an arbiter channel, and their owner EE. */
+ void
+ veux_spmi_describe(unsigned sid, unsigned lo, unsigned hi)
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -78,7 +78,7 @@
+  * VEUX: restart with a reason for the bootloader, from userspace (veuxsh's "reboot fastboot"): sysctl
+  * kern.veuxreboot = 0 (normal), 1 (fastboot) or 2 (recovery), as root, restarts at once. The reason goes where
+  * Android's msm-poweroff puts it, the IMEM restart_reason word (vendor DT: qcom,msm-imem@c125000, restart_reason@65c):
+- * 0x77665501 normal, 0x77665500 bootloader, 0x77665502 recovery; and, as Android, the PMK8350 SDAM byte 0x7148
++ * 0x77665501 normal, 0x77665500 bootloader, 0x77665502 recovery; and, as Android, the PM6125 PON spare byte 0x88f (and the PMK8350 SDAM byte 0x7148)
+  * (veux_spmi_reboot_reason: 0 none, 2 bootloader, 1 recovery). k61 (11/12/2026): the IMEM word alone was not enough.
+  */
+ extern int veux_spmi_reboot_reason(unsigned reason);
+diff --git a/iokit/Kernel/arm/VeuxPlatformExpert.cpp b/iokit/Kernel/arm/VeuxPlatformExpert.cpp
+--- a/iokit/Kernel/arm/VeuxPlatformExpert.cpp
++++ b/iokit/Kernel/arm/VeuxPlatformExpert.cpp
+@@ -34,6 +34,7 @@ public:
+  * (boot-arg, seconds, default 0). When iOS sets the time, the offset it implies is kept
+  * for this boot and logged, to be passed as veuxrtcoffset.
+  */
++extern "C" void veux_spmi_pon_log(void);
+ static long veux_rtc_offset;
+ static bool veux_rtc_offset_read;
+ 
+@@ -58,6 +59,7 @@ veux_rtc_counter(uint32_t *out)
+ 			*out = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+ 			static bool logged;
+ 			if (!logged) {
++				veux_spmi_pon_log();	/* once, with the first clock read: why the PMIC last reset */
+ 				logged = true;
+ 				IOLog("VEUX RTC: ctrl=%#x (%s) counter=%u\n", ctrl, (ctrl & 0x80) ? "enabled" : "off", *out);
+ 			}
