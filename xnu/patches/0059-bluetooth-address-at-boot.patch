@@ -1,0 +1,157 @@
+diff --git a/bsd/dev/veux_bt.c b/bsd/dev/veux_bt.c
+--- a/bsd/dev/veux_bt.c
++++ b/bsd/dev/veux_bt.c
+@@ -639,6 +639,53 @@ bt_fw_load(const char *name)
+ 	return size;
+ }
+ 
++/*
++ * The address chosen before the controller runs (veux_bt_init, before launchd), so that MobileGestalt's bluetooth is
++ * true from SpringBoard's first question: tag 2 (6 bytes, least significant first) of the NVM file the firmware
++ * download sends later (image/apnv10.bin: NN = 10 from this phone's SoC id 0x40020150), else a random static one, given
++ * to the controller later (bt_address). Never logged.
++ */
++extern void veux_bt_publish_early(const uint8_t address[6]);
++static uint8_t bt_early_kind;	/* 0 none, 1 the NVM's, 2 random */
++static const uint8_t qca_default[6] = {0x00, 0x00, 0x00, 0x00, 0x5a, 0xad};
++
++static void
++bt_early_address(void)
++{
++	uint8_t a[6] = {0};
++	uint32_t size = veux_fat_open("bluetooth_a") == 0 ? bt_fw_load("image/apnv10.bin") : 0;
++	for (uint32_t off = 4; off + 12u + 6u <= size && bt_early_kind == 0; off++) {
++		const uint8_t *h = bt_fw + off;
++		if (h[0] != 2 || h[1] != 0 || h[2] != 6 || h[3] != 0) {
++			continue;
++		}
++		bool zero = true;
++		for (unsigned k = 4; k < 12; k++) {
++			zero &= h[k] == 0;
++		}
++		if (!zero) {
++			continue;
++		}
++		for (int i = 0; i < 6; i++) {
++			a[i] = h[12 + 5 - i];
++		}
++		bool none = (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]) == 0 || memcmp(a, qca_default, 6) == 0;
++		printf("VEUX BT: early address: NVM tag 2 at %u: %s\n", off, none ? "none of the phone's" : "taken");
++		if (!none) {
++			bt_early_kind = 1;
++		}
++		break;
++	}
++	if (bt_early_kind == 0) {
++		read_random(a, sizeof(a));
++		a[0] |= 0xc0;	/* random static: the two top bits set */
++		bt_early_kind = 2;
++		printf("VEUX BT: early address: a random static one (NVM %u bytes), for the controller later\n", size);
++	}
++	memcpy(st.address, a, 6);
++	veux_bt_publish_early(a);
++}
++
+ /* Wait up to ms for an event after count `before`; true if one came. */
+ static bool
+ bt_event_wait(uint32_t before, unsigned ms)
+@@ -909,12 +956,19 @@ bt_address(void)
+ 			a[i] = st.ev[9 - i];	/* (HCI: least significant first) */
+ 		}
+ 	}
+-	static const uint8_t qca_default[6] = {0x00, 0x00, 0x00, 0x00, 0x5a, 0xad};
+ 	bool zero = (a[0] | a[1] | a[2] | a[3] | a[4] | a[5]) == 0;
++	if (bt_early_kind == 1) {
++		printf("VEUX BT: address: the controller's and the NVM's (published at boot): %s\n",
++		    ok && memcmp(a, st.address, 6) == 0 ? "the same" : "DIFFERENT");
++	}
+ 	if (!ok || zero || memcmp(a, qca_default, 6) == 0) {
+ 		uint8_t le[6];
+-		read_random(a, sizeof(a));
+-		a[0] |= 0xc0;	/* random static: the two top bits set */
++		if (bt_early_kind == 2) {
++			memcpy(a, st.address, 6);	/* the one published at boot */
++		} else {
++			read_random(a, sizeof(a));
++			a[0] |= 0xc0;	/* random static: the two top bits set */
++		}
+ 		for (int i = 0; i < 6; i++) {
+ 			le[i] = a[5 - i];
+ 		}
+@@ -1064,6 +1118,7 @@ veux_bt_init(void)
+ 		printf("VEUX BT: disabled (veuxbt=0)\n");
+ 		return;
+ 	}
++	bt_early_address();
+ 	kern_return_t kr = kernel_thread_start(bt_thread, NULL, &thread);
+ 	if (kr == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+diff --git a/iokit/Kernel/arm/VeuxBluetooth.cpp b/iokit/Kernel/arm/VeuxBluetooth.cpp
+--- a/iokit/Kernel/arm/VeuxBluetooth.cpp
++++ b/iokit/Kernel/arm/VeuxBluetooth.cpp
+@@ -31,6 +31,25 @@ static VeuxBluetooth * published;
+ 
+ extern "C" int veux_restart_named(const char *name);
+ 
++/*
++ * The address in /chosen (MobileGestalt's bluetooth) before launchd, from veux_bt_init: the controller runs only at
++ * about 87 s, after SpringBoard has asked MobileGestalt (and kept its answer). bsd/dev/veux_bt.c, bt_early_address.
++ */
++extern "C" void
++veux_bt_publish_early(const uint8_t address[6])
++{
++	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++	if (chosen != NULL) {
++		chosen->setProperty("mac-address-bluetooth0", (void *)address, 6);
++		chosen->release();
++	}
++	IORegistryEntry *node = IORegistryEntry::fromPath("/arm-io/uart1/bluetooth", gIODTPlane);
++	if (node != NULL) {
++		node->setProperty("local-mac-address", (void *)address, 6);
++		node->release();
++	}
++}
++
+ int
+ board_bt_publish(void)
+ {
+@@ -60,9 +79,13 @@ board_bt_publish(void)
+ 	 * CoreBluetooth never ask bluetoothd. The controller's own address, put in the device tree here at boot
+ 	 * (never in a file: it is the phone's).
+ 	 */
++	bool already = false;   /* the same address put in /chosen at boot (veux_bt_publish_early): nobody to tell */
+ 	{
+ 		IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+ 		if (chosen != NULL) {
++			OSData *had = OSDynamicCast(OSData, chosen->getProperty("mac-address-bluetooth0"));
++			already = had != NULL && had->getLength() == sizeof(address) &&
++			    memcmp(had->getBytesNoCopy(), address, sizeof(address)) == 0;
+ 			chosen->setProperty("mac-address-bluetooth0", address, sizeof(address));
+ 			chosen->release();
+ 		}
+@@ -75,7 +98,7 @@ board_bt_publish(void)
+ 		 * MobileGestaltHelper answers the bluetooth key for every process and keeps its first answer: asked
+ 		 * before the address was here (k73: 0 until it was restarted, then 1), it must ask again.
+ 		 */
+-		int ended = veux_restart_named("MobileGestaltHelper");
++		int ended = already ? 0 : veux_restart_named("MobileGestaltHelper");
+ 		/*
+ 		 * SpringBoard asks too, before this (the address comes at about 87 s), and keeps its answer in the process: the
+ 		 * Control Center's Bluetooth stays dimmed and Settings says unavailable until it is restarted (k75, k79, by
+@@ -83,13 +106,13 @@ board_bt_publish(void)
+ 		 */
+ 		static bool springboard_done;
+ 		int sb = 0;
+-		if (!springboard_done) {
++		if (!springboard_done && !already) {
+ 			springboard_done = true;
+ 			sb = veux_restart_named("SpringBoard");
+ 		}
+-		IOLog("VEUX BT: address in /chosen mac-address-bluetooth0%s (MobileGestalt's bluetooth); "
++		IOLog("VEUX BT: address in /chosen mac-address-bluetooth0%s (MobileGestalt's bluetooth)%s; "
+ 		    "MobileGestaltHelper restarted: %d, SpringBoard restarted: %d\n", node != NULL ? " and arm-io/uart1/bluetooth" : "",
+-		    ended, sb);
++		    already ? ", the same as at boot" : "", ended, sb);
+ 	}
+ 	made->setProperty("transport-encoding", &encoding, sizeof(encoding));
+ 	made->setProperty("transport-speed", &speed, sizeof(speed));

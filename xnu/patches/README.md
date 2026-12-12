@@ -82,6 +82,7 @@ brackets, for the notes and commits written before that.
 | 0056 | rmtfs: request 0x7 answered success | The modem's request 0x7 (after ALLOC_BUFF; not in Linux's rmtfs) stopped it both when refused (k76) and when left unanswered (k77): now a plain success with no data. Not yet seen. |
 | 0057 | IOAcceleratorES for Metal | The service Metal.framework looks for a GPU on, under HakiosGPU; with boot-arg veuxmetal=1 it names Arcturus's plug-in (MetalPluginName ArcturusEngine, MetalPluginClassName ArcturusDevice). Seen on k79: Metal loads the plug-in; a blit through it is right. |
 | 0058 | Bluetooth: SpringBoard restarted once | SpringBoard asks MobileGestalt for Bluetooth before the address is published (about 87 s) and keeps the answer: Control Center's Bluetooth stays dimmed. Once a boot, after MobileGestaltHelper, the kernel restarts it. Not yet seen. |
+| 0059 | Bluetooth address at boot | The address is chosen in veux_bt_init, before launchd: tag 2 of the NVM file (image/apnv10.bin on bluetooth_a), else a random static one given to the controller later; put in /chosen at once, so MobileGestalt's bluetooth is true from SpringBoard's first question. When the controller runs, the restarts of 0051/0058 happen only if the address changed. Not yet seen. |
 
 ## Order
 
