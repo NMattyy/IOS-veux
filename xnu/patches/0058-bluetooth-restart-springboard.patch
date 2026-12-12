@@ -1,0 +1,25 @@
+diff --git a/iokit/Kernel/arm/VeuxBluetooth.cpp b/iokit/Kernel/arm/VeuxBluetooth.cpp
+--- a/iokit/Kernel/arm/VeuxBluetooth.cpp
++++ b/iokit/Kernel/arm/VeuxBluetooth.cpp
+@@ -76,8 +76,20 @@ board_bt_publish(void)
+ 		 * before the address was here (k73: 0 until it was restarted, then 1), it must ask again.
+ 		 */
+ 		int ended = veux_restart_named("MobileGestaltHelper");
++		/*
++		 * SpringBoard asks too, before this (the address comes at about 87 s), and keeps its answer in the process: the
++		 * Control Center's Bluetooth stays dimmed and Settings says unavailable until it is restarted (k75, k79, by
++		 * hand). Once a boot, after the helper, so that the new SpringBoard asks a helper that knows.
++		 */
++		static bool springboard_done;
++		int sb = 0;
++		if (!springboard_done) {
++			springboard_done = true;
++			sb = veux_restart_named("SpringBoard");
++		}
+ 		IOLog("VEUX BT: address in /chosen mac-address-bluetooth0%s (MobileGestalt's bluetooth); "
+-		    "MobileGestaltHelper restarted: %d\n", node != NULL ? " and arm-io/uart1/bluetooth" : "", ended);
++		    "MobileGestaltHelper restarted: %d, SpringBoard restarted: %d\n", node != NULL ? " and arm-io/uart1/bluetooth" : "",
++		    ended, sb);
+ 	}
+ 	made->setProperty("transport-encoding", &encoding, sizeof(encoding));
+ 	made->setProperty("transport-speed", &speed, sizeof(speed));

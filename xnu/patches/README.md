@@ -81,6 +81,7 @@ brackets, for the notes and commits written before that.
 | 0055 | Skywalk privileges by entitlement | The permissive Sandbox policy grants Skywalk's privileges (register user/kernel pipe, net-if, flow switch, low-latency channel, observe) to a process with the matching com.apple.private.skywalk.* entitlement, as iOS does. bluetoothd has register-user-pipe; refused (privilege 12000), its Bluetooth-audio channel was NULL and it crashed in os_channel_get_fd when headphones connected (k75, user report and crash log). Not yet seen. |
 | 0056 | rmtfs: request 0x7 answered success | The modem's request 0x7 (after ALLOC_BUFF; not in Linux's rmtfs) stopped it both when refused (k76) and when left unanswered (k77): now a plain success with no data. Not yet seen. |
 | 0057 | IOAcceleratorES for Metal | The service Metal.framework looks for a GPU on, under HakiosGPU; with boot-arg veuxmetal=1 it names Arcturus's plug-in (MetalPluginName ArcturusEngine, MetalPluginClassName ArcturusDevice). Seen on k79: Metal loads the plug-in; a blit through it is right. |
+| 0058 | Bluetooth: SpringBoard restarted once | SpringBoard asks MobileGestalt for Bluetooth before the address is published (about 87 s) and keeps the answer: Control Center's Bluetooth stays dimmed. Once a boot, after MobileGestaltHelper, the kernel restarts it. Not yet seen. |
 
 ## Order
 
