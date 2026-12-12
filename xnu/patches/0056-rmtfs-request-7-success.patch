@@ -1,0 +1,18 @@
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+--- a/bsd/dev/veux_smem.c
++++ b/bsd/dev/veux_smem.c
+@@ -1043,6 +1043,14 @@ rm_request(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
+ 		rm_reply(node, port, txn, msg, 0, &status, 0x10, 1);
+ 		break;
+ 	}
++	case 7:
++		/*
++		 * Not in Linux's rmtfs (requests 1 to 5); one 4-byte TLV, the caller, after ALLOC_BUFF. k76: an error stopped
++		 * the modem; k77: no answer stopped it too. Plain success, with no data.
++		 */
++		printf("VEUX RMTFS: request 0x7 from %u:%#x (caller %u): answered success\n", node, port, caller);
++		rm_reply(node, port, txn, msg, 0, NULL, 0, 0);
++		break;
+ 	default:
+ 		/*
+ 		 * Linux's rmtfs (linux-msm/rmtfs) handles 1 to 5 and logs anything else without an answer. k76: the modem sent

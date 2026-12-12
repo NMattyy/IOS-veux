@@ -4,6 +4,24 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 12/12/2026 (k74–k77): GPU probe clean; the modem uses rmtfs; Bluetooth pairs
+
+- GPU probe on k77: no failures. ycbcr 4096 of 4096: the surface request gave a planar surface's own bytes per row
+  (256 for a 64x64 '420f'), not its first plane's (64); found by filling the luma with its coordinates (0053).
+  Bicubic is refused by name on the 619 (no cubic filter before the A650), and a depth test with no depth
+  attachment is not run, as in Metal: the probe checks both (a619.patch). Probes must be built with the 619's
+  fixtures (build.sh's default): the A635's chain shaders hang the GPU until a reboot.
+- Bluetooth (user, k75): pairs with a phone and with headphones, and the Control Center toggle works after a
+  SpringBoard restart: SpringBoard, like MobileGestaltHelper, asks before the address is published (87 s) and keeps
+  the answer; to fix: the address earlier, or a restart from the kernel. With headphones bluetoothd crashed in
+  os_channel_get_fd(NULL) ("Configuring A2DP audio device"): Skywalk privilege 12000 refused by our Sandbox
+  stand-in; 0055 grants Skywalk privileges by entitlement. Not yet tried with headphones.
+- A Skywalk test run as root from veuxsh panicked k75 (nexus.c assertion: a controller with the kernel's
+  credential). Run such tests as mobile.
+- Modem: allocating the rmtfs buffer in the GLINK poll stopped that thread for good (k75). Made before the modem
+  starts (0052), the modem opens /boot/modem_fs1 and modem_fs2 (blank, RAM only) and takes the buffer, then sends
+  request 0x7 and stops, refused (k76) or unanswered (k77). 0056 answers success.
+
 ## 12/12/2026 (k73): why MobileGestalt said no Bluetooth; services for the modem
 
 - MobileGestalt's `bluetooth` (key XSLlJd/8sMyXO0qtvvUTBQ) is "an address of at least 6 bytes, not all zero", read

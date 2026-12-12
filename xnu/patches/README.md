@@ -79,6 +79,7 @@ brackets, for the notes and commits written before that.
 | 0053 | planar surface: plane 0's rows | HakiosGPU's surface request answers a planar surface's first plane's bytes per row and start, not the surface's own (its width times the default element size): on k76 a 64x64 '420f' said 256, and the GPU read its 64-byte luma rows 256 apart (1792 of 4096 pixels right). Not yet seen. |
 | 0054 | rmtfs: unknown requests unanswered | Seen on k76 with 0052: the modem opens /boot/modem_fs1 and modem_fs2 and takes the shared buffer, then sends request 0x7; our QMI_ERR_NOT_SUPPORTED stopped it. Like Linux's rmtfs, an unknown request is now logged and not answered. Not yet seen. |
 | 0055 | Skywalk privileges by entitlement | The permissive Sandbox policy grants Skywalk's privileges (register user/kernel pipe, net-if, flow switch, low-latency channel, observe) to a process with the matching com.apple.private.skywalk.* entitlement, as iOS does. bluetoothd has register-user-pipe; refused (privilege 12000), its Bluetooth-audio channel was NULL and it crashed in os_channel_get_fd when headphones connected (k75, user report and crash log). Not yet seen. |
+| 0056 | rmtfs: request 0x7 answered success | The modem's request 0x7 (after ALLOC_BUFF; not in Linux's rmtfs) stopped it both when refused (k76) and when left unanswered (k77): now a plain success with no data. Not yet seen. |
 
 ## Order
 
