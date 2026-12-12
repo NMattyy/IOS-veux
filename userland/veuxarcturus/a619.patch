@@ -91,7 +91,7 @@ index 94968766..d8930e95 100644
      bool invalidate = true;     // CP_EVENT_WRITE CACHE_INVALIDATE before the dispatch (Gallium's barrier)
      bool marker = true;         // CP_SET_MARKER RM6_COMPUTE
 diff --git a/graphics/arcturus/runtime/ArcturusEngineCA.m b/graphics/arcturus/runtime/ArcturusEngineCA.m
-index 879680a7..71375c36 100644
+index 879680a7..efff24a6 100644
 --- a/graphics/arcturus/runtime/ArcturusEngineCA.m
 +++ b/graphics/arcturus/runtime/ArcturusEngineCA.m
 @@ -3009,7 +3009,8 @@ ca_prof_start(void)
@@ -121,7 +121,21 @@ index 879680a7..71375c36 100644
  	if (strstr(args, "metal_all=1") != NULL) {
  		return true;
  	}
-@@ -3231,6 +3233,21 @@ hm_shared_cache_parent(const char *dir)
+@@ -3158,6 +3160,13 @@ hm_shared_cache_parent(const char *dir)
+ 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
+ 		}
+ 	}
++	{
++		/* (veux) where this image is, to read the thread samples (veuxsample) of the process */
++		Dl_info di;
++		if (dladdr((const void *)&hm_print, &di) != 0) {
++			hm_print("veux: image %s at %p\n", di.dli_fname, di.dli_fbase);
++		}
++	}
+ 	hm_library_stand_ins();
+ 	ca_prof_start();
+ 	/* (hakios) the window server's compiled stages kept on disk (arcturus-engine: compileStage's cache), so that a
+@@ -3231,6 +3240,21 @@ hm_shared_cache_parent(const char *dir)
  	 * worse than none: it lets CoreAnimation choose the Metal road and abort on it.
  	 */
  	_gpu = arcturus_engine_open();
@@ -143,7 +157,7 @@ index 879680a7..71375c36 100644
  	if (_gpu == NULL) {
  		hm_print("no device: %s\n", arcturus_engine_error());
  		[self release];
-@@ -3238,7 +3255,7 @@ hm_shared_cache_parent(const char *dir)
+@@ -3238,7 +3262,7 @@ hm_shared_cache_parent(const char *dir)
  	}
  	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
  	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
@@ -152,6 +166,44 @@ index 879680a7..71375c36 100644
  	/* The struct -targetDeviceInfo answers by pointer, filled once here where nobody can have asked yet: the name
  	 * with its spaces removed is Apple's own rule for a device that does not answer, and the bytes are copied into
  	 * the object because the pointer is handed out for as long as the device lives. */
+@@ -8572,6 +8596,11 @@ hm_completed(arcturus_engine_cb *cb, void *context)
+ 		}
+ 	}
+ 	_commitSeq = __atomic_add_fetch(&hm_commit_seq, 1, __ATOMIC_RELAXED);
++	if (_commitSeq <= 10 || (_commitSeq & (_commitSeq - 1)) == 0) {
++		/* (veux) how many command buffers the process commits */
++		NSString *cl = [self label];
++		hm_print("veux: commit %llu \"%s\"\n", (unsigned long long)_commitSeq, cl != nil ? [cl UTF8String] : "");
++	}
+ 	if (_canaryCount != 0) [self hakiosCanaryCommit];
+ 	/* each turned framebuffer drawn into, laid into its surface by the 2D engine after everything that drew it */
+ 	for (ArcturusTexture *t in _turned) {
+@@ -8593,6 +8622,25 @@ hm_completed(arcturus_engine_cb *cb, void *context)
+ 		[self retain];
+ 		const double heldAt = hm_now();
+ 		const BOOL ownWait = !met;
++		{
++			/* (veux) the first command buffers held at their commit, and what for: the window server drew nothing on k79 */
++			static unsigned said;
++			const unsigned k = __atomic_add_fetch(&said, 1, __ATOMIC_RELAXED);
++			if (k <= 20 || (k & (k - 1)) == 0) {
++				NSString *cl = [self label];
++				char list[512] = "";
++				size_t used = 0;
++				for (NSArray *w in waits) {
++					id ev = [w objectAtIndex:0];
++					if (used < sizeof(list)) {
++						used += (size_t)snprintf(list + used, sizeof(list) - used, " %s@%p for %llu",
++						    class_getName(object_getClass(ev)), (void *)ev, [[w objectAtIndex:1] unsignedLongLongValue]);
++					}
++				}
++				hm_print("veux: commit %llu \"%s\" held (%u so): %s; waits:%s\n", (unsigned long long)_commitSeq,
++					 cl != nil ? [cl UTF8String] : "", k, ownWait ? "waiting itself" : "behind a held one", list);
++			}
++		}
+ 		[_queue hakiosDefer:^{
+ 			for (NSArray *w in waits) {
+ 				[[w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
 diff --git a/graphics/arcturus/src/command.cpp b/graphics/arcturus/src/command.cpp
 index 316d8d1f..242205d4 100644
 --- a/graphics/arcturus/src/command.cpp

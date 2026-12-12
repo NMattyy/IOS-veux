@@ -32,6 +32,13 @@ phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/
   then backboardd 241 took the device and stayed up. The user, at the phone: nothing shows on the screen. Ring at
   0x83 and still. So CoreAnimation's frames, drawn through the plug-in, do not reach the panel: to find out where
   (the framebuffer's IOSurface as a texture, the swap, or no frame drawn at all). Back on the normal boot-args.
+- Why nothing shows (k79, metal_ws=1; the plug-in logs its commits and its load address, a619.patch): backboardd
+  makes 7 render pipelines (CoreAnimation's fixed_vert_lph_gen + fixed_frag_lph_cpf, one per pixel format) and then
+  commits no command buffer at all. Its threads, sampled (veuxsample's default includes backboardd; symbols from the
+  20H392 shared cache with `ipsw dyld a2s`): CA::Render::Server::server_thread and CA::WindowServer::IOMFBServer
+  wait idle, the plug-in's fence waiter waits idle, one dispatch block of BKButtonHapticsController waits on a group
+  forever (backboardd at 0x100018a58; not drawing). So CoreAnimation is not blocked in the plug-in: it is not asked
+  to draw, or chose not to.
 - Boot-args are cut at about 620 characters: with all of bootargs.sh, `metal_procs=veuxmtl` arrived as `veuxm`. For
   Metal runs, the Bluetooth trace boot-args (bt_trace, veuxsample, veuxiolog, veuxexitbt) were left out.
 
