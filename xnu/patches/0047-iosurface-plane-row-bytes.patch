@@ -1,0 +1,12 @@
+diff --git a/iokit/Kernel/arm/VeuxSurface.cpp b/iokit/Kernel/arm/VeuxSurface.cpp
+--- a/iokit/Kernel/arm/VeuxSurface.cpp
++++ b/iokit/Kernel/arm/VeuxSurface.cpp
+@@ -591,7 +591,7 @@ veux_surface_fill_result(VeuxSurface *s, VeuxSurfaceRef *ref, uint8_t *out)
+ 		const struct veux_surface_plane *pl = &s->planes[i];
+ 		put32(p, 0x00, pl->width);
+ 		put32(p, 0x04, pl->height);
+-		put32(p, 0x08, pl->bytesPerRow);
++		put32(p, 0x10, pl->bytesPerRow);	/* IOSurfaceClientGetBytesPerRowOfPlane reads plane + 0x10 (16.7's IOSurface.framework) */
+ 		put32(p, 0x0c, pl->offset);
+ 		put32(p, 0x14, pl->size);
+ 		memcpy(p + 0x18, &pl->bytesPerElement, 2);

@@ -4,6 +4,18 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 12/12/2026 (k70): IOSurface drawn by the GPU; Bluetooth on at boot, not yet usable
+
+- Probe on k70: 252 ok. IOSurface (0046): a BGRA8 texture over an IOSurface, cleared and drawn by the GPU, read back
+  through IOSurfaceLock: 4096 of 4096 pixels right. ycbcr failed: every plane's bytes per row read 0, because
+  IOSurface.framework reads it at +0x10 of the plane record and VeuxSurface wrote +0x08 (0047).
+- The whole test loop ran alone: `veuxsh reboot fastboot` from iOS, flash, boot (tools-local cycle.sh).
+- Bluetooth at boot with veuxbluetool: bluetoothd's HCI setup completes normally (HCI_Reset, versions, features, LE
+  host support on, local name "iPhone", EIR, scan settings), and it logs state On. But clients get nothing:
+  CoreBluetooth answers "unsupported" (state 2) and BluetoothManager (the Settings toggle's framework) "available 0",
+  with or without Bluetooth entitlements, and bluetoothd logs nothing for them, though its mach services resolve.
+  Next: sample bluetoothd's threads (veuxsample=bluetoothd).
+
 ## 12/12/2026 (k69): bluetoothd opens the controller: state On
 
 - BlueTool (launchd's com.apple.BlueTool, asked by bluetoothd over XPC to run its "boot"/"init" scripts) exited 1
