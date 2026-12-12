@@ -4,6 +4,20 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 12/12/2026 (k71): the modem runs; IOSurface planes; Bluetooth's MobileGestalt answer
+
+- Modem (veuxmodem=1, the code of 0023/0025, first time on the phone): firmware read from modem_a (FAT16, 36
+  segments, 88 MB into 0x8b800000), TrustZone init image, mem setup, auth and reset all rc 0. SMP2P ready at once;
+  GLINK VERSION 1 (features 0x7, agreed 0x1); the modem opens glink_ssr, IPCRTR and SSM_RTR_MODEM_APPS; QRTR v1
+  HELLO from node 0; services 0x42 (servreg-notif) instance 0xb401 and 0x2b (ssctl) instance 0x1202. Nothing more in
+  a minute, no lookups or data to us: on Linux the modem is served by pd-mapper (servreg locator), tqftpserv
+  (wlanmdsp.mbn) and rmtfs; WLFW (0x45, Wi-Fi) needs at least the first two.
+- Probe on k71 (0047): 254 ok, 3 FAIL. ycbcr now wraps the two-plane surface; its sampling reads 1792 of 4096
+  pixels right (pixel 0 right).
+- Bluetooth: MobileGestalt answers `bluetooth = 0` (`bluetooth-le = 1`), with no MobileGestalt cache on the phone.
+  The iPhone X's arm-io/uart1/bluetooth node (device_type "bluetooth") added to the ADT (mkadt.py) does not change
+  it. bluetoothd's threads, sampled, all wait idle (run loop, kevent, condition waits).
+
 ## 12/12/2026 (k70): IOSurface drawn by the GPU; Bluetooth on at boot, not yet usable
 
 - Probe on k70: 252 ok. IOSurface (0046): a BGRA8 texture over an IOSurface, cleared and drawn by the GPU, read back

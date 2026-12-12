@@ -215,6 +215,14 @@ def build(seed=None, qemu=False, highmem=False):
             ('compatible', cstr('veux,display')),
             ('canvas-width', u32(1125)),
             ('canvas-height', u32(2436)),
+        ]),
+        # Bluetooth, as the iPhone X has it (arm-io/uart1/bluetooth, device_type "bluetooth"): MobileGestalt's
+        # "bluetooth" capability is 0 without it, and BluetoothManager (Settings' toggle) and CoreBluetooth then
+        # never ask bluetoothd. No compatible: no driver nub, so bluetoothd still finds the kernel's VeuxBluetooth.
+        node('uart1', [ph(), ('device_type', cstr('uart'))], [
+            node('bluetooth', [ph(), ('device_type', cstr('bluetooth')), ('vendor-id', u32(0x5ac)),
+                               ('product-id', u32(0x12a0)), ('supported-profiles', u32(0x2ffb)),
+                               ('transport-encoding', u32(3))]),
         ])])
 
     fbcon = node('veux-fbcon', [
