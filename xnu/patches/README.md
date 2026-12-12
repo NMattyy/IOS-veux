@@ -77,6 +77,7 @@ brackets, for the notes and commits written before that.
 | 0051 | MobileGestaltHelper asks again | Once the Bluetooth address is in /chosen, the kernel ends MobileGestaltHelper (SIGKILL; launchd starts it again on demand): it answers MobileGestalt's bluetooth key for every process and keeps its first answer, computed before the address existed. On k73, killing it by hand turned bluetooth from 0 to 1 and CoreBluetooth from unsupported (2) to unauthorized (3). Not yet seen from the kernel. |
 | 0052 | modem: rmtfs buffer before the start | On k75 the GLINK poll thread stopped for good right after offering rmtfs, with no rmtfs line: the 3 MiB buffer and its TrustZone assignment now happen in the modem's start thread, before the modem runs, each step logged; every rmtfs request is logged on arrival; the announcements go to the modem's node 0 (as Linux's qrtr ns answers a HELLO) instead of the broadcast address. Not yet seen. |
 | 0053 | planar surface: plane 0's rows | HakiosGPU's surface request answers a planar surface's first plane's bytes per row and start, not the surface's own (its width times the default element size): on k76 a 64x64 '420f' said 256, and the GPU read its 64-byte luma rows 256 apart (1792 of 4096 pixels right). Not yet seen. |
+| 0054 | rmtfs: unknown requests unanswered | Seen on k76 with 0052: the modem opens /boot/modem_fs1 and modem_fs2 and takes the shared buffer, then sends request 0x7; our QMI_ERR_NOT_SUPPORTED stopped it. Like Linux's rmtfs, an unknown request is now logged and not answered. Not yet seen. |
 
 ## Order
 

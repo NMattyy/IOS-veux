@@ -1,0 +1,18 @@
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+--- a/bsd/dev/veux_smem.c
++++ b/bsd/dev/veux_smem.c
+@@ -1044,8 +1044,12 @@ rm_request(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
+ 		break;
+ 	}
+ 	default:
+-		printf("VEUX RMTFS: message %#x from %u:%#x, not supported\n", msg, node, port);
+-		rm_reply(node, port, txn, msg, 0x1e, NULL, 0, 0);
++		/*
++		 * Linux's rmtfs (linux-msm/rmtfs) handles 1 to 5 and logs anything else without an answer. k76: the modem sent
++		 * 0x7 (14 bytes: one 4-byte TLV, the caller) after ALLOC_BUFF, got QMI_ERR_NOT_SUPPORTED from us, and stopped.
++		 */
++		printf("VEUX RMTFS: message %#x (%u bytes) from %u:%#x: not one rmtfs knows, left unanswered as Linux's rmtfs does\n",
++		    msg, len, node, port);
+ 		break;
+ 	}
+ }
