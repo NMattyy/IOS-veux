@@ -1,0 +1,398 @@
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+--- a/bsd/dev/veux_smem.c
++++ b/bsd/dev/veux_smem.c
+@@ -568,6 +568,349 @@ qrtr_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port
+ 	return gl_send(buf, (n + len + 3) & ~3u);
+ }
+ 
++int veux_fat_open(const char *part);
++int veux_fat_lookup(const char *path, uint32_t *cluster, uint32_t *size);
++int veux_fat_read(uint32_t cluster, uint32_t size, uint32_t off, void *dst, uint32_t len);
++
++/*
++ * Step 5: what the modem asks of the apps side, as Linux's userland gives it (pd-mapper and tqftpserv),
++ * here in the kernel, on the modem's edge only:
++ *   - the service registry locator (QMI service 0x40, version 1, instance 0): GET_DOMAIN_LIST (0x21) for a
++ *     service name answers the protection domains of the phone's own modemr.jsn / modemuw.jsn: "wlan/fw" and
++ *     "kernel/elf_loader" are in msm/modem/wlan_pd, "tms/servreg" in both, "gps/gps_service" and
++ *     "tms/pdr_enabled" in msm/modem/root_pd (instance 180 for all);
++ *   - TFTP over QRTR (service 0x1000, version 1, instance 0): read requests served from the modem_a partition
++ *     (FAT, read only: "/readonly/firmware/image/X" is image/X there), one block at a time; write requests and
++ *     files that are not there answered with a TFTP error. Nothing is ever written anywhere.
++ * Every request is logged.
++ */
++#define MS_LOC_PORT	0x4010u
++#define MS_TFTP_PORT	0x4011u
++#define MS_XFER_PORT	0x4012u
++#define MS_BLK_MAX	4096u
++
++static struct {
++	unsigned announced;
++	bool fat_ok, fat_tried, x_final;
++	uint8_t pend[32 + 32 + MS_BLK_MAX];
++	uint32_t pend_len;
++	/* the one transfer at a time */
++	bool xfer;
++	uint32_t x_node, x_port, x_cl, x_size, x_seek, x_end, x_blk, x_last;
++	char x_name[64];
++	unsigned files, blocks;
++} ms;
++
++/* A QRTR packet to the modem now, or kept and sent again from the poll until the modem has room for it. */
++static bool
++ms_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port, const void *payload, uint32_t len)
++{
++	static uint8_t buf[32 + 32 + MS_BLK_MAX];
++	if (len > MS_BLK_MAX + 32) {
++		return false;
++	}
++	bzero(buf, 32);
++	uint32_t *h = (uint32_t *)buf;
++	h[0] = 1; h[1] = type; h[2] = QRTR_NODE_APPS; h[3] = src_port;
++	h[4] = 0; h[5] = len; h[6] = dst_node; h[7] = dst_port;
++	memcpy(buf + 32, payload, len);
++	uint32_t n = (32 + len + 3) & ~3u;
++	if (gl.q_ver == 2) {
++		bzero(buf, 16);
++		buf[0] = 2; buf[1] = (uint8_t)type;
++		*(uint32_t *)(buf + 4) = len;
++		*(uint16_t *)(buf + 8) = QRTR_NODE_APPS;
++		*(uint16_t *)(buf + 10) = (uint16_t)src_port;
++		*(uint16_t *)(buf + 12) = (uint16_t)dst_node;
++		*(uint16_t *)(buf + 14) = (uint16_t)dst_port;
++		memmove(buf + 16, payload, len);
++		n = (16 + len + 3) & ~3u;
++	}
++	if (ms.pend_len == 0 && gl_send(buf, n)) {
++		return true;
++	}
++	if (ms.pend_len == 0) {
++		memcpy(ms.pend, buf, n);
++		ms.pend_len = n;
++	}
++	return false;
++}
++
++static void
++ms_announce(uint32_t service, uint32_t instance, uint32_t port)
++{
++	uint32_t c[5] = { 4, service, instance, QRTR_NODE_APPS, port };
++	ms_send(4, QRTR_PORT_CTRL, 0xffffffffu, QRTR_PORT_CTRL, c, sizeof(c));
++}
++
++/* QMI: a TLV appended at *off */
++static void
++qmi_tlv(uint8_t *b, uint32_t *off, uint8_t type, const void *v, uint16_t len)
++{
++	b[*off] = type;
++	memcpy(b + *off + 1, &len, 2);
++	memcpy(b + *off + 3, v, len);
++	*off += 3u + len;
++}
++
++static void
++ms_locator(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
++{
++	if (len < 7 || p[0] != 0) {
++		return;
++	}
++	uint16_t txn = (uint16_t)(p[1] | p[2] << 8), msg = (uint16_t)(p[3] | p[4] << 8);
++	char name[65] = "";
++	for (uint32_t o = 7; o + 3 <= len;) {
++		uint8_t t = p[o];
++		uint16_t l = (uint16_t)(p[o + 1] | p[o + 2] << 8);
++		if (o + 3 + l > len) {
++			break;
++		}
++		if (t == 1 && l < sizeof(name)) {
++			memcpy(name, p + o + 3, l);
++			name[l] = 0;
++		}
++		o += 3u + l;
++	}
++	uint8_t r[256];
++	uint32_t off = 7;
++	uint16_t result[2] = { 0, 0 };
++	qmi_tlv(r, &off, 2, result, 4);
++	unsigned n = 0;
++	if (msg == 0x21) {
++		static const struct { const char *svc, *pd; } map[] = {
++			{ "wlan/fw", "msm/modem/wlan_pd" }, { "kernel/elf_loader", "msm/modem/wlan_pd" },
++			{ "tms/servreg", "msm/modem/root_pd" }, { "tms/servreg", "msm/modem/wlan_pd" },
++			{ "tms/pdr_enabled", "msm/modem/root_pd" }, { "gps/gps_service", "msm/modem/root_pd" },
++		};
++		uint8_t list[1 + 4 * 76];
++		uint32_t lo = 1;
++		for (unsigned i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
++			if (strcmp(name, map[i].svc) != 0) {
++				continue;
++			}
++			uint8_t nl = (uint8_t)strlen(map[i].pd);
++			uint32_t inst = 180, data = 0;
++			list[lo++] = nl;
++			memcpy(list + lo, map[i].pd, nl);
++			lo += nl;
++			memcpy(list + lo, &inst, 4);
++			lo += 4;
++			list[lo++] = 0;		/* service_data_valid */
++			memcpy(list + lo, &data, 4);
++			lo += 4;
++			n++;
++		}
++		list[0] = (uint8_t)n;
++		uint16_t total = (uint16_t)n, rev = 1;
++		qmi_tlv(r, &off, 0x10, &total, 2);
++		qmi_tlv(r, &off, 0x11, &rev, 2);
++		qmi_tlv(r, &off, 0x12, list, (uint16_t)lo);
++	} else {
++		result[0] = 1;		/* QMI_RESULT_FAILURE */
++		result[1] = 0x1e;	/* QMI_ERR_NOT_SUPPORTED */
++		memcpy(r + 10, result, 4);
++	}
++	r[0] = 2;
++	memcpy(r + 1, &txn, 2);
++	memcpy(r + 3, &msg, 2);
++	uint16_t body = (uint16_t)(off - 7);
++	memcpy(r + 5, &body, 2);
++	printf("VEUX MPSS: locator: msg %#x for \"%s\" from %u:%#x: %u domain(s)\n", msg, name, node, port, n);
++	ms_send(1, MS_LOC_PORT, node, port, r, off);
++}
++
++static void
++ms_tftp_error(uint32_t node, uint32_t port, uint16_t code, const char *text)
++{
++	uint8_t e[80];
++	uint32_t l = (uint32_t)strlen(text);
++	e[0] = 0; e[1] = 5; e[2] = 0; e[3] = (uint8_t)code;
++	memcpy(e + 4, text, l + 1);
++	ms_send(1, MS_XFER_PORT, node, port, e, 5 + l);
++}
++
++/* the next block of the transfer, from ms.x_seek + (block - 1) * blksize */
++static void
++ms_tftp_block(uint32_t blk)
++{
++	static uint8_t d[4 + MS_BLK_MAX];
++	uint32_t from = ms.x_seek + (blk - 1) * ms.x_blk;
++	uint32_t n = from >= ms.x_end ? 0 : (ms.x_end - from < ms.x_blk ? ms.x_end - from : ms.x_blk);
++	d[0] = 0; d[1] = 3; d[2] = (uint8_t)(blk >> 8); d[3] = (uint8_t)blk;
++	if (n && veux_fat_read(ms.x_cl, ms.x_size, from, d + 4, n)) {
++		ms_tftp_error(ms.x_node, ms.x_port, 0, "read error");
++		ms.xfer = false;
++		return;
++	}
++	ms.x_last = blk;
++	ms.x_final = n < ms.x_blk;
++	ms.blocks++;
++	ms_send(1, MS_XFER_PORT, ms.x_node, ms.x_port, d, 4 + n);
++	if (n < ms.x_blk) {
++		printf("VEUX MPSS: tftp: %s: %u bytes sent (from %u) in %u blocks\n", ms.x_name, ms.x_end - ms.x_seek, ms.x_seek, blk);
++	}
++}
++
++static uint32_t
++ms_num(const char *s)
++{
++	uint32_t v = 0;
++	while (*s >= '0' && *s <= '9') {
++		v = v * 10 + (uint32_t)(*s++ - '0');
++	}
++	return v;
++}
++
++static void
++ms_tftp_request(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
++{
++	char req[512];
++	if (len < 4 || len >= sizeof(req)) {
++		return;
++	}
++	memcpy(req, p, len);
++	req[len] = 0;
++	uint16_t op = (uint16_t)(p[0] << 8 | p[1]);
++	const char *file = req + 2, *mode = file + strlen(file) + 1;
++	uint32_t blk = 512, tsize = 0, rsize = 0, seek = 0, wsize = 0, timeout = 0;
++	bool has_blk = false, has_tsize = false, has_rsize = false, has_seek = false, has_wsize = false, has_to = false;
++	for (const char *o = mode + strlen(mode) + 1; o < req + len && *o;) {
++		const char *v = o + strlen(o) + 1;
++		if (v >= req + len) {
++			break;
++		}
++		if (strcmp(o, "blksize") == 0) { blk = ms_num(v); has_blk = true; }
++		else if (strcmp(o, "tsize") == 0) { tsize = ms_num(v); has_tsize = true; }
++		else if (strcmp(o, "rsize") == 0) { rsize = ms_num(v); has_rsize = true; }
++		else if (strcmp(o, "seek") == 0) { seek = ms_num(v); has_seek = true; }
++		else if (strcmp(o, "wsize") == 0) { wsize = ms_num(v); has_wsize = true; }
++		else if (strcmp(o, "timeoutms") == 0) { timeout = ms_num(v); has_to = true; }
++		o = v + strlen(v) + 1;
++	}
++	printf("VEUX MPSS: tftp: %s \"%s\" from %u:%#x (blksize %u tsize %u rsize %u seek %u wsize %u)\n",
++	    op == 1 ? "read" : op == 2 ? "write" : "op?", file, node, port, blk, tsize, rsize, seek, wsize);
++	if (op != 1) {
++		ms_tftp_error(node, port, 2, "read only");
++		return;
++	}
++	const char *rel = file;
++	if (strncmp(rel, "/readonly/firmware/", 19) == 0) {
++		rel += 19;
++	} else if (strncmp(rel, "/readonly/vendor/firmware/", 26) == 0) {
++		rel += 26;
++	} else if (strncmp(rel, "/readonly/", 10) == 0) {
++		rel += 10;
++	}
++	while (*rel == '/') {
++		rel++;
++	}
++	if (!ms.fat_tried) {
++		ms.fat_tried = true;
++		ms.fat_ok = veux_fat_open("modem_a") == 0;
++	}
++	uint32_t cl = 0, size = 0;
++	if (!ms.fat_ok || veux_fat_lookup(rel, &cl, &size) != 0) {
++		printf("VEUX MPSS: tftp: \"%s\" not in modem_a\n", rel);
++		ms_tftp_error(node, port, 1, "file not found");
++		return;
++	}
++	if (seek > size) {
++		seek = size;
++	}
++	ms.xfer = true;
++	ms.files++;
++	ms.x_node = node;
++	ms.x_port = port;
++	ms.x_cl = cl;
++	ms.x_size = size;
++	ms.x_seek = seek;
++	ms.x_end = has_rsize && rsize < size - seek ? seek + rsize : size;
++	ms.x_blk = blk > MS_BLK_MAX ? MS_BLK_MAX : (blk ? blk : 512);
++	ms.x_last = 0;
++	strlcpy(ms.x_name, rel, sizeof(ms.x_name));
++	/* OACK with the options asked for, blksize as we take it, tsize the file's */
++	char oack[256];
++	uint32_t o = 2;
++	oack[0] = 0; oack[1] = 6;
++#define OPT(k, v) do { o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%s", k) + 1; \
++	o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%u", (unsigned)(v)) + 1; } while (0)
++	if (has_blk) OPT("blksize", ms.x_blk);
++	if (has_tsize) OPT("tsize", size);
++	if (has_rsize) OPT("rsize", ms.x_end - ms.x_seek);
++	if (has_seek) OPT("seek", seek);
++	if (has_to) OPT("timeoutms", timeout);
++#undef OPT
++	(void)has_wsize;	/* no window: one block per ACK */
++	if (o > 2) {
++		ms_send(1, MS_XFER_PORT, node, port, oack, o);
++	} else {
++		ms_tftp_block(1);
++	}
++}
++
++static void
++ms_tftp_xfer(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
++{
++	if (len < 4 || !ms.xfer || node != ms.x_node || port != ms.x_port) {
++		return;
++	}
++	uint16_t op = (uint16_t)(p[0] << 8 | p[1]), blk = (uint16_t)(p[2] << 8 | p[3]);
++	if (op == 5) {
++		printf("VEUX MPSS: tftp: %s: the modem ended it (error %u)\n", ms.x_name, blk);
++		ms.xfer = false;
++		return;
++	}
++	if (op != 4) {
++		return;
++	}
++	if (blk != (uint16_t)ms.x_last) {
++		return;		/* an old ACK again */
++	}
++	if (ms.x_last && ms.x_final) {
++		ms.xfer = false;	/* the short last block acknowledged: done */
++		return;
++	}
++	ms_tftp_block((uint32_t)blk + 1);
++}
++
++/* DATA from the modem to one of our ports */
++static bool
++ms_rx(uint32_t node, uint32_t src_port, uint32_t dst_port, const uint8_t *p, uint32_t len)
++{
++	if (dst_port == MS_LOC_PORT) {
++		ms_locator(node, src_port, p, len);
++	} else if (dst_port == MS_TFTP_PORT) {
++		ms_tftp_request(node, src_port, p, len);
++	} else if (dst_port == MS_XFER_PORT) {
++		ms_tftp_xfer(node, src_port, p, len);
++	} else {
++		return false;
++	}
++	return true;
++}
++
++static void
++ms_poll(void)
++{
++	if (ms.pend_len && gl_send(ms.pend, ms.pend_len)) {
++		ms.pend_len = 0;
++	}
++	if (ms.announced < 2 && ms.pend_len == 0) {
++		if (ms.announced++ == 0) {
++			ms_announce(0x40, 0x1, MS_LOC_PORT);		/* servreg locator, version 1 instance 0 */
++		} else {
++			ms_announce(0x1000, 0x1, MS_TFTP_PORT);		/* TFTP, version 1 instance 0 */
++			printf("VEUX MPSS: t=%u ms: servreg locator and TFTP offered to the modem (remote intents:", gl.ms);
++			for (unsigned k = 0; k < gl.ri_count && k < 8; k++) {
++				printf(" %u", gl.ri[k].size);
++			}
++			printf(")\n");
++		}
++	}
++}
++
+ static void sns_rx(const uint8_t *p, uint32_t len);
+ static uint32_t sns_node, sns_port;
+ 
+@@ -616,6 +959,9 @@ qrtr_rx(const uint8_t *p, uint32_t len)
+ 			uint32_t r[5] = { 7, QRTR_NODE_APPS, dst_port, 0, 0 };
+ 			qrtr_send(7, dst_port, src_node, src_port, r, sizeof(r));
+ 		}
++		if (glc == &gl_edges[1] && hlen + size <= len && ms_rx(src_node, src_port, dst_port, p + hlen, size)) {
++			break;
++		}
+ 		if (glc == &gl_edges[0] && src_port == sns_port && src_node == sns_node && hlen + size <= len) {
+ 			sns_rx(p + hlen, size);
+ 		} else {
+@@ -1182,6 +1528,9 @@ gl_edge_poll(void)
+ 	if (gl.q_hello_rx && glc == &gl_edges[0]) {
+ 		sns_poll();
+ 	}
++	if (gl.q_hello_rx && glc == &gl_edges[1]) {
++		ms_poll();
++	}
+ 	if (gl.ms == 2000 && !gl.open_sent && gl.rx) {
+ 		printf("VEUX GLINK: %s: t=%u ms: the remote did not open IPCRTR, opening it\n", gl.label, gl.ms);
+ 		gl_open();
+@@ -1194,14 +1543,14 @@ gl_edge_poll(void)
+ 	gl.ms++;
+ }
+ 
+-/* One thread polls every edge, every millisecond, for 10 minutes. */
++/* One thread polls every edge, every millisecond (for good: the modem's services live on it). */
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void thread_deallocate(thread_t);
+ 
+ static void
+ gl_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	for (unsigned t = 0; t < 600000; t++) {
++	for (unsigned t = 0;; t++) {
+ 		for (int e = 0; e < 2; e++) {
+ 			glc = &gl_edges[e];
+ 			if (gl.state == 1) {
+@@ -1213,7 +1562,6 @@ gl_thread(void *arg __unused, wait_result_t wr __unused)
+ 		}
+ 		IOSleep(1);
+ 	}
+-	printf("VEUX GLINK: polling stopped after 10 minutes\n");
+ }
+ 
+ static void
