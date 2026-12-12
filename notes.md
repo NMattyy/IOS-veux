@@ -39,6 +39,8 @@ phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/
   wait idle, the plug-in's fence waiter waits idle, one dispatch block of BKButtonHapticsController waits on a group
   forever (backboardd at 0x100018a58; not drawing). So CoreAnimation is not blocked in the plug-in: it is not asked
   to draw, or chose not to.
+  The user pressed the power button and touched the screen: still no commit, ring still at 0x83, no crash. Next:
+  CoreAnimation's own code (QuartzCore, 20H392) for what decides whether the Metal renderer draws a display.
 - Boot-args are cut at about 620 characters: with all of bootargs.sh, `metal_procs=veuxmtl` arrived as `veuxm`. For
   Metal runs, the Bluetooth trace boot-args (bt_trace, veuxsample, veuxiolog, veuxexitbt) were left out.
 
