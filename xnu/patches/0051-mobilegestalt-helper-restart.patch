@@ -1,0 +1,69 @@
+diff --git a/bsd/dev/veux_sample.c b/bsd/dev/veux_sample.c
+--- a/bsd/dev/veux_sample.c
++++ b/bsd/dev/veux_sample.c
+@@ -16,6 +16,7 @@
+ #include <sys/systm.h>
+ #include <sys/proc.h>
+ #include <sys/proc_internal.h>
++#include <sys/signalvar.h>
+ #include <kern/task.h>
+ #include <kern/thread.h>
+ #include <pexpert/pexpert.h>
+@@ -86,3 +87,29 @@ veux_sample_start(void)
+ 		thread_deallocate(thread);
+ 	}
+ }
++
++/*
++ * End every process named name (SIGKILL), for a daemon that answered from what it read at boot and must read it
++ * again: launchd starts it again when it is next asked. Returns how many.
++ */
++int veux_restart_named(const char *name);
++static int
++veux_restart_proc(proc_t p, void *arg)
++{
++	char n[32];
++	proc_name(proc_pid(p), n, sizeof(n));
++	if (strncmp(n, (const char *)((void **)arg)[0], MAXCOMLEN) == 0) {	/* (names may come cut to MAXCOMLEN) */
++		psignal(p, SIGKILL);
++		(*(int *)((void **)arg)[1])++;
++	}
++	return PROC_RETURNED;
++}
++
++int
++veux_restart_named(const char *name)
++{
++	int count = 0;
++	void *arg[2] = { (void *)(uintptr_t)name, &count };
++	proc_iterate(PROC_ALLPROCLIST, veux_restart_proc, arg, NULL, NULL);
++	return count;
++}
+diff --git a/iokit/Kernel/arm/VeuxBluetooth.cpp b/iokit/Kernel/arm/VeuxBluetooth.cpp
+--- a/iokit/Kernel/arm/VeuxBluetooth.cpp
++++ b/iokit/Kernel/arm/VeuxBluetooth.cpp
+@@ -29,6 +29,8 @@ OSDefineMetaClassAndStructors(VeuxBluetooth, IOService);
+ 
+ static VeuxBluetooth * published;
+ 
++extern "C" int veux_restart_named(const char *name);
++
+ int
+ board_bt_publish(void)
+ {
+@@ -69,8 +71,13 @@ board_bt_publish(void)
+ 			node->setProperty("local-mac-address", address, sizeof(address));
+ 			node->release();
+ 		}
+-		IOLog("VEUX BT: address in /chosen mac-address-bluetooth0%s (MobileGestalt's bluetooth)\n",
+-		    node != NULL ? " and arm-io/uart1/bluetooth" : "");
++		/*
++		 * MobileGestaltHelper answers the bluetooth key for every process and keeps its first answer: asked
++		 * before the address was here (k73: 0 until it was restarted, then 1), it must ask again.
++		 */
++		int ended = veux_restart_named("MobileGestaltHelper");
++		IOLog("VEUX BT: address in /chosen mac-address-bluetooth0%s (MobileGestalt's bluetooth); "
++		    "MobileGestaltHelper restarted: %d\n", node != NULL ? " and arm-io/uart1/bluetooth" : "", ended);
+ 	}
+ 	made->setProperty("transport-encoding", &encoding, sizeof(encoding));
+ 	made->setProperty("transport-speed", &speed, sizeof(speed));
