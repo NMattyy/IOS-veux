@@ -17,15 +17,15 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 | --- | --- |
 | Boot to the lock screen and the Home Screen | Works; the first boot of a new root takes ~15 min |
 | CPU | All 8 cores at full speed with `cpus=8 veuxcpufreq=1` (2.2 GHz A78, 1.8 GHz A55), with a temperature limit |
-| GPU (Adreno 619) | Not working (In progress) |
-| Wi-Fi, Modem | Not working (In progress) |
+| GPU (Adreno 619) | In progress: the GPU runs compute, textures and draws (Arcturus's hardware probe, no failures), and iOS's Metal finds it (`veuxmetal=1`) and runs a blit through it; the interface is still drawn by the CPU (CoreAnimation on Metal draws no frame yet) |
+| Wi-Fi, Modem | Not working (In progress): the modem boots (`veuxmodem=1`) and opens its storage service (rmtfs), then stops; no Wi-Fi yet |
 | Display | Works; Auto-brightness doesn't |
 | Touch (Goodix GT9896) | Works |
 | Buttons (Power, Volume up, Volume down) | Work |
-| Bluetooth (Qualcomm WCN39xx) | Not working (In progress): the chip powers on, takes its firmware and answers HCI_Reset (`veuxrpmbt=1 veuxbtfw=1`); not connected to iOS yet |
+| Bluetooth (Qualcomm WCN39xx) | Works: pairs with a phone and with headphones, which play audio (`veuxrpmbt=1 veuxbtfw=1 veuxbthost=1`); the Control Center toggle needs xnu 0058/0059 (address published at boot) |
 | Battery level, Charging | Battery level and charger state work; normal charging works, fast charging doesn't |
 | Camera | Not working |
-| Sound, Mic | Not working (In progress) |
+| Sound, Mic | In progress: Bluetooth headphones play; the phone's own speaker and mic are not done |
 | Vibration (AW8624) | Working: iOS haptics drive the motor (`veuxvib=1`, root built with `AUDIO=1`); on/off only, no waveform shaping |
 | Sensors | Not working (In progress) |
 | Temperatures | Work |

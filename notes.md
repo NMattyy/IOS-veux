@@ -4,6 +4,17 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 12/12/2026 (k79–k81): Bluetooth headphones play; the Bluetooth address at boot
+
+- The user, k79: Bluetooth headphones connected and played audio (Settings' ringtones), with 0055 (Skywalk
+  privileges by entitlement); no bluetoothd crash reported.
+- The Control Center toggle stayed dimmed on k79 until SpringBoard was restarted: SpringBoard asks MobileGestalt at
+  line 244 of the log, the controller runs at line 1355 (its patch, 56 KB in 231 segments over the UART at 115200,
+  and the NVM). 0058 restarts SpringBoard once; 0059 chooses the address in veux_bt_init, before launchd (the NVM's
+  tag 2, else a random static one given to the controller later), so the restarts only happen if it changes.
+- The touch did not answer at first on the boot after the Metal runs (user); the kernel logged touches from early
+  in that boot (line 1200), so the delay was above the driver: not found.
+
 ## 12/12/2026 (k79): Metal on the Adreno 619: a GPU blit through MTLCreateSystemDefaultDevice
 
 - Kernel 0057 publishes IOAcceleratorES under HakiosGPU; with boot-arg veuxmetal=1 it names Arcturus's plug-in.
