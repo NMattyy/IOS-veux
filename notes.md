@@ -4,6 +4,12 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 12/12/2026 (k69): reboot into fastboot from iOS works
+
+- The vendor DT's active PON is the PM6125's (SID 0, 0x800, qcom,system-reset); the PMK8350's are disabled, which is
+  why k63/k64 (SDAM 0x7148 only) came back to iOS. 0045 also writes the PM6125's SOFT_RB_SPARE 0x88f.
+- `tools/veuxsh.py reboot fastboot` on k69: 0x88f 0 -> 0x4 (reads 0x4), and `fastboot devices` saw the phone 3 s later.
+
 ## 12/12/2026 (k68): Arcturus's hardware probe: compute, textures and draws on the A619
 
 - tools/probe.cpp built for the phone (build.sh: out/veux-arcturus-probe). With upstream's fixtures (compiled by ir3
