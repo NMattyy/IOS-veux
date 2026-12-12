@@ -1,0 +1,310 @@
+diff --git a/bsd/dev/veux_scm.c b/bsd/dev/veux_scm.c
+--- a/bsd/dev/veux_scm.c
++++ b/bsd/dev/veux_scm.c
+@@ -556,3 +556,45 @@ veux_modem_start(void)
+ 	}
+ }
+ #endif /* ARM64_BOARD_CONFIG_VEUX */
++
++/*
++ * Linux qcom_scm_assign_mem(): give the physical range [pa, pa+size), owned by HLOS (VMID 3), to the VMIDs in dst
++ * (each read-write, QCOM_SCM_PERM_RW 6). SCM MP_ASSIGN (svc 0x0c cmd 0x16), 7 arguments: the region list, the
++ * source and destination VM lists (read-only buffers) and their sizes; past the 4th, in a buffer x5 points to.
++ * Returns 0 when TrustZone took it.
++ */
++uint64_t veux_scm_assign(uint64_t pa, uint64_t size, const uint32_t *dst, unsigned n);
++uint64_t
++veux_scm_assign(uint64_t pa, uint64_t size, const uint32_t *dst, unsigned n)
++{
++	static uint8_t *buf;
++	static uint64_t bpa;
++	if (n == 0 || n > 4) {
++		return ~0ull;
++	}
++	if (buf == NULL && (buf = veux_gpu_alloc(0x1000, &bpa)) == NULL) {
++		return ~0ull;
++	}
++	bzero(buf, 0x1000);
++	uint64_t *map = (uint64_t *)buf;			/* 0x000: { mem_addr, mem_size } */
++	map[0] = pa;
++	map[1] = size;
++	uint32_t *src = (uint32_t *)(buf + 0x40);		/* 0x040: source VMIDs */
++	src[0] = 3;
++	uint8_t *perm = buf + 0x80;				/* 0x080: { vmid, perm, ctx, ctx_size, unused } x n */
++	for (unsigned i = 0; i < n; i++) {
++		*(uint32_t *)(perm + 24 * i) = dst[i];
++		*(uint32_t *)(perm + 24 * i + 4) = 6;
++	}
++	uint64_t *ext = (uint64_t *)(buf + 0x200);		/* 0x200: arguments 3..6 */
++	ext[0] = 4;
++	ext[1] = bpa + 0x80;
++	ext[2] = 24ull * n;
++	ext[3] = 0;
++	flush_dcache((vm_offset_t)buf, 0x1000, 0);
++	uint64_t args[4] = { bpa, 16, bpa + 0x40, bpa + 0x200 }, res[3] = { 0, 0, 0 };
++	uint64_t rc = scm_call_info(0x0c, 0x16, 0x1117, args, 4, res);
++	printf("VEUX SCM: assign %#llx size %#llx to %u VM(s): rc %#llx result %#llx\n",
++	    (unsigned long long)pa, (unsigned long long)size, n, (unsigned long long)rc, (unsigned long long)res[0]);
++	return rc ? rc : res[0];
++}
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+--- a/bsd/dev/veux_smem.c
++++ b/bsd/dev/veux_smem.c
+@@ -588,12 +588,20 @@ int veux_fat_read(uint32_t cluster, uint32_t size, uint32_t off, void *dst, uint
+ #define MS_TFTP_PORT	0x4011u
+ #define MS_XFER_PORT	0x4012u
+ #define MS_BLK_MAX	4096u
++#define MS_RMTFS_PORT	0x4013u
++#define RM_BUF_SIZE	(3u << 20)	/* the vendor DT's rmtfs_sharedmem size */
++#define RM_FILES	5
++
++extern void *veux_gpu_alloc(uint32_t size, uint64_t *gpu_addr);
++extern void flush_dcache(vm_offset_t addr, unsigned count, int phys);
++extern void *IOMallocData(vm_size_t size);
++uint64_t veux_scm_assign(uint64_t pa, uint64_t size, const uint32_t *dst, unsigned n);
+ 
+ static struct {
+ 	unsigned announced;
+ 	bool fat_ok, fat_tried, x_final;
+-	uint8_t pend[32 + 32 + MS_BLK_MAX];
+-	uint32_t pend_len;
++	uint8_t q[4][32 + 32 + MS_BLK_MAX];	/* packets the modem had no buffer for yet, in order */
++	uint32_t q_len[4], q_head, q_count, q_lost;
+ 	/* the one transfer at a time */
+ 	bool xfer;
+ 	uint32_t x_node, x_port, x_cl, x_size, x_seek, x_end, x_blk, x_last;
+@@ -626,13 +634,18 @@ ms_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
+ 		memmove(buf + 16, payload, len);
+ 		n = (16 + len + 3) & ~3u;
+ 	}
+-	if (ms.pend_len == 0 && gl_send(buf, n)) {
++	if (ms.q_count == 0 && gl_send(buf, n)) {
+ 		return true;
+ 	}
+-	if (ms.pend_len == 0) {
+-		memcpy(ms.pend, buf, n);
+-		ms.pend_len = n;
++	if (ms.q_count == 4) {
++		if (ms.q_lost++ < 10) {
++			printf("VEUX MPSS: send queue full: packet type %u to %u:%#x lost\n", type, dst_node, dst_port);
++		}
++		return false;
+ 	}
++	uint32_t slot = (ms.q_head + ms.q_count++) % 4;
++	memcpy(ms.q[slot], buf, n);
++	ms.q_len[slot] = n;
+ 	return false;
+ }
+ 
+@@ -875,6 +888,172 @@ ms_tftp_xfer(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
+ 	ms_tftp_block((uint32_t)blk + 1);
+ }
+ 
++/*
++ * rmtfs (QMI service 0x0e, version 1): the modem's EFS, as Linux's rmtfs gives it, but blank and in RAM only:
++ * no partition is read or written (modemst1/2, fsg, fsc are never touched). A read of a sector never written
++ * gives zeros; a write is kept in RAM until the phone restarts. The shared buffer (3 MiB, as the vendor DT's
++ * rmtfs_sharedmem) is contiguous kernel memory given to the modem through TrustZone (HLOS, MSS_MSA 15 and NAV 43
++ * read-write: the DT's qcom,vm-nav-path), as Linux qcom_rmtfs_mem does.
++ */
++static const char *const rm_paths[RM_FILES] = {
++	"/boot/modem_fs1", "/boot/modem_fs2", "/boot/modem_fsg", "/boot/modem_fsc", "/boot/modem_fs3",
++};
++static struct {
++	uint8_t *buf;
++	uint64_t pa;
++	bool assigned, failed;
++	uint8_t *file[RM_FILES];
++	uint32_t opens, reads, writes, sectors;
++} rm;
++#define RM_FILE_MAX	(4u << 20)
++
++static void
++rm_reply(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, uint16_t err, const void *extra, uint8_t extra_type,
++    uint16_t extra_len)
++{
++	uint8_t r[48];
++	uint32_t off = 7;
++	uint16_t result[2] = { err ? 1 : 0, err };
++	qmi_tlv(r, &off, 2, result, 4);
++	if (extra && !err) {
++		qmi_tlv(r, &off, extra_type, extra, extra_len);
++	}
++	r[0] = 2;
++	memcpy(r + 1, &txn, 2);
++	memcpy(r + 3, &msg, 2);
++	uint16_t body = (uint16_t)(off - 7);
++	memcpy(r + 5, &body, 2);
++	ms_send(1, MS_RMTFS_PORT, node, port, r, off);
++}
++
++static void
++rm_request(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
++{
++	if (len < 7 || p[0] != 0) {
++		return;
++	}
++	uint16_t txn = (uint16_t)(p[1] | p[2] << 8), msg = (uint16_t)(p[3] | p[4] << 8);
++	char path[64] = "";
++	uint32_t caller = ~0u, size = 0, niov = 0;
++	uint8_t dir = 0;
++	const uint8_t *iov = NULL;
++	for (uint32_t o = 7; o + 3 <= len;) {
++		uint8_t t = p[o];
++		uint16_t l = (uint16_t)(p[o + 1] | p[o + 2] << 8);
++		const uint8_t *v = p + o + 3;
++		if (o + 3 + l > len) {
++			break;
++		}
++		if (msg == 1 && t == 1 && l < sizeof(path)) {
++			memcpy(path, v, l);
++			path[l] = 0;
++		} else if (t == 1 && l == 4) {
++			memcpy(&caller, v, 4);
++		} else if (msg == 4 && t == 2 && l == 4) {
++			memcpy(&size, v, 4);
++		} else if (msg == 3 && t == 2 && l == 1) {
++			dir = v[0];
++		} else if (msg == 3 && t == 3 && l >= 1) {
++			niov = v[0];
++			iov = v + 1;
++			if (1 + 12 * niov > l) {
++				niov = (l - 1u) / 12u;
++			}
++		}
++		o += 3u + l;
++	}
++	switch (msg) {
++	case 1: {		/* OPEN */
++		uint32_t id = ~0u;
++		for (uint32_t i = 0; i < RM_FILES; i++) {
++			if (strcmp(path, rm_paths[i]) == 0) {
++				id = i;
++			}
++		}
++		rm.opens++;
++		printf("VEUX RMTFS: open \"%s\" from %u:%#x: %s\n", path, node, port, id == ~0u ? "unknown, refused" : "blank, in RAM");
++		rm_reply(node, port, txn, msg, id == ~0u ? 0x2e : 0, &id, 0x10, 4);
++		break;
++	}
++	case 2:			/* CLOSE */
++		printf("VEUX RMTFS: close %u\n", caller);
++		rm_reply(node, port, txn, msg, 0, NULL, 0, 0);
++		break;
++	case 4: {		/* ALLOC_BUFF */
++		if (!rm.buf && !rm.failed) {
++			rm.buf = veux_gpu_alloc(RM_BUF_SIZE, &rm.pa);
++			if (rm.buf) {
++				bzero(rm.buf, RM_BUF_SIZE);
++				flush_dcache((vm_offset_t)rm.buf, RM_BUF_SIZE, 0);
++				static const uint32_t vms[3] = { 3, 15, 43 };
++				rm.assigned = veux_scm_assign(rm.pa, RM_BUF_SIZE, vms, 3) == 0;
++			}
++			rm.failed = !rm.buf || !rm.assigned;
++		}
++		uint64_t addr = rm.pa;
++		printf("VEUX RMTFS: alloc %u bytes for %u: %s\n", size, caller,
++		    rm.failed ? "no buffer" : size > RM_BUF_SIZE ? "too big" : "the shared buffer");
++		rm_reply(node, port, txn, msg, rm.failed || size > RM_BUF_SIZE ? 0x02 : 0, &addr, 0x10, 8);
++		break;
++	}
++	case 3: {		/* RW_IOVEC: direction 0 = the modem reads, 1 = it writes */
++		uint16_t err = 0;
++		if (caller >= RM_FILES || !rm.buf || rm.failed) {
++			err = 0x2e;
++		}
++		for (uint32_t i = 0; i < niov && !err; i++) {
++			uint32_t sec, off, cnt;
++			memcpy(&sec, iov + 12 * i, 4);
++			memcpy(&off, iov + 12 * i + 4, 4);
++			memcpy(&cnt, iov + 12 * i + 8, 4);
++			uint64_t from = (uint64_t)sec * 512, n = (uint64_t)cnt * 512;
++			if (from + n > RM_FILE_MAX || (uint64_t)off + n > RM_BUF_SIZE) {
++				err = 0x30;
++				break;
++			}
++			uint8_t *f = rm.file[caller];
++			if (dir == 1 && f == NULL && (f = rm.file[caller] = IOMallocData(RM_FILE_MAX)) != NULL) {
++				bzero(f, RM_FILE_MAX);
++			}
++			flush_dcache((vm_offset_t)(rm.buf + off), (unsigned)n, 0);
++			if (dir == 1) {
++				if (f == NULL) {
++					err = 0x02;
++					break;
++				}
++				memcpy(f + from, rm.buf + off, n);
++			} else if (f) {
++				memcpy(rm.buf + off, f + from, n);
++			} else {
++				bzero(rm.buf + off, n);
++			}
++			flush_dcache((vm_offset_t)(rm.buf + off), (unsigned)n, 0);
++			rm.sectors += cnt;
++		}
++		if (dir == 1) {
++			rm.writes++;
++		} else {
++			rm.reads++;
++		}
++		if (rm.reads + rm.writes <= 40 || err) {
++			printf("VEUX RMTFS: %s %s, %u piece(s): %s (reads %u writes %u sectors %u)\n", dir ? "write" : "read",
++			    caller < RM_FILES ? rm_paths[caller] : "?", niov, err ? "refused" : "done", rm.reads, rm.writes, rm.sectors);
++		}
++		rm_reply(node, port, txn, msg, err, NULL, 0, 0);
++		break;
++	}
++	case 5: {		/* GET_DEV_ERROR */
++		uint8_t status = 0;
++		rm_reply(node, port, txn, msg, 0, &status, 0x10, 1);
++		break;
++	}
++	default:
++		printf("VEUX RMTFS: message %#x from %u:%#x, not supported\n", msg, node, port);
++		rm_reply(node, port, txn, msg, 0x1e, NULL, 0, 0);
++		break;
++	}
++}
++
+ /* DATA from the modem to one of our ports */
+ static bool
+ ms_rx(uint32_t node, uint32_t src_port, uint32_t dst_port, const uint8_t *p, uint32_t len)
+@@ -885,6 +1064,8 @@ ms_rx(uint32_t node, uint32_t src_port, uint32_t dst_port, const uint8_t *p, uin
+ 		ms_tftp_request(node, src_port, p, len);
+ 	} else if (dst_port == MS_XFER_PORT) {
+ 		ms_tftp_xfer(node, src_port, p, len);
++	} else if (dst_port == MS_RMTFS_PORT) {
++		rm_request(node, src_port, p, len);
+ 	} else {
+ 		return false;
+ 	}
+@@ -894,20 +1075,24 @@ ms_rx(uint32_t node, uint32_t src_port, uint32_t dst_port, const uint8_t *p, uin
+ static void
+ ms_poll(void)
+ {
+-	if (ms.pend_len && gl_send(ms.pend, ms.pend_len)) {
+-		ms.pend_len = 0;
++	while (ms.q_count && gl_send(ms.q[ms.q_head], ms.q_len[ms.q_head])) {
++		ms.q_head = (ms.q_head + 1) % 4;
++		ms.q_count--;
+ 	}
+-	if (ms.announced < 2 && ms.pend_len == 0) {
+-		if (ms.announced++ == 0) {
++	if (ms.announced < 3 && ms.q_count == 0) {
++		if (ms.announced == 0) {
+ 			ms_announce(0x40, 0x1, MS_LOC_PORT);		/* servreg locator, version 1 instance 0 */
++		} else if (ms.announced == 1) {
++			ms_announce(0xe, 0x1, MS_RMTFS_PORT);		/* rmtfs, version 1 instance 0 */
+ 		} else {
+ 			ms_announce(0x1000, 0x1, MS_TFTP_PORT);		/* TFTP, version 1 instance 0 */
+-			printf("VEUX MPSS: t=%u ms: servreg locator and TFTP offered to the modem (remote intents:", gl.ms);
++			printf("VEUX MPSS: t=%u ms: servreg locator, rmtfs and TFTP offered to the modem (remote intents:", gl.ms);
+ 			for (unsigned k = 0; k < gl.ri_count && k < 8; k++) {
+ 				printf(" %u", gl.ri[k].size);
+ 			}
+ 			printf(")\n");
+ 		}
++		ms.announced++;
+ 	}
+ }
+ 
