@@ -4,6 +4,18 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 12/12/2026 (k69): GMEM works: 248 probe checks pass, no hang
+
+- The first hang (framebuffer fetch in GMEM) was the fetch's texture descriptor pointing at GMEM address 0, which
+  is right for the A650 family only; Linux's MSM_PARAM_GMEM_BASE is 0x100000 for the other a6xx, the 619 among them.
+  a619.patch reads GMEM there.
+- Probe on k69 with that: 248 ok, 7 FAIL, no hang. GMEM passes: framebuffer fetch (raster order and barrier), 26-tile
+  passes of 1125x2436 (blending, fetch, clears in BGRA8 and RGBA16Float), hardware binning (VSC), GMEM 1.63x faster
+  than sysmem for 8 blended full-screen draws. Two 26-tile checks expected the A635's 24 tiles (pixels identical to
+  sysmem): the expectation is now 26.
+- Left: bicubic (A650+), a depth test without a depth attachment accepted (Arcturus), and the three IOSurface checks
+  (our driver had no request 0x7e: patch 0046).
+
 ## 12/12/2026 (k69): reboot into fastboot from iOS works
 
 - The vendor DT's active PON is the PM6125's (SID 0, 0x800, qcom,system-reset); the PMK8350's are disabled, which is
