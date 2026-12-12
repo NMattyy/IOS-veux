@@ -1,0 +1,41 @@
+diff --git a/bsd/kern/veux_amfi.c b/bsd/kern/veux_amfi.c
+--- a/bsd/kern/veux_amfi.c
++++ b/bsd/kern/veux_amfi.c
+@@ -380,12 +380,37 @@ static struct {
+ } veux_priv_logged[VEUX_PRIV_LOG_MAX];
+ static int veux_priv_logged_count;
+ 
++extern boolean_t IOCurrentTaskHasEntitlement(const char *entitlement);
++
++/*
++ * Skywalk's privileges, granted on iOS to a process that has the entitlement Skywalk names for each (skywalk.c
++ * sk_priv_chk): bluetoothd registers a user-pipe nexus for Bluetooth audio (BTAudioSkywalk), and when it is
++ * refused its channel is NULL and it crashes in os_channel_get_fd (k75: as soon as headphones connected).
++ */
++static const struct {
++	int priv;
++	const char *entitlement;
++} veux_skywalk_privs[] = {
++	{ PRIV_SKYWALK_REGISTER_USER_PIPE, "com.apple.private.skywalk.register-user-pipe" },
++	{ PRIV_SKYWALK_REGISTER_KERNEL_PIPE, "com.apple.private.skywalk.register-kernel-pipe" },
++	{ PRIV_SKYWALK_REGISTER_NET_IF, "com.apple.private.skywalk.register-net-if" },
++	{ PRIV_SKYWALK_REGISTER_FLOW_SWITCH, "com.apple.private.skywalk.register-flow-switch" },
++	{ PRIV_SKYWALK_LOW_LATENCY_CHANNEL, "com.apple.private.skywalk.low-latency-channel" },
++	{ PRIV_SKYWALK_OBSERVE_ALL, "com.apple.private.skywalk.observe-all" },
++	{ PRIV_SKYWALK_OBSERVE_STATS, "com.apple.private.skywalk.observe-stats" },
++};
++
+ static int
+ veux_sandbox_priv_grant(kauth_cred_t cred __unused, int priv)
+ {
+ 	if (priv == PRIV_WORK_INTERVAL) {
+ 		return 0;
+ 	}
++	for (size_t i = 0; i < sizeof(veux_skywalk_privs) / sizeof(veux_skywalk_privs[0]); i++) {
++		if (veux_skywalk_privs[i].priv == priv && IOCurrentTaskHasEntitlement(veux_skywalk_privs[i].entitlement)) {
++			return 0;
++		}
++	}
+ 	char name[20];
+ 	proc_selfname(name, sizeof(name));
+ 	for (int i = 0; i < veux_priv_logged_count; i++) {
