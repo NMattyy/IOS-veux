@@ -27,6 +27,11 @@ phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/
   own tests) to 0x83 and then stood still while nothing on the screen changed. Whether the screen is right was not
   seen (nobody at the phone). To do: backboardd should not be given the device before the GPU is open (wait,
   or no device), and a look at the screen.
+- The plug-in now makes the window server wait (up to 180 s) for the GPU to be open (chip id not 0) instead of
+  failing its queue (a619.patch). Second boot with metal_ws=1: one backboardd exit at the start (pid 57, signal 11),
+  then backboardd 241 took the device and stayed up. The user, at the phone: nothing shows on the screen. Ring at
+  0x83 and still. So CoreAnimation's frames, drawn through the plug-in, do not reach the panel: to find out where
+  (the framebuffer's IOSurface as a texture, the swap, or no frame drawn at all). Back on the normal boot-args.
 - Boot-args are cut at about 620 characters: with all of bootargs.sh, `metal_procs=veuxmtl` arrived as `veuxm`. For
   Metal runs, the Bluetooth trace boot-args (bt_trace, veuxsample, veuxiolog, veuxexitbt) were left out.
 

@@ -91,7 +91,7 @@ index 94968766..d8930e95 100644
      bool invalidate = true;     // CP_EVENT_WRITE CACHE_INVALIDATE before the dispatch (Gallium's barrier)
      bool marker = true;         // CP_SET_MARKER RM6_COMPUTE
 diff --git a/graphics/arcturus/runtime/ArcturusEngineCA.m b/graphics/arcturus/runtime/ArcturusEngineCA.m
-index 879680a7..d33b6a03 100644
+index 879680a7..71375c36 100644
 --- a/graphics/arcturus/runtime/ArcturusEngineCA.m
 +++ b/graphics/arcturus/runtime/ArcturusEngineCA.m
 @@ -3009,7 +3009,8 @@ ca_prof_start(void)
@@ -121,7 +121,29 @@ index 879680a7..d33b6a03 100644
  	if (strstr(args, "metal_all=1") != NULL) {
  		return true;
  	}
-@@ -3238,7 +3240,7 @@ hm_shared_cache_parent(const char *dir)
+@@ -3231,6 +3233,21 @@ hm_shared_cache_parent(const char *dir)
+ 	 * worse than none: it lets CoreAnimation choose the Metal road and abort on it.
+ 	 */
+ 	_gpu = arcturus_engine_open();
++	/* (veux) the window server starts before the kernel has the Adreno open to programs (the GPU's stages 11 and 12):
++	 * then the chip id reads 0 and the first queue fails with EIO, and backboardd ends on it, again and again (k79, 7
++	 * times). It waits here instead, up to 180 s, for the chip id. */
++	if (hm_window_server()) {
++		for (int waited = 0; (_gpu == NULL || arcturus_engine_gpu_id(_gpu) == 0) && waited < 180; waited++) {
++			if (waited == 0) {
++				hm_print("the GPU is not open to programs yet: the window server waits for it\n");
++			}
++			if (_gpu != NULL) {
++				arcturus_engine_close(_gpu);
++			}
++			sleep(1);
++			_gpu = arcturus_engine_open();
++		}
++	}
+ 	if (_gpu == NULL) {
+ 		hm_print("no device: %s\n", arcturus_engine_error());
+ 		[self release];
+@@ -3238,7 +3255,7 @@ hm_shared_cache_parent(const char *dir)
  	}
  	/* Without this the device inherits _MTLDevice's own name, "Apple GPU": true of the code, false of the hardware.
  	 * The chip id is asked of the kernel (arcturus-engine reads it off the GPU's parameters), not written down. */
