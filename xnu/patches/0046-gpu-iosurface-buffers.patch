@@ -1,0 +1,235 @@
+diff --git a/iokit/Kernel/arm/VeuxHakiosGPU.cpp b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+--- a/iokit/Kernel/arm/VeuxHakiosGPU.cpp
++++ b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+@@ -15,8 +15,11 @@
+  * buffers (types CMD_BUF and CTX_RESTORE_BUF, no relocations); waiting for a submission; closing.
+  * Started when veux_gpu.c has the ring ready and translation on (veuxgpummu=1).
+  *
+- * Not here yet: IOSurface memory as a buffer (BoardGPU.cpp's surfaceBuffer: next, on VeuxSurface),
+- * userptr and host buffers, interrupts (waiting is polling), a GPU hang reset, per-client address
++ * IOSurface memory as a buffer (request 0x7e, BoardGPU.cpp's surfaceBuffer, on VeuxSurface): the
++ * surface's own pages entered into the GPU's address space, the surface held while the buffer lives,
++ * one handle per surface and client.
++ *
++ * Not here yet: userptr and host buffers, interrupts (waiting is polling), a GPU hang reset, per-client address
+  * spaces (all clients' buffers are in one). And drawing itself: the fence is a CP_MEM_WRITE after
+  * the command buffer (veux_gpu.c), not yet a cache-flush event, so 3D work is not yet waited for
+  * correctly.
+@@ -30,6 +33,7 @@
+ #include <mach/mach_time.h>
+ #include <kern/clock.h>
+ #include <sys/errno.h>
++#include "VeuxSurface.h"
+ 
+ #if defined(ARM64_BOARD_CONFIG_VEUX)
+ 
+@@ -59,6 +63,7 @@ enum {
+ 	kMsmSubmitQueueNew      = 0x4a,
+ 	kMsmSubmitQueueClose    = 0x4b,
+ 	kMsmSubmitQueueQuery    = 0x4c,
++	kHakiosSurface          = 0x7e,         /* HakiOS's own: an IOSurface's memory as a buffer, by its id */
+ };
+ 
+ enum {
+@@ -100,6 +105,8 @@ struct msm_wait_fence { uint32_t fence, flags; struct msm_timespec timeout; uint
+ struct msm_gem_madvise { uint32_t handle, madv, retained; };
+ struct msm_submitqueue { uint32_t flags, prio, id; };
+ struct drm_gem_close { uint32_t handle, pad; };
++struct hakios_surface { uint32_t surface, handle; uint64_t size; uint32_t offset, rowBytes, width, height, pixelFormat, planes; };
++#define HK_SURFACE_DESCRIBE 0xffffffffu         /* handle in: only describe the surface, no buffer */
+ 
+ #define HK_VA_START     0x40000000ull           /* veux_gpu.c GMMU_USER_VA: below 4 GiB (A619, ADRENO_QUIRK_4GB_VA) */
+ #define HK_VA_PAGES     (262144u)               /* 1 GiB of 4 KiB pages (one level 2 table) */
+@@ -208,9 +215,11 @@ HakiosGPU::start(IOService *provider)
+ class HakiosGPUUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(HakiosGPUUserClient);
+ 	struct Buffer {
+-		IOBufferMemoryDescriptor *md;
++		IOMemoryDescriptor *md;
+ 		uint64_t va, size;
+ 		uint32_t flags, fence;
++		uintptr_t kva;          /* the kernel's view, for cache maintenance (0: none) */
++		VeuxSurface *surf;      /* held while the buffer lives (a surface's buffer) */
+ 	};
+ 	Buffer *fBuf;
+ 	uint32_t fLastFence, fNextQueue, fCount;
+@@ -219,6 +228,8 @@ class HakiosGPUUserClient : public IOUserClient {
+ 	Buffer *find(uint32_t handle);
+ 	void drop(Buffer *b);
+ 	IOReturn gemNew(struct msm_gem_new *r);
++	IOReturn surfaceBuffer(struct hakios_surface *r);
++	bool mapPages(IOMemoryDescriptor *md, uint64_t size, bool ro, uint32_t *slot, uint64_t *va);
+ 	IOReturn gemInfo(struct msm_gem_info *r);
+ 	IOReturn submit(struct msm_gem_submit *r);
+ 	IOReturn getParam(struct msm_param *r);
+@@ -264,6 +275,8 @@ HakiosGPUUserClient::drop(Buffer *b)
+ 	(void)veux_gpu_unmap(b->va, b->size);
+ 	hkVaFree(b->va, b->size);
+ 	OSSafeReleaseNULL(b->md);
++	OSSafeReleaseNULL(b->surf);
++	b->kva = 0;
+ 	b->va = b->size = 0;
+ 	b->fence = b->flags = 0;
+ 	fCount--;
+@@ -341,6 +354,30 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new *r)
+ 	bzero(md->getBytesNoCopy(), size);
+ 	flush_dcache((vm_offset_t)md->getBytesNoCopy(), (unsigned)size, 0);
+ 	IOLockLock(gHkLock);
++	uint32_t slot;
++	uint64_t va;
++	if (!mapPages(md, size, (r->flags & MSM_BO_GPU_READONLY) != 0, &slot, &va)) {
++		IOLockUnlock(gHkLock);
++		md->release();
++		return slot < HK_BUFFERS ? kIOReturnNoResources : kIOReturnNoSpace;
++	}
++	fBuf[slot].kva = (uintptr_t)md->getBytesNoCopy();
++	fBuf[slot].surf = NULL;
++	fBuf[slot].md = md;
++	fBuf[slot].va = va;
++	fBuf[slot].size = size;
++	fBuf[slot].flags = r->flags;
++	fBuf[slot].fence = 0;
++	fCount++;
++	IOLockUnlock(gHkLock);
++	r->handle = slot + 1;
++	return kIOReturnSuccess;
++}
++
++/* With gHkLock held: a free slot and GPU addresses for SIZE bytes of MD, its pages entered there. */
++bool
++HakiosGPUUserClient::mapPages(IOMemoryDescriptor *md, uint64_t size, bool ro, uint32_t *slotOut, uint64_t *vaOut)
++{
+ 	uint32_t slot = HK_BUFFERS;
+ 	for (uint32_t i = 0; i < HK_BUFFERS && !fClosed; i++) {
+ 		if (fBuf[i].md == NULL) {
+@@ -348,6 +385,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new *r)
+ 			break;
+ 		}
+ 	}
++	*slotOut = slot;
+ 	uint64_t va = slot < HK_BUFFERS ? hkVaAlloc(size) : 0;
+ 	bool ok = va != 0;
+ 	for (uint64_t off = 0; ok && off < size;) {
+@@ -360,22 +398,71 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new *r)
+ 		if (len > size - off) {
+ 			len = size - off;
+ 		}
+-		ok = veux_gpu_map(va + off, pa, len, (r->flags & MSM_BO_GPU_READONLY) != 0);
++		ok = veux_gpu_map(va + off, pa, len, ro);
+ 		off += len;
+ 	}
+-	if (!ok) {
+-		if (va) {
+-			(void)veux_gpu_unmap(va, size);
+-			hkVaFree(va, size);
++	if (!ok && va) {
++		(void)veux_gpu_unmap(va, size);
++		hkVaFree(va, size);
++	}
++	*vaOut = va;
++	return ok;
++}
++
++/* Request 0x7e: IOSurface R->surface's memory as a buffer of this client (or only described). */
++IOReturn
++HakiosGPUUserClient::surfaceBuffer(struct hakios_surface *r)
++{
++	VeuxSurface *surf = veux_surface_copy(r->surface);
++	if (surf == NULL) {
++		return kIOReturnNotFound;
++	}
++	if (surf->memory == NULL) {
++		surf->release();
++		return kIOReturnUnsupported;
++	}
++	uint64_t size = ((uint64_t)surf->allocSize + 0xfffu) & ~0xfffull;
++	r->size = size;
++	r->offset = surf->offset;
++	r->rowBytes = surf->bytesPerRow;
++	r->width = surf->width;
++	r->height = surf->height;
++	r->pixelFormat = surf->pixelFormat;
++	r->planes = surf->planeCount ? surf->planeCount : 1;
++	if (r->handle == HK_SURFACE_DESCRIBE) {
++		r->handle = 0;
++		surf->release();
++		return kIOReturnSuccess;
++	}
++	if (size == 0 || size > HK_BUFFER_MAX || surf->memory->getLength() < size) {
++		surf->release();
++		return kIOReturnBadArgument;
++	}
++	uintptr_t kva = surf->kernelAddress();
++	IOLockLock(gHkLock);
++	for (uint32_t i = 0; i < HK_BUFFERS; i++) {
++		if (fBuf[i].md != NULL && fBuf[i].surf == surf) {
++			/* the same buffer again: the caller keeps one per handle */
++			IOLockUnlock(gHkLock);
++			surf->release();
++			r->handle = i + 1;
++			return kIOReturnSuccess;
+ 		}
++	}
++	uint32_t slot;
++	uint64_t va;
++	if (!mapPages(surf->memory, size, false, &slot, &va)) {
+ 		IOLockUnlock(gHkLock);
+-		md->release();
++		surf->release();
+ 		return slot < HK_BUFFERS ? kIOReturnNoResources : kIOReturnNoSpace;
+ 	}
+-	fBuf[slot].md = md;
++	surf->memory->retain();
++	fBuf[slot].md = surf->memory;
++	fBuf[slot].surf = surf;         /* (the reference veux_surface_copy gave) */
++	fBuf[slot].kva = kva;
+ 	fBuf[slot].va = va;
+ 	fBuf[slot].size = size;
+-	fBuf[slot].flags = r->flags;
++	fBuf[slot].flags = 0;
+ 	fBuf[slot].fence = 0;
+ 	fCount++;
+ 	IOLockUnlock(gHkLock);
+@@ -456,8 +543,8 @@ HakiosGPUUserClient::submit(struct msm_gem_submit *r)
+ 		Buffer *b = find(bos[i].handle);
+ 		if (b == NULL) {
+ 			ret = kIOReturnBadArgument;
+-		} else {
+-			flush_dcache((vm_offset_t)b->md->getBytesNoCopy(), (unsigned)b->size, 0);
++		} else if (b->kva) {
++			flush_dcache((vm_offset_t)b->kva, (unsigned)b->size, 0);
+ 		}
+ 	}
+ 	uint32_t fence = 0;
+@@ -511,6 +598,9 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	case kMsmGemNew:
+ 		ret = in >= sizeof(struct msm_gem_new) ? gemNew((struct msm_gem_new *)req) : kIOReturnBadArgument;
+ 		break;
++	case kHakiosSurface:
++		ret = in >= sizeof(struct hakios_surface) ? surfaceBuffer((struct hakios_surface *)req) : kIOReturnBadArgument;
++		break;
+ 	case kMsmGemInfo:
+ 		ret = in >= sizeof(struct msm_gem_info) ? gemInfo((struct msm_gem_info *)req) : kIOReturnBadArgument;
+ 		break;
+@@ -529,7 +619,9 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		}
+ 		if (ret == kIOReturnSuccess) {
+ 			/* the CPU is about to read what the GPU wrote: drop any old copy from the caches */
+-			flush_dcache((vm_offset_t)b->md->getBytesNoCopy(), (unsigned)b->size, 0);
++			if (b->kva) {
++				flush_dcache((vm_offset_t)b->kva, (unsigned)b->size, 0);
++			}
+ 		}
+ 		break;
+ 	}
+@@ -546,8 +638,8 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 			/* the buffers this submission (or an earlier one) used: the GPU's writes visible to the CPU */
+ 			IOLockLock(gHkLock);
+ 			for (uint32_t i = 0; fBuf && i < HK_BUFFERS; i++) {
+-				if (fBuf[i].md != NULL && fBuf[i].fence != 0 && (int32_t)(r->fence - fBuf[i].fence) >= 0) {
+-					flush_dcache((vm_offset_t)fBuf[i].md->getBytesNoCopy(), (unsigned)fBuf[i].size, 0);
++				if (fBuf[i].md != NULL && fBuf[i].kva != 0 && fBuf[i].fence != 0 && (int32_t)(r->fence - fBuf[i].fence) >= 0) {
++					flush_dcache((vm_offset_t)fBuf[i].kva, (unsigned)fBuf[i].size, 0);
+ 				}
+ 			}
+ 			IOLockUnlock(gHkLock);
