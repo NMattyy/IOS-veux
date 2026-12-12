@@ -1,0 +1,125 @@
+diff --git a/bsd/dev/veux_bt.c b/bsd/dev/veux_bt.c
+--- a/bsd/dev/veux_bt.c
++++ b/bsd/dev/veux_bt.c
+@@ -31,6 +31,7 @@
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/random.h>
++#include <mach/mach_time.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern kern_return_t thread_terminate(thread_t);
+@@ -815,6 +816,80 @@ bt_nvm_fix(uint32_t size)
+ 	printf("VEUX BT: nvm: no uart tag found; sent unchanged (the chip may change its speed)\n");
+ }
+ 
++/*
++ * A faster UART for the download (boot-arg veuxbtbaud, default 460800; 0 or 115200: off). The patch is 56 KB in 231
++ * segments, each answered twice: at 115200 that is most of the 87 s before the Bluetooth address (k79). The chip is told
++ * first (EDL_SET_BAUDRATE, HCI 0xfc48 with Qualcomm's speed code: 460800 = 7, 230400 = 5; Linux's hci_qca.c), then the
++ * host. The SE clock is 7372800 Hz: 460800 * 16 at divider 1 is the most it gives without another clock. The WCN3990
++ * answers with a vendor event at the new speed (bt_hci skips it). After the download the UART goes back to 115200
++ * (bt_speed_down), the speed the hand-over to iOS was proven at: no flow control here, and the RX FIFO is read every
++ * 5 ms at most.
++ */
++static unsigned bt_baud = 115200;
++
++static uint64_t
++bt_ms(void)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000u;
++}
++
++static bool
++bt_speed_to(unsigned baud)
++{
++	uint8_t code = baud == 115200 ? 0 : baud == 230400 ? 5 : baud == 460800 ? 7 : 0xff;
++	if (code == 0xff || BT_RCG_RATE % (baud * 16u) != 0) {
++		printf("VEUX BT: baud %u: not one this UART can make\n", baud);
++		return false;
++	}
++	const uint8_t cmd[5] = {H4_CMD, 0x48, 0xfc, 0x01, code};
++	if (!bt_tx(cmd, sizeof(cmd))) {
++		return false;
++	}
++	bt_wait(10);
++	bt_set_baud(baud);
++	bt_baud = baud;
++	bt_wait(50);
++	return true;
++}
++
++static void
++bt_speed_up(void)
++{
++	unsigned baud = 460800;
++	(void)PE_parse_boot_argn("veuxbtbaud", &baud, sizeof(baud));
++	if (baud == 0 || baud == 115200) {
++		return;
++	}
++	if (!bt_speed_to(baud)) {
++		return;
++	}
++	/* answered at the new speed? HCI_Read_Local_Version_Information is in the ROM too */
++	if (!bt_hci(0x1001, NULL, 0, 1000)) {
++		printf("VEUX BT: no answer at %u baud: back to 115200\n", baud);
++		bt_set_baud(115200);
++		bt_baud = 115200;
++		bt_wait(50);
++		return;
++	}
++	printf("VEUX BT: UART at %u baud for the download\n", baud);
++}
++
++/* back to 115200 once the firmware runs; true if the controller answers there */
++static bool
++bt_speed_down(void)
++{
++	if (bt_baud == 115200) {
++		return true;
++	}
++	unsigned was = bt_baud;
++	(void)bt_speed_to(115200);
++	bool ok = bt_hci(0x1001, NULL, 0, 1000);
++	printf("VEUX BT: UART back from %u to 115200 baud: %s\n", was, ok ? "answered" : "NO answer");
++	return ok;
++}
++
+ static void
+ bt_firmware(void)
+ {
+@@ -844,10 +919,13 @@ bt_firmware(void)
+ 	uint8_t mode = bt_fw[14];
+ 	printf("VEUX BT: %s: %u bytes, patch version %u, rom build %#x, download mode %u\n", patch, size,
+ 	    bt_fw[20] | bt_fw[21] << 8, bt_fw[18] | bt_fw[19] << 8, mode);
++	uint64_t t0 = bt_ms();
++	bt_speed_up();
+ 	if (!bt_fw_send(patch, size, mode)) {
+ 		st.quiet = false;
+ 		return;
+ 	}
++	printf("VEUX BT: %s sent in %llu ms at %u baud\n", patch, (unsigned long long)(bt_ms() - t0), bt_baud);
+ 	bt_wait(100);
+ 	size = bt_fw_load(nvm);
+ 	if (size < 8 || (bt_fw[0] != 2 && bt_fw[0] != 4)) {
+@@ -863,6 +941,18 @@ bt_firmware(void)
+ 	}
+ 	bt_wait(200);
+ 	bool reset = bt_hci(0x0c03, NULL, 0, 1000);	/* HCI_Reset */
++	if (!reset && bt_baud != 115200) {
++		/* the NVM says 115200 (bt_nvm_fix): after it the chip may already be there */
++		printf("VEUX BT: HCI_Reset: no answer at %u baud; the host to 115200\n", bt_baud);
++		bt_set_baud(115200);
++		bt_baud = 115200;
++		bt_wait(50);
++		reset = bt_hci(0x0c03, NULL, 0, 1000);
++	}
++	if (reset && !bt_speed_down()) {
++		reset = false;
++	}
++	printf("VEUX BT: patch and NVM: %llu ms in all\n", (unsigned long long)(bt_ms() - t0));
+ 	printf("VEUX BT: HCI_Reset: %s (event %#x, %u bytes: status %#x)\n", reset ? "answered" : "NO answer", st.ev_code,
+ 	    st.ev_len, st.ev_len >= 4 ? st.ev[3] : 0xffu);
+ 	bool ver = bt_hci(0x1001, NULL, 0, 1000);	/* HCI_Read_Local_Version_Information */

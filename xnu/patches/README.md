@@ -83,6 +83,7 @@ brackets, for the notes and commits written before that.
 | 0057 | IOAcceleratorES for Metal | The service Metal.framework looks for a GPU on, under HakiosGPU; with boot-arg veuxmetal=1 it names Arcturus's plug-in (MetalPluginName ArcturusEngine, MetalPluginClassName ArcturusDevice). Seen on k79: Metal loads the plug-in; a blit through it is right. |
 | 0058 | Bluetooth: SpringBoard restarted once | SpringBoard asks MobileGestalt for Bluetooth before the address is published (about 87 s) and keeps the answer: Control Center's Bluetooth stays dimmed. Once a boot, after MobileGestaltHelper, the kernel restarts it. Not yet seen. |
 | 0059 | Bluetooth address at boot | The address is chosen in veux_bt_init, before launchd: tag 2 of the NVM file (image/apnv10.bin on bluetooth_a), else a random static one given to the controller later; put in /chosen at once, so MobileGestalt's bluetooth is true from SpringBoard's first question. When the controller runs, the restarts of 0051/0058 happen only if the address changed. Not yet seen. |
+| 0060 | Bluetooth UART at 460800 for the download | The ROM patch (56 KB, 231 segments) and the NVM are sent at 460800 baud (EDL_SET_BAUDRATE 0xfc48, code 7, then the host's divider 1 of 7372800 Hz), then the UART goes back to 115200 for the hand-over. Boot-arg veuxbtbaud (0 or 115200: off); the download's time is logged. Not yet seen. |
 
 ## Order
 
