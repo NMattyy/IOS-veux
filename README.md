@@ -209,9 +209,7 @@ Kernel text scrolls, then the Apple logo appears.
 ### 7. Reading the kernel log
 
 The kernel keeps its log at the end of the `userdata` partition, and the next iOS boot overwrites it. To read it,
-boot the phone into any recovery that gives adb a root shell before iOS starts again. On an A/B phone with iOS in
-slot B and the recovery in slot A's boot, `fastboot reboot recovery` boots iOS instead: switch slots from fastboot
-(`fastboot --set-active=a`, then `fastboot reboot`), read the log, and switch back to slot B. Then run:
+boot the phone into any recovery that gives adb a root shell before iOS starts again, then run:
 
 ```sh
 cd ~/veux/IOS-veux && tools/veux-log-pull.sh logs/boot.txt      # read-only
