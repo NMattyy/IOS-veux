@@ -1,4 +1,5 @@
 diff --git a/graphics/arcturus/include/arcturus-engine/a6xx.hpp b/graphics/arcturus/include/arcturus-engine/a6xx.hpp
+index 66245078..ac7ad4bc 100644
 --- a/graphics/arcturus/include/arcturus-engine/a6xx.hpp
 +++ b/graphics/arcturus/include/arcturus-engine/a6xx.hpp
 @@ -27,14 +27,14 @@ namespace arcturus::engine::a6xx {
@@ -21,7 +22,7 @@ diff --git a/graphics/arcturus/include/arcturus-engine/a6xx.hpp b/graphics/arctu
  inline constexpr uint32_t kCsSharedMemSize = 32 * 1024;      // not-in-headers: freedreno_devices.py, the A635 entry (cs_shared_mem_size)
  inline constexpr uint32_t kThreadsizeBase = 64;              // not-in-headers: freedreno_devices.py A6xxGPUInfo default threadsize_base
  inline constexpr uint32_t kMaxWaves = 16;                    // not-in-headers: freedreno_devices.py A6xxGPUInfo default max_waves
-@@ -1392,31 +1392,32 @@ struct RegWrite {
+@@ -1392,31 +1392,33 @@ struct RegWrite {
  
  // Mesa's per-chip "magic" values, as its generated freedreno_devices.h has them for this chip (__info14, the entry every
  // A635 chip id maps to). Mesa does not know what most of them mean either; they are what the blob writes.
@@ -57,6 +58,7 @@ diff --git a/graphics/arcturus/include/arcturus-engine/a6xx.hpp b/graphics/arctu
  // tiled rendering: the on-chip memory and the tile grid (a6xx_gen4 / adreno_7c3 in freedreno_devices.py)
  inline constexpr uint32_t kGmemBytes = 512 * 1024;                // not-in-headers: freedreno_devices.py adreno_7c3 gmem_size (Linux a6xx_gpu adreno_7c3 SZ_512K)
 +inline constexpr uint32_t kGmemTexBase = 0x100000;   /* veux: GMEM in the TP's address space: Linux MSM_PARAM_GMEM_BASE answers 0 only for the A650/A740 families, 0x100000 for the other a6xx (the 619) */
++inline constexpr bool kHasTexFilterCubic = false;   /* veux: the TP's cubic filter is a6xx_gen4's (freedreno_devices.py has_tex_filter_cubic, the A650 on); the 619 is gen1, and the iPhone X's A11 has no bicubic either */
  inline constexpr uint32_t kGmemCcuColorCacheFraction = 4;          // not-in-headers: freedreno_devices.py a6xx_gen4 gmem_ccu_color_cache_fraction QUARTER
 -inline constexpr uint32_t kTileAlignW = 32, kTileAlignH = 16;      // not-in-headers: freedreno_devices.py a6xx_gen4 tile_align_w/h
 +inline constexpr uint32_t kTileAlignW = 32, kTileAlignH = 32;   /* veux: 619 */      // not-in-headers: freedreno_devices.py a6xx_gen4 tile_align_w/h
@@ -66,7 +68,7 @@ diff --git a/graphics/arcturus/include/arcturus-engine/a6xx.hpp b/graphics/arctu
  // the border color table both TP base registers point at: Gallium's is FD6_MAX_BORDER_COLORS (256) entries of
  // sizeof(struct fd6_bcolor_entry) (128 bytes: 32 fp32/fp16/int words); zeros are a valid table (black, transparent)
  inline constexpr uint32_t kBorderColorBytes = 256 * 128;          // not-in-headers: fd6_texture.h FD6_MAX_BORDER_COLORS * FD6_BORDER_COLOR_SIZE
-@@ -4105,7 +4106,7 @@ constexpr uint32_t rbCcuCntlGmem() {
+@@ -4105,7 +4107,7 @@ constexpr uint32_t rbCcuCntlGmem() {
      return (kHasGmemFastClear ? 0u : A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE) | A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI(kGmemCcuColorOffset >> 21) |
             A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE(CCU_CACHE_SIZE_QUARTER) | A6XX_RB_CCU_CNTL_COLOR_OFFSET(kGmemCcuColorOffset & 0x1fffff);
  }
@@ -76,6 +78,7 @@ diff --git a/graphics/arcturus/include/arcturus-engine/a6xx.hpp b/graphics/arctu
  // hardware binning (fd6_gmem.cc emit_binning_pass, update_vsc_pipe, fd6_emit_tile_prep): the binning pass runs every draw's
  // vertex stage once over the whole window and the VSC writes, for each pipe of bins, which draws and primitives reach
 diff --git a/graphics/arcturus/include/arcturus-engine/compute.hpp b/graphics/arcturus/include/arcturus-engine/compute.hpp
+index 94968766..d8930e95 100644
 --- a/graphics/arcturus/include/arcturus-engine/compute.hpp
 +++ b/graphics/arcturus/include/arcturus-engine/compute.hpp
 @@ -110,7 +110,7 @@ static_assert(kTableIbosAt + kMaxIbos * 64 <= kTableTexConstAt && kTableTexConst
@@ -88,6 +91,7 @@ diff --git a/graphics/arcturus/include/arcturus-engine/compute.hpp b/graphics/ar
      bool invalidate = true;     // CP_EVENT_WRITE CACHE_INVALIDATE before the dispatch (Gallium's barrier)
      bool marker = true;         // CP_SET_MARKER RM6_COMPUTE
 diff --git a/graphics/arcturus/src/command.cpp b/graphics/arcturus/src/command.cpp
+index 316d8d1f..242205d4 100644
 --- a/graphics/arcturus/src/command.cpp
 +++ b/graphics/arcturus/src/command.cpp
 @@ -21,7 +21,10 @@ constexpr uint32_t kFillHead = 64;                 // words written by CP_MEM_WR
@@ -114,6 +118,7 @@ diff --git a/graphics/arcturus/src/command.cpp b/graphics/arcturus/src/command.c
  
  std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave, PrivateMemory* out, std::string* why) {
 diff --git a/graphics/arcturus/src/render.cpp b/graphics/arcturus/src/render.cpp
+index b4d23835..1d1e5329 100644
 --- a/graphics/arcturus/src/render.cpp
 +++ b/graphics/arcturus/src/render.cpp
 @@ -728,7 +728,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
@@ -125,7 +130,26 @@ diff --git a/graphics/arcturus/src/render.cpp b/graphics/arcturus/src/render.cpp
                  d.dword[5] &= A6XX_TEX_CONST_5_DEPTH__MASK;
                  for (uint32_t w = 6; w < 16; w++) d.dword[w] = 0;
              }
+diff --git a/graphics/arcturus/src/texture.cpp b/graphics/arcturus/src/texture.cpp
+index 4fb6f473..70d0c5d7 100644
+--- a/graphics/arcturus/src/texture.cpp
++++ b/graphics/arcturus/src/texture.cpp
+@@ -1459,8 +1459,11 @@ bool makeSampler(const SamplerDesc& d, Sampler* out, std::string* why) {
+     if (d.minFilter > 2 || d.magFilter > 2) {
+         return refuse(why, "sampler filters min " + n(d.minFilter) + " mag " + n(d.magFilter) + ": Nearest (0), Linear (1) or bicubic (2)");
+     }
+-    // bicubic is the TP's own cubic filter, which this chip has (freedreno_devices.py a6xx_gen4 has_tex_filter_cubic;
+-    // turnip's VK_FILTER_CUBIC_EXT, tu6_tex_filter)
++    // bicubic is the TP's own cubic filter (freedreno_devices.py a6xx_gen4 has_tex_filter_cubic; turnip's
++    // VK_FILTER_CUBIC_EXT, tu6_tex_filter): a chip without it refuses it rather than filter with what it has
++    if (!kHasTexFilterCubic && (d.minFilter == 2 || d.magFilter == 2)) {
++        return refuse(why, "a bicubic sampler: this GPU's texture unit has no cubic filter (the A650 on)");
++    }
+     auto filter = [](uint32_t m) { return m == 2 ? A6XX_TEX_CUBIC : m == 1 ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST; };
+     f.min = filter(d.minFilter);
+     f.mag = filter(d.magFilter);
 diff --git a/graphics/arcturus/tools/mesa/air/air_module.c b/graphics/arcturus/tools/mesa/air/air_module.c
+index b750eab2..17c70d4a 100644
 --- a/graphics/arcturus/tools/mesa/air/air_module.c
 +++ b/graphics/arcturus/tools/mesa/air/air_module.c
 @@ -623,6 +623,18 @@ read_constants_block(struct reader *r)
@@ -176,9 +200,49 @@ diff --git a/graphics/arcturus/tools/mesa/air/air_module.c b/graphics/arcturus/t
        default:
           return fail(r, "unsupported module record %u", e.id);
 diff --git a/graphics/arcturus/tools/probe.cpp b/graphics/arcturus/tools/probe.cpp
+index c83fb56c..798fd0cd 100644
 --- a/graphics/arcturus/tools/probe.cpp
 +++ b/graphics/arcturus/tools/probe.cpp
-@@ -5103,7 +5103,7 @@ int main(int argc, char** argv) {
+@@ -3098,7 +3098,12 @@ int main(int argc, char** argv) {
+             cubicDesc.minFilter = cubicDesc.magFilter = 2;
+             linearDesc.minFilter = linearDesc.magFilter = 1;
+             Sampler cubic, linear;
+-            if (flat == nullptr || step == nullptr || !flat->replace(0, 0, 4, 4, one, 16, &bwhy) || !step->replace(0, 0, 4, 4, halves, 16, &bwhy) ||
++            if (!a6xx::kHasTexFilterCubic) {
++                // a chip with no cubic filter refuses the sampler, by name
++                const bool made = makeSampler(cubicDesc, &cubic, &bwhy);
++                report(!made && bwhy.find("no cubic filter") != std::string::npos,
++                       "bicubic refused on a GPU with no cubic filter: " + (made ? std::string("ACCEPTED") : bwhy));
++            } else if (flat == nullptr || step == nullptr || !flat->replace(0, 0, 4, 4, one, 16, &bwhy) || !step->replace(0, 0, 4, 4, halves, 16, &bwhy) ||
+                 !makeSampler(cubicDesc, &cubic, &bwhy) || !makeSampler(linearDesc, &linear, &bwhy)) {
+                 report(false, "bicubic: textures and samplers: " + bwhy);
+             } else {
+@@ -3622,7 +3627,8 @@ int main(int argc, char** argv) {
+                         }
+                     }
+                 }
+-                // the refusal: a depth test with no depth attachment
++                // a depth test with no depth attachment: not run, as in Metal (render.cpp; VectorKit sets depth states on
++                // passes it gives no depth buffer), so the draw is taken and completes
+                 RenderPass rp;
+                 rp.color0 = t.get();
+                 Draw d = drawOf(0, 3);
+@@ -3631,8 +3637,12 @@ int main(int argc, char** argv) {
+                 vsb.buffers = {Binding{nearBuf.get(), 0}};
+                 auto cb = queue->commandBuffer();
+                 bool accepted = cb->draw(depthProg, rp, d, vsb, Bindings{});
+-                report(!accepted && cb->error().find("with no depth attachment") != std::string::npos,
+-                       "control, a depth test with no depth attachment: " + (accepted ? std::string("ACCEPTED") : "refused: " + cb->error()));
++                if (accepted) {
++                    cb->commit();
++                    cb->waitUntilCompleted();
++                }
++                report(accepted && completed(*cb), "a depth test with no depth attachment, not run (as in Metal): " +
++                                                       (accepted ? std::string("taken") + status(*cb, gpu) : "refused: " + cb->error()));
+             }
+         }
+         // 9n. indexed and instanced draws. (a) tri_attr's four corners as a TRISTRIP of 16-bit indices 0, 1, 2, 0xffff, 1,
+@@ -5103,7 +5113,7 @@ int main(int argc, char** argv) {
                                     "GMEM binned by the hardware: " + std::to_string(poff) + " pixels differ from sysmem; the VSC wrote " +
                                         std::to_string(sizes[0]) + " and " + std::to_string(sizes[1]) + " bytes of draw stream for pipes 0 and 1");
                          }
@@ -187,7 +251,7 @@ diff --git a/graphics/arcturus/tools/probe.cpp b/graphics/arcturus/tools/probe.c
                                 "GMEM: 5 blended triangles over a 1125x2436 BGRA8 pattern in " + std::to_string(gtl) + " tiles: " + std::to_string(off) +
                                     " pixels differ from sysmem; twin without the loads: " + std::to_string(twinOff) + " differ (must be many)");
                          // framebuffer fetch across the tiles: tri_fb (the target's (g, b, r, 1) at each pixel) three times
-@@ -5148,7 +5148,7 @@ int main(int argc, char** argv) {
+@@ -5148,7 +5158,7 @@ int main(int argc, char** argv) {
                                         "GMEM: framebuffer fetch over part of the screen in " + std::to_string(cg) + " tiles: " + std::to_string(coff) +
                                             " pixels differ from sysmem; " + std::to_string(cchanged) + " changed");
                              }
@@ -196,3 +260,33 @@ diff --git a/graphics/arcturus/tools/probe.cpp b/graphics/arcturus/tools/probe.c
                                     "GMEM: framebuffer fetch 4 times over a 1125x2436 BGRA8 pattern in " + std::to_string(fg) + " tiles: " + std::to_string(foff) +
                                         " pixels differ from sysmem; " + std::to_string(changed) + " changed from the pattern");
                          }
+@@ -6485,13 +6495,28 @@ int main(int argc, char** argv) {
+                             cb->waitUntilCompleted();
+                         }
+                         std::vector<uint8_t> bo = textureBo(*t);
+-                        uint32_t right = 0, first = 0;
++                        uint32_t right = 0, first = 0, badAt = ~0u, badPx = 0, rowsRight = 0;
++                        std::string rowMap;
+                         for (uint32_t k = 0; k < W * H; k++) {
+                             uint32_t px;
+                             memcpy(&px, bo.data() + (k / W) * t->bytesPerRow() + uint64_t(k % W) * 4, 4);
+                             if (k == 0) first = px;
+                             right += px == 0xffa06020u;
++                            if (px != 0xffa06020u && badAt == ~0u) { badAt = k; badPx = px; }
++                        }
++                        // per row: '#' all right, '.' none, '+' some
++                        for (uint32_t j = 0; j < H; j++) {
++                            uint32_t nr = 0;
++                            for (uint32_t i = 0; i < W; i++) {
++                                uint32_t px;
++                                memcpy(&px, bo.data() + j * t->bytesPerRow() + uint64_t(i) * 4, 4);
++                                nr += px == 0xffa06020u;
++                            }
++                            rowsRight += nr == W;
++                            rowMap += nr == W ? '#' : nr == 0 ? '.' : '+';
+                         }
++                        fprintf(stderr, "ycbcr detail: first wrong pixel %u (x %u y %u) reads %08x; rows all right %u; rows %s\n",
++                                badAt, badAt == ~0u ? 0 : badAt % W, badAt == ~0u ? 0 : badAt / W, badPx, rowsRight, rowMap.c_str());
+                         report(ok && completed(*cb) && right == W * H, "ycbcr, '420f' sampled as one texture: " + std::to_string(right) +
+                                                                            " of 4096 pixels 20 60 a0 ff (Y, Cb, Cr); pixel 0 reads " + hex8(first) +
+                                                                            (ok ? status(*cb, gpu) : ": " + cb->error()));

@@ -1,0 +1,87 @@
+diff --git a/bsd/dev/veux_scm.c b/bsd/dev/veux_scm.c
+--- a/bsd/dev/veux_scm.c
++++ b/bsd/dev/veux_scm.c
+@@ -529,11 +529,13 @@ veux_pas_load_fat(const char *name, uint64_t pas_id, const char *part, uint64_t
+ }
+ 
+ void veux_modem_start(void);
++void veux_rmtfs_prepare(void);
+ 
+ static void
+ modem_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	IOSleep(180000);	/* after the ADSP (120 s) */
++	veux_rmtfs_prepare();
+ 	printf("VEUX PAS: modem: loading from modem_a\n");
+ 	bool ok = veux_pas_load_fat("modem", 4, "modem_a", 0x8b800000ull, 0x10000000u);
+ 	printf("VEUX PAS: modem %s\n", ok ? "started by TrustZone" : "NOT started");
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+--- a/bsd/dev/veux_smem.c
++++ b/bsd/dev/veux_smem.c
+@@ -652,8 +652,9 @@ ms_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
+ static void
+ ms_announce(uint32_t service, uint32_t instance, uint32_t port)
+ {
++	/* to the modem's node (its HELLO came from node 0), as Linux's qrtr ns announce_servers() answers a HELLO */
+ 	uint32_t c[5] = { 4, service, instance, QRTR_NODE_APPS, port };
+-	ms_send(4, QRTR_PORT_CTRL, 0xffffffffu, QRTR_PORT_CTRL, c, sizeof(c));
++	ms_send(4, QRTR_PORT_CTRL, 0, QRTR_PORT_CTRL, c, sizeof(c));
+ }
+ 
+ /* QMI: a TLV appended at *off */
+@@ -933,6 +934,9 @@ rm_request(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
+ 		return;
+ 	}
+ 	uint16_t txn = (uint16_t)(p[1] | p[2] << 8), msg = (uint16_t)(p[3] | p[4] << 8);
++	if (rm.opens + rm.reads + rm.writes < 60) {
++		printf("VEUX RMTFS: request %#x (%u bytes) from %u:%#x\n", msg, len, node, port);
++	}
+ 	char path[64] = "";
+ 	uint32_t caller = ~0u, size = 0, niov = 0;
+ 	uint8_t dir = 0;
+@@ -980,16 +984,8 @@ rm_request(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
+ 		rm_reply(node, port, txn, msg, 0, NULL, 0, 0);
+ 		break;
+ 	case 4: {		/* ALLOC_BUFF */
+-		if (!rm.buf && !rm.failed) {
+-			rm.buf = veux_gpu_alloc(RM_BUF_SIZE, &rm.pa);
+-			if (rm.buf) {
+-				bzero(rm.buf, RM_BUF_SIZE);
+-				flush_dcache((vm_offset_t)rm.buf, RM_BUF_SIZE, 0);
+-				static const uint32_t vms[3] = { 3, 15, 43 };
+-				rm.assigned = veux_scm_assign(rm.pa, RM_BUF_SIZE, vms, 3) == 0;
+-			}
+-			rm.failed = !rm.buf || !rm.assigned;
+-		}
++		/* (the buffer is made and given to the modem before it starts, by veux_rmtfs_prepare: never in this poll) */
++		rm.failed = !rm.buf || !rm.assigned;
+ 		uint64_t addr = rm.pa;
+ 		printf("VEUX RMTFS: alloc %u bytes for %u: %s\n", size, caller,
+ 		    rm.failed ? "no buffer" : size > RM_BUF_SIZE ? "too big" : "the shared buffer");
+@@ -1054,6 +1050,26 @@ rm_request(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
+ 	}
+ }
+ 
++/* The rmtfs buffer, made and given to the modem from the modem's start thread (k75: the poll thread stopped for
++ * good right after offering rmtfs, with no rmtfs line: making it there is suspected). */
++void veux_rmtfs_prepare(void);
++void
++veux_rmtfs_prepare(void)
++{
++	printf("VEUX RMTFS: allocating the %u-byte shared buffer\n", RM_BUF_SIZE);
++	rm.buf = veux_gpu_alloc(RM_BUF_SIZE, &rm.pa);
++	if (rm.buf == NULL) {
++		printf("VEUX RMTFS: no contiguous buffer\n");
++		return;
++	}
++	bzero(rm.buf, RM_BUF_SIZE);
++	flush_dcache((vm_offset_t)rm.buf, RM_BUF_SIZE, 0);
++	printf("VEUX RMTFS: buffer at %#llx, asking TrustZone to share it with the modem\n", (unsigned long long)rm.pa);
++	static const uint32_t vms[3] = { 3, 15, 43 };
++	rm.assigned = veux_scm_assign(rm.pa, RM_BUF_SIZE, vms, 3) == 0;
++	printf("VEUX RMTFS: buffer %s\n", rm.assigned ? "shared" : "NOT shared");
++}
++
+ /* DATA from the modem to one of our ports */
+ static bool
+ ms_rx(uint32_t node, uint32_t src_port, uint32_t dst_port, const uint8_t *p, uint32_t len)
