@@ -1,0 +1,57 @@
+diff --git a/iokit/Kernel/arm/VeuxHakiosGPU.cpp b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+--- a/iokit/Kernel/arm/VeuxHakiosGPU.cpp
++++ b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+@@ -26,6 +26,7 @@
+  */
+ #include <pexpert/arm64/board_config.h>
+ #include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+@@ -183,6 +184,37 @@ hkUntil(const struct msm_timespec *when)
+ 
+ /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
++/*
++ * Where Metal.framework looks for a GPU: a service of class IOAcceleratorES. It reads MetalPluginName and
++ * MetalPluginClassName off it, opens /System/Library/Extensions/<name>.bundle and takes that class as the device
++ * (HakiOS, Documentation/metal-plugin.md). The two properties only with boot-arg veuxmetal=1: Metal's conditions on a
++ * device are asserts, and a process handed one it cannot use aborts. Arcturus's plug-in (userland/veuxarcturus) also
++ * shows the device only to the processes boot-arg metal_procs= names, and to backboardd only with metal_ws=1.
++ */
++class IOAcceleratorES : public IOService {
++	OSDeclareDefaultStructors(IOAcceleratorES);
++};
++
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++
++static void
++veux_publish_accelerator(IOService *provider)
++{
++	IOAcceleratorES *acc = OSTypeAlloc(IOAcceleratorES);
++	uint32_t metal = 0;
++
++	if (acc != NULL && acc->init() && acc->attach(provider)) {
++		acc->setName("sgx");
++		if (PE_parse_boot_argn("veuxmetal", &metal, sizeof(metal)) && metal != 0) {
++			acc->setProperty("MetalPluginName", "ArcturusEngine");
++			acc->setProperty("MetalPluginClassName", "ArcturusDevice");
++		}
++		acc->registerService();
++		IOLog("VEUX HKGPU: IOAcceleratorES up, Metal plug-in %s\n", metal != 0 ? "ArcturusEngine" : "none (veuxmetal=1)");
++	}
++	OSSafeReleaseNULL(acc);
++}
++
+ class HakiosGPU : public IOService {
+ 	OSDeclareDefaultStructors(HakiosGPU);
+ public:
+@@ -207,6 +239,7 @@ HakiosGPU::start(IOService *provider)
+ 	setProperty("IOUserClientClass", "HakiosGPUUserClient");
+ 	setProperty("GPU", "Adreno 619");
+ 	registerService();
++	veux_publish_accelerator(this);
+ 	IOLog("VEUX HKGPU: service up (GPU %s, translation %s)\n", veux_gpu_ready() ? "ready" : "not ready yet",
+ 	    veux_gpu_mmu_on() ? "on" : "off");
+ 	return true;

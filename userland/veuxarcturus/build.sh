@@ -52,4 +52,20 @@ done
 # Arcturus's own hardware probe (tools/probe.cpp): compute, textures, draws, GMEM, each checked against its rule
 "${CXX[@]}" -I"$A/validation" -fuse-ld=lld -Wl,-adhoc_codesign -o out/veux-arcturus-probe "$A/tools/probe.cpp" out/obj/*.o \
 	-framework IOKit -framework CoreFoundation -framework IOSurface
-echo out/veux-arcturus-cp out/veux-arcturus-probe
+# The Metal plug-in (runtime/ArcturusEngineCA.m, the one that serves CoreAnimation; no Mesa yet, so no shaders), as
+# Metal opens it: /System/Library/Extensions/ArcturusEngine.bundle (kernel boot-arg veuxmetal=1 names it; its device is
+# shown to the processes boot-arg metal_procs= names). Not ARC: the file retains and releases by hand.
+B=out/ArcturusEngine.bundle
+mkdir -p "$B"
+for f in ArcturusEngineCA.m ca_paths.c hakios_metallib.c; do
+	clang -target arm64-apple-ios16.0 -isysroot "$SDK" -fno-objc-arc -O2 -I"$A/include" -I"$A" -I"$A/runtime" \
+		-c "$A/runtime/$f" -o "out/obj/rt-${f%.*}.o"
+done
+"${CXX[@]}" -fuse-ld=lld -bundle -Wl,-adhoc_codesign -o "$B/ArcturusEngine" out/obj/rt-*.o \
+	$(ls out/obj/*.o | grep -v /rt-) -framework Foundation -framework Metal -framework IOKit -framework IOSurface \
+	-framework CoreFoundation -framework QuartzCore -lobjc
+cp "$A/runtime/ArcturusEngine.plist" "$B/Info.plist"
+# and the program that asks Metal for that device (userland/veuxmtl)
+clang -target arm64-apple-ios16.0 -isysroot "$SDK" -fno-objc-arc -O2 -Wall -fuse-ld=lld -Wl,-adhoc_codesign \
+	-o out/veuxmtl ../veuxmtl/veuxmtl.m -framework Foundation -framework Metal
+echo out/veux-arcturus-cp out/veux-arcturus-probe "$B" out/veuxmtl

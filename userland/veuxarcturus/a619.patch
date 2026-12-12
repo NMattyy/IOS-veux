@@ -90,6 +90,37 @@ index 94968766..d8930e95 100644
      bool pvtmemZero = true;     // the private-memory registers written as zero (Gallium does; computerator leaves them)
      bool invalidate = true;     // CP_EVENT_WRITE CACHE_INVALIDATE before the dispatch (Gallium's barrier)
      bool marker = true;         // CP_SET_MARKER RM6_COMPUTE
+diff --git a/graphics/arcturus/runtime/ArcturusEngineCA.m b/graphics/arcturus/runtime/ArcturusEngineCA.m
+index 879680a7..1302e4d6 100644
+--- a/graphics/arcturus/runtime/ArcturusEngineCA.m
++++ b/graphics/arcturus/runtime/ArcturusEngineCA.m
+@@ -3009,7 +3009,8 @@ ca_prof_start(void)
+  * the whole of the close animation, the widgets' text missing until the home screen stood still (30.11, every close).
+  * With the device the text is there from the first frames (with the static groups off: -[ArcturusCommandBuffer initWithHakiosQueue:]).
+  */
+-#define HM_SHOWN        "iconservicesagent,Weather,Maps,PosterBoard,AegirPoster,MercuryPosterExtension,WidgetRenderer_Default,SpringBoard,Spotlight,Preferences,Games,Health,FitnessWidget,MobileCal,MobileSMS,MobileSafari,MobileMail,MobileNotes,MobileTimer,MobilePhone,Music,AppStore,Photos,Files,Calculator"
++/* (veux) none by default: on iOS 16.7 the processes are named with boot-arg metal_procs= */
++#define HM_SHOWN        ""
+ 
+ /* whether this process is the window server, the client the CoreAnimation-only parts of this plug-in were made for */
+ static bool
+@@ -3037,12 +3038,13 @@ hm_shown(const char *name)
+ 	if (name == NULL) {
+ 		return false;
+ 	}
+-	if (strcmp(name, "backboardd") == 0) {
+-		return true;
+-	}
+ 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+ 		args[0] = 0;
+ 	}
++	/* (veux) the window server only with boot-arg metal_ws=1: a device it cannot use ends backboardd, and the screen */
++	if (strcmp(name, "backboardd") == 0) {
++		return strstr(args, "metal_ws=1") != NULL;
++	}
+ 	if (strstr(args, "metal_all=1") != NULL) {
+ 		return true;
+ 	}
 diff --git a/graphics/arcturus/src/command.cpp b/graphics/arcturus/src/command.cpp
 index 316d8d1f..242205d4 100644
 --- a/graphics/arcturus/src/command.cpp
