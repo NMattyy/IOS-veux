@@ -1,7 +1,7 @@
 #!/bin/bash
 # Apply the veux tweaks again to a root image build-ios-root.sh made, without making it again (a few minutes instead of
 # twenty), then fsck and the sparse image for `fastboot flash userdata`. The tweaks are idempotent; the same
-# environment as build-ios-root.sh: AUDIO (default 1), TORCH, GPUTEST, ARCTURUS, VEUXSH, SYSTEM_APPS, SDK.
+# environment as build-ios-root.sh: AUDIO (default 1), TORCH, GPUTEST, ARCTURUS, VEUXSH, BLUETOOL (default 1), SYSTEM_APPS, SDK.
 #
 #   veux-root-update.sh REPO_DIR ROOT.img
 #
@@ -26,6 +26,7 @@ if [[ ${TORCH:-0} == 1 ]]; then "$R/userland/veuxtorch/build.sh" >/dev/null; arg
 if [[ ${GPUTEST:-0} == 1 ]]; then "$R/userland/veuxgputest/build.sh" >/dev/null; args+=(--gputest "$R/userland/veuxgputest/out/veuxgputest"); fi
 if [[ ${ARCTURUS:-0} == 1 ]]; then "$R/userland/veuxarcturus/build.sh" >/dev/null; args+=(--arcturus "$R/userland/veuxarcturus/out/veux-arcturus-cp"); fi
 if [[ ${VEUXSH:-0} == 1 ]]; then "$R/userland/veuxsh/build.sh" >/dev/null; args+=(--veuxsh "$R/userland/veuxsh/out/veuxsh"); fi
+if [[ ${BLUETOOL:-1} == 1 ]]; then "$R/userland/veuxbluetool/build.sh" >/dev/null; args+=(--bluetool "$R/userland/veuxbluetool/out/veuxbluetool"); fi
 if [[ ${AUDIO:-1} == 1 ]]; then "$R/userland/veuxaudio/build.sh" >/dev/null; args+=(--audio "$R/userland/veuxaudio/out/VeuxAudio.driver"); fi
 [[ ${SYSTEM_APPS:-0} == 1 ]] && args+=(--system-apps)
 echo "== 1/3 tweaks"

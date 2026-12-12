@@ -2,7 +2,8 @@
 """Apply the VEUX bring-up changes to an iOS root made by tools/mkiosroot.sh.
 
   sudo veux-root-tweaks.py [--system-apps] [--torch LIBVEUXTORCH] [--gputest VEUXGPUTEST]
-                          [--arcturus VEUX_ARCTURUS_CP] [--veuxsh VEUXSH] [--audio VEUXAUDIO_DRIVER] MOUNTED_ROOT
+                          [--arcturus VEUX_ARCTURUS_CP] [--veuxsh VEUXSH] [--audio VEUXAUDIO_DRIVER]
+                          [--bluetool VEUXBLUETOOL] MOUNTED_ROOT
 
 MOUNTED_ROOT is the HFS+ image mounted read-write (Linux: run
 `fsck.hfsplus -fy` on the image, then `mount -t hfsplus -o loop,force`).
@@ -49,6 +50,9 @@ screen (image versions v8-v14 in abujcec/ios-port-veux NOTES.md):
                   gputest, output on /dev/null (boot-arg veuxnull keeps it)
   veuxsh          only with --veuxsh FILE: the USB command server (userland/veuxsh) in /usr/local/bin,
                   a root daemon kept alive; it listens on 192.168.7.2:5142 only with boot-arg veuxsh=1
+  bluetool        only with --bluetool FILE: veuxbluetool (userland/veuxbluetool) as /usr/sbin/BlueTool,
+                  Apple's kept as /usr/sbin/BlueTool.apple: bluetoothd's boot/init scripts answered as
+                  done (Apple's are for Broadcom chips; the kernel has already started the WCN3990)
   activation      mobileactivationd data ark seeded; the actual Activated state
                   comes from its Hactivation branch, selected by the /chosen
                   security-status properties in tools/mkadt.py
@@ -253,6 +257,18 @@ def staged_apps(root):
     print(f'staged system apps moved to /Applications: {moved}')
 
 
+def bluetool(root, binary):
+    """veuxbluetool in place of /usr/sbin/BlueTool (launchd's com.apple.BlueTool job runs that path)."""
+    dst = os.path.join(root, 'usr/sbin/BlueTool')
+    keep = dst + '.apple'
+    if not os.path.exists(keep):
+        os.rename(dst, keep)
+    shutil.copyfile(binary, dst)
+    os.chown(dst, 0, 0)
+    os.chmod(dst, 0o755)
+    print('BlueTool replaced by veuxbluetool (Apple\'s kept as BlueTool.apple)')
+
+
 def main():
     args = sys.argv[1:]
     system_apps = '--system-apps' in args
@@ -277,6 +293,11 @@ def main():
         i = args.index('--veuxsh')
         veuxsh_bin = args[i + 1]
         del args[i:i + 2]
+    bluetool_bin = None
+    if '--bluetool' in args:
+        i = args.index('--bluetool')
+        bluetool_bin = args[i + 1]
+        del args[i:i + 2]
     gputest_bin = None
     if '--gputest' in args:
         i = args.index('--gputest')
@@ -299,6 +320,8 @@ def main():
         gputest(root, arcturus_bin, 'veux-arcturus-cp', 'com.veux.arcturus-cp')
     if veuxsh_bin:
         veuxsh(root, veuxsh_bin)
+    if bluetool_bin:
+        bluetool(root, bluetool_bin)
     merge_pref(root, 'com.apple.migration', {
         'LastSystemVersion': BUILD,
         'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD}})

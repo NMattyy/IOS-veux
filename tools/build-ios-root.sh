@@ -67,6 +67,12 @@ if [[ ${VEUXSH:-0} == 1 ]]; then
   "$(dirname "$T")/userland/veuxsh/build.sh" >/dev/null
   torch_arg+=(--veuxsh "$(dirname "$T")/userland/veuxsh/out/veuxsh")
 fi
+# BLUETOOL=1 (default): veuxbluetool (userland/veuxbluetool) as /usr/sbin/BlueTool, so that bluetoothd's
+# Broadcom scripts are answered as done and it opens the WCN3990 the kernel started. BLUETOOL=0 to leave Apple's.
+if [[ ${BLUETOOL:-1} == 1 ]]; then
+  "$(dirname "$T")/userland/veuxbluetool/build.sh" >/dev/null
+  torch_arg+=(--bluetool "$(dirname "$T")/userland/veuxbluetool/out/veuxbluetool")
+fi
 # AUDIO=1: VeuxAudio.driver (userland/veuxaudio), the HAL plug-in with the iPhone X's "Actuator": iOS's
 # vibrations and feedbacks on the motor (kernel with veuxvib=1). Leaves VirtualAudio on. Seen working on
 # the phone 11/12/2026, so on by default; needs SDK= (see userland/veuxaudio/build.sh). AUDIO=0 to leave out.

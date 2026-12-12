@@ -4,6 +4,15 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 12/12/2026 (k69): bluetoothd opens the controller: state On
+
+- BlueTool (launchd's com.apple.BlueTool, asked by bluetoothd over XPC to run its "boot"/"init" scripts) exited 1
+  every time: Apple's scripts are for Broadcom/Apple chips. bluetoothd then never opened the transport.
+- userland/veuxbluetool stands in for it (installed as /usr/sbin/BlueTool through veuxsh; the root build now does it,
+  BLUETOOL=1): every script answered "result 0". After restarting bluetoothd: it connects
+  com.apple.uart.sk.bluetooth, logs "Update Dynamic Store with state On value 1", and the kernel counts 90 packets to
+  the controller and 97, then 128 (rising ~5 a second) from it. The screen (Settings, Control Center) not yet seen.
+
 ## 12/12/2026 (k69): GMEM works: 248 probe checks pass, no hang
 
 - The first hang (framebuffer fetch in GMEM) was the fetch's texture descriptor pointing at GMEM address 0, which
