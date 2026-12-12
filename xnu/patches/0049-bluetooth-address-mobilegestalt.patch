@@ -1,0 +1,39 @@
+diff --git a/iokit/Kernel/arm/VeuxBluetooth.cpp b/iokit/Kernel/arm/VeuxBluetooth.cpp
+--- a/iokit/Kernel/arm/VeuxBluetooth.cpp
++++ b/iokit/Kernel/arm/VeuxBluetooth.cpp
+@@ -12,6 +12,7 @@
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOService.h>
++#include <IOKit/IODeviceTreeSupport.h>
+ #include <libkern/c++/OSData.h>
+ #include <sys/errno.h>
+ 
+@@ -50,6 +51,27 @@ board_bt_publish(void)
+ 	}
+ 	made->setName("bluetooth");
+ 	made->setProperty("local-mac-address", address, sizeof(address));
++	/*
++	 * MobileGestalt's "bluetooth" capability is a Bluetooth address it can read: IODeviceTree:/chosen
++	 * mac-address-bluetooth0 first (iBoot puts it there on an iPhone), then a "bluetooth" node's
++	 * local-mac-address, then syscfg BMac. Without one it is false, and BluetoothManager (Settings' toggle) and
++	 * CoreBluetooth never ask bluetoothd. The controller's own address, put in the device tree here at boot
++	 * (never in a file: it is the phone's).
++	 */
++	{
++		IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
++		if (chosen != NULL) {
++			chosen->setProperty("mac-address-bluetooth0", address, sizeof(address));
++			chosen->release();
++		}
++		IORegistryEntry *node = IORegistryEntry::fromPath("/arm-io/uart1/bluetooth", gIODTPlane);
++		if (node != NULL) {
++			node->setProperty("local-mac-address", address, sizeof(address));
++			node->release();
++		}
++		IOLog("VEUX BT: address in /chosen mac-address-bluetooth0%s (MobileGestalt's bluetooth)\n",
++		    node != NULL ? " and arm-io/uart1/bluetooth" : "");
++	}
+ 	made->setProperty("transport-encoding", &encoding, sizeof(encoding));
+ 	made->setProperty("transport-speed", &speed, sizeof(speed));
+ 	/*
