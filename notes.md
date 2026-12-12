@@ -4,6 +4,20 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 12/12/2026 (k79): Metal on the Adreno 619: a GPU blit through MTLCreateSystemDefaultDevice
+
+- Kernel 0057 publishes IOAcceleratorES under HakiosGPU; with boot-arg veuxmetal=1 it names Arcturus's plug-in.
+  Metal (iOS 16.7) then opens /System/Library/Extensions/ArcturusEngine.bundle in every process that asks for a
+  device (seen in SpringBoard's log), and the plug-in gives a device only to the processes metal_procs= names.
+  The root is HFS, mounted read-write: the bundle was put there with `veuxsh put`, without flashing.
+- veuxmtl, as `veuxm` (metal_procs=veuxm): device "Adreno 642L (Arcturus Engine 2.0, chip 0x6010900)" (the name is
+  now the 619's), a 64 KiB shared buffer, a command queue, a blit fill of 0xAB: command buffer status 4
+  (completed), 65536 of 65536 bytes right. SpringBoard, not named, got no device and went on as before.
+- No shaders yet: the plug-in is built without Mesa ("every pipeline will be refused"). Next: Mesa's ir3 cross-built
+  for iOS arm64 (Arcturus's tools/mk-mesa.sh), then a compute and a draw through Metal, then backboardd (metal_ws=1).
+- Boot-args are cut at about 620 characters: with all of bootargs.sh, `metal_procs=veuxmtl` arrived as `veuxm`. For
+  Metal runs, the Bluetooth trace boot-args (bt_trace, veuxsample, veuxiolog, veuxexitbt) were left out.
+
 ## 12/12/2026 (k74–k77): GPU probe clean; the modem uses rmtfs; Bluetooth pairs
 
 - GPU probe on k77: no failures. ycbcr 4096 of 4096: the surface request gave a planar surface's own bytes per row
