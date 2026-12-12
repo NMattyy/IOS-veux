@@ -20,7 +20,9 @@ phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/
   credential). Run such tests as mobile.
 - Modem: allocating the rmtfs buffer in the GLINK poll stopped that thread for good (k75). Made before the modem
   starts (0052), the modem opens /boot/modem_fs1 and modem_fs2 (blank, RAM only) and takes the buffer, then sends
-  request 0x7 and stops, refused (k76) or unanswered (k77). 0056 answers success.
+  request 0x7 and stops, refused (k76), unanswered (k77) or answered success with no data (k78, 0056): it
+  asks for nothing more (no reads, no locator, no TFTP). Next: what 0x7 expects (a reply TLV?), from a modem firmware
+  disassembly or a log of Linux's rmtfs on an SM6375.
 
 ## 12/12/2026 (k73): why MobileGestalt said no Bluetooth; services for the modem
 
