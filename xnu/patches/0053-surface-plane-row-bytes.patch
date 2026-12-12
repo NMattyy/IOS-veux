@@ -1,0 +1,19 @@
+diff --git a/iokit/Kernel/arm/VeuxHakiosGPU.cpp b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+--- a/iokit/Kernel/arm/VeuxHakiosGPU.cpp
++++ b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+@@ -425,6 +425,15 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface *r)
+ 	r->size = size;
+ 	r->offset = surf->offset;
+ 	r->rowBytes = surf->bytesPerRow;
++	/*
++	 * A planar surface: its first plane's rows and start, which the GPU reads as the texture (the second is the
++	 * caller's, from IOSurface's plane calls). The surface's own bytes per row is its width times the default
++	 * element size there (k76: a 64x64 '420f' said 256, and the TP read its 64-byte luma rows 256 apart).
++	 */
++	if (surf->planeCount > 1 && surf->planes[0].bytesPerRow != 0) {
++		r->rowBytes = surf->planes[0].bytesPerRow;
++		r->offset = surf->offset + surf->planes[0].offset;
++	}
+ 	r->width = surf->width;
+ 	r->height = surf->height;
+ 	r->pixelFormat = surf->pixelFormat;

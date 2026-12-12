@@ -200,7 +200,7 @@ index b750eab2..17c70d4a 100644
        default:
           return fail(r, "unsupported module record %u", e.id);
 diff --git a/graphics/arcturus/tools/probe.cpp b/graphics/arcturus/tools/probe.cpp
-index c83fb56c..798fd0cd 100644
+index c83fb56c..020c3eed 100644
 --- a/graphics/arcturus/tools/probe.cpp
 +++ b/graphics/arcturus/tools/probe.cpp
 @@ -3098,7 +3098,12 @@ int main(int argc, char** argv) {
@@ -260,7 +260,7 @@ index c83fb56c..798fd0cd 100644
                                     "GMEM: framebuffer fetch 4 times over a 1125x2436 BGRA8 pattern in " + std::to_string(fg) + " tiles: " + std::to_string(foff) +
                                         " pixels differ from sysmem; " + std::to_string(changed) + " changed from the pattern");
                          }
-@@ -6485,13 +6495,28 @@ int main(int argc, char** argv) {
+@@ -6485,12 +6495,75 @@ int main(int argc, char** argv) {
                              cb->waitUntilCompleted();
                          }
                          std::vector<uint8_t> bo = textureBo(*t);
@@ -284,9 +284,56 @@ index c83fb56c..798fd0cd 100644
 +                            }
 +                            rowsRight += nr == W;
 +                            rowMap += nr == W ? '#' : nr == 0 ? '.' : '+';
-                         }
++                        }
++                        for (uint32_t j : {0u, 1u, 2u, 33u}) {
++                            std::string ys;
++                            for (uint32_t i = 0; i < W; i++) {
++                                char hx[4];
++                                snprintf(hx, sizeof(hx), "%02x", bo[j * t->bytesPerRow() + uint64_t(i) * 4]);
++                                ys += hx;
++                                ys += (i % 16 == 15) ? " | " : " ";
++                            }
++                            fprintf(stderr, "ycbcr row %u Y: %s\n", j, ys.c_str());
++                        }
 +                        fprintf(stderr, "ycbcr detail: first wrong pixel %u (x %u y %u) reads %08x; rows all right %u; rows %s\n",
 +                                badAt, badAt == ~0u ? 0 : badAt % W, badAt == ~0u ? 0 : badAt / W, badPx, rowsRight, rowMap.c_str());
++                        // where each pixel's luma comes from: the luma plane filled with its column (run 0) or its row (run 1),
++                        // the chroma plane with 0xc0 | its byte index / 2 (run 0) or 0x80 | its row (run 1)
++                        if (right != W * H) {
++                            const a6xx::TexConst dd = yt->sampledDescriptor();
++                            std::string ds;
++                            for (int k = 0; k < 12; k++) {
++                                char hx[12];
++                                snprintf(hx, sizeof(hx), "%08x ", dd.dword[k]);
++                                ds += hx;
++                            }
++                            fprintf(stderr, "ycbcr descriptor: %s\n", ds.c_str());
++                            for (int run = 0; run < 2; run++) {
++                                IOSurfaceLock(yuv, 0, nullptr);
++                                for (uint32_t j = 0; j < H; j++)
++                                    for (uint32_t i = 0; i < W; i++) y0[j * IOSurfaceGetBytesPerRowOfPlane(yuv, 0) + i] = uint8_t(run == 0 ? i : j);
++                                for (uint32_t j = 0; j < H / 2; j++)
++                                    for (uint32_t i = 0; i < W; i++)
++                                        c0[j * IOSurfaceGetBytesPerRowOfPlane(yuv, 1) + i] = uint8_t(run == 0 ? (0xc0 | (i / 2)) : (0x80 | j));
++                                IOSurfaceUnlock(yuv, 0, nullptr);
++                                fillBo(*t, canary);
++                                auto cb2 = queue->commandBuffer();
++                                if (cb2->draw(texProg, rp, drawOf(0, 6), Bindings{}, fsb)) {
++                                    cb2->commit();
++                                    cb2->waitUntilCompleted();
++                                }
++                                std::vector<uint8_t> b2 = textureBo(*t);
++                                for (uint32_t j : {0u, 1u, 5u, 33u}) {
++                                    std::string ys;
++                                    for (uint32_t i = 0; i < W; i++) {
++                                        char hx[4];
++                                        snprintf(hx, sizeof(hx), "%02x", b2[j * t->bytesPerRow() + uint64_t(i) * 4]);
++                                        ys += hx;
++                                        ys += (i % 16 == 15) ? " | " : " ";
++                                    }
++                                    fprintf(stderr, "ycbcr map %s row %u: %s\n", run == 0 ? "column" : "row", j, ys.c_str());
++                                }
++                            }
+                         }
                          report(ok && completed(*cb) && right == W * H, "ycbcr, '420f' sampled as one texture: " + std::to_string(right) +
                                                                             " of 4096 pixels 20 60 a0 ff (Y, Cb, Cr); pixel 0 reads " + hex8(first) +
-                                                                            (ok ? status(*cb, gpu) : ": " + cb->error()));
