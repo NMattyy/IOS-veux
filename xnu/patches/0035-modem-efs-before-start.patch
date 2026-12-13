@@ -1,0 +1,46 @@
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+--- a/bsd/dev/veux_smem.c
++++ b/bsd/dev/veux_smem.c
+@@ -1024,7 +1024,7 @@ static struct {
+ 	uint8_t *file[RM_FILES];
+ 	uint32_t opens, reads, writes, sectors;
+ } rm;
+-#define RM_FILE_MAX	(4u << 20)
++#define RM_FILE_MAX	(8u << 20)	/* modemst1/2 are 8 MiB (k92) */
+ 
+ static void
+ rm_reply(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, uint16_t err, const void *extra, uint8_t extra_type,
+@@ -1050,7 +1050,9 @@ rm_reply(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, uint16_t err,
+  * gives them (the user's permission, 13/12/2026). k89, k91: with both blank the modem read one sector of each, asked
+  * nothing more, and the whole SoC went to crash dump. Read-only: the partitions are never written (the modem's
+  * writes stay in RAM until the phone restarts), and nothing of what is in them is logged, only how much was read.
+- * modem_fsg and modem_fsc stay blank. veuxefs=0: both blank, as before.
++ * modem_fsg and modem_fsc stay blank. veuxefs=0: both blank, as before. Read before the modem starts
++ * (veux_rmtfs_prepare): k92 read them at the modem's OPEN, the first one took long (the LUNs' tables searched, 4 MiB
++ * in 64 KiB pieces), the modem sent its OPEN again and then took the whole SoC to crash dump before the answer.
+  */
+ int veux_ufs_read_part(const char *part, uint64_t off, void *dst, uint32_t len);
+ static const char *
+@@ -1131,8 +1133,8 @@ rm_request(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
+ 		}
+ 		rm.opens++;
+ 		const char *from = id == ~0u ? "unknown, refused" : "blank, in RAM";
+-		if (id < 2 && rm.file[id] == NULL) {
+-			from = rm_load_efs(id);
++		if (id < 2) {
++			from = rm.file[id] != NULL ? (id == 0 ? "from modemst1, in RAM" : "from modemst2, in RAM") : "blank, in RAM";
+ 		}
+ 		printf("VEUX RMTFS: open \"%s\" from %u:%#x: %s\n", path, node, port, from);
+ 		rm_reply(node, port, txn, msg, id == ~0u ? 0x2e : 0, &id, 0x10, 4);
+@@ -1243,6 +1245,11 @@ void veux_rmtfs_prepare(void);
+ void
+ veux_rmtfs_prepare(void)
+ {
++	for (uint32_t i = 0; i < 2; i++) {
++		if (rm.file[i] == NULL) {
++			(void)rm_load_efs(i);
++		}
++	}
+ 	printf("VEUX RMTFS: allocating the %u-byte shared buffer\n", RM_BUF_SIZE);
+ 	rm.buf = veux_gpu_alloc(RM_BUF_SIZE, &rm.pa);
+ 	if (rm.buf == NULL) {
