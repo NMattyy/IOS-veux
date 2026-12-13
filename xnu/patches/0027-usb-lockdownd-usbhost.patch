@@ -1,0 +1,88 @@
+diff --git a/bsd/dev/veux_usb.c b/bsd/dev/veux_usb.c
+--- a/bsd/dev/veux_usb.c
++++ b/bsd/dev/veux_usb.c
+@@ -475,6 +475,10 @@ ud_configure(void)
+ 	ud.configured = true;
+ 	ud_rx_arm();
+ 	printf("VEUX USB: ECM endpoints configured\n");
++	{
++		extern void veux_usb_host_state(int connected);    /* (step 27) VeuxIPAppender.cpp: lockdownd's launch event */
++		veux_usb_host_state(1);
++	}
+ }
+ 
+ /*
+@@ -511,6 +515,10 @@ ud_unconfigure(const char *why)
+ 	lck_mtx_unlock(ud.lock);
+ 	ud.data_alt = 0;
+ 	ud_link_event(false);
++	{
++		extern void veux_usb_host_state(int connected);
++		veux_usb_host_state(0);
++	}
+ 	printf("VEUX USB: %s: data endpoints off, %u queued frames dropped; set up again at the next SET_CONFIGURATION\n",
+ 	    why, dropped);
+ }
+diff --git a/iokit/Kernel/arm/VeuxIPAppender.cpp b/iokit/Kernel/arm/VeuxIPAppender.cpp
+--- a/iokit/Kernel/arm/VeuxIPAppender.cpp
++++ b/iokit/Kernel/arm/VeuxIPAppender.cpp
+@@ -209,6 +209,59 @@ VeuxBasebandStart(void)
+ 	bb->release();
+ }
+ 
++/*
++ * (veux, step 27) A computer on the USB cable, as iOS's launchd looks for it: lockdownd (the service a computer pairs
++ * with, port 62078) has a launch event on IOResources with AppleUSBCableType "USBHost" (its plist,
++ * com.apple.lockdown.USBHost). The USB driver calls this when the computer configures the gadget (1) and when the link
++ * goes (0); the property is set from a thread call, not the USB thread. veuxlockdown=0: never set.
++ */
++#include <kern/thread_call.h>
++
++extern "C" void veux_usb_host_state(int connected);
++static thread_call_t gUSBHostCall;
++static volatile int gUSBHostWanted = -1, gUSBHostNow = -1;
++
++static void
++veux_usb_host_apply(thread_call_param_t, thread_call_param_t)
++{
++	int want = gUSBHostWanted;
++	IOService * resources = IOService::getResourceService();
++	if (resources == NULL || want == gUSBHostNow) {
++		return;
++	}
++	gUSBHostNow = want;
++	if (want) {
++		OSString * host = OSString::withCStringNoCopy("USBHost");
++		IOService::publishResource("AppleUSBCableType", host);
++		OSSafeReleaseNULL(host);
++	} else {
++		resources->removeProperty("AppleUSBCableType");
++	}
++	IOLog("VEUX USB: AppleUSBCableType %s on IOResources (lockdownd's USB launch event)\n", want ? "USBHost" : "removed");
++}
++
++void
++veux_usb_host_state(int connected)
++{
++	static int on = -1;
++	if (on < 0) {
++		int v = 1;
++		(void)PE_parse_boot_argn("veuxlockdown", &v, sizeof(v));
++		on = v ? 1 : 0;
++	}
++	if (!on) {
++		return;
++	}
++	if (gUSBHostCall == NULL) {
++		gUSBHostCall = thread_call_allocate(veux_usb_host_apply, NULL);
++		if (gUSBHostCall == NULL) {
++			return;
++		}
++	}
++	gUSBHostWanted = connected ? 1 : 0;
++	(void)thread_call_enter(gUSBHostCall);
++}
++
+ void
+ VeuxIPAppenderStart(void)
+ {
