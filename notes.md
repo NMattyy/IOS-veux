@@ -4,6 +4,30 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 13/12/2026 (k93-k95): the artifacts gone, backboardd's crash found, where boot time goes
+
+- xnu 0036 named the image of the first backboardd's crash (every boot with Metal since k87): ArcturusEngine itself
+  (UUID 4C4C442E-..., our build), at bootTick, the boot progress bar: it kept a pointer to the first Metal device's
+  Transport, CoreAnimation closed that device, and the next shader compile called into freed memory. a619.patch now
+  clears it when the device is closed. k94 with the new bundle: no backboardd crash, no second SpringBoard restart.
+- Frame timing (`metal_fps=1`, k93): the GPU drew a frame in about 8 ms and was busy 25% of the time; the gaps were
+  in the display. Its CPU copy to the panel (16 ms) ran inside the vsync timer every second tick, and SwapWait (0032)
+  held CoreAnimation until the copy: about 10 frames a second. 0038 moved the copy to its own thread, at each swap:
+  k94, the user saw more artifacts. A swap comes when CoreAnimation has handed the frame to the GPU, not when it is
+  drawn, and the copy now came first. 0039 waits for every GPU submission made so far before the copy: k95, it
+  waited 589 times of 614 in the first minute (15.6 ms on average) and the user saw the artifacts gone. 10.2 frames
+  a second; 0041 shares the copy (15 ms on one core) among four threads (not yet seen).
+- Boot time, timed from the PC on k95: the bootloader takes about 1 s (the first SpringBoard at 7.6 s of kernel
+  time). The Bluetooth bring-up waited 3 s after each of its 6 steps (a debugging aid), so the address, and the
+  SpringBoard restart it brings, came at 28 s, and SpringBoard started over. 0040 drops the waits (`veuxbtstep=1`
+  keeps them). Arcturus's shader cache is kept across boots in /var/tmp (148 stages found at start): not the cause.
+- Modem: k93 (0035) read modemst1 and modemst2 (8 MiB each) into RAM before the start; the modem was authenticated
+  and started, then the phone went to crash dump. No line after the start reached the PC or the disk log (written
+  every second), so where it stopped is not known; with blank EFS (k91) everything up to the crash took 9 ms.
+  Next: the modem without Metal and with `veuxmsslow=1`.
+- Settings crashed once on k95 (a call through a null pointer in the shared cache); not looked into yet.
+- Root build: `ARCTURUS=1` (default) installs ArcturusEngine.bundle; not yet tried on a whole root build.
+
 ## 13/12/2026 (k92): iOS usable on the GPU; the modem's EFS
 
 - k92 (xnu 0031-0034) with `veuxmetal=1 metal_ws=1`, no modem: the user's video shows the lock screen, unlock by

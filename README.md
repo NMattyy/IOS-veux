@@ -15,14 +15,14 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 ## What works
 | What | State |
 | --- | --- |
-| Boot to the lock screen and the Home Screen | Works; the first boot of a new root takes ~15 min |
+| Boot to the lock screen and the Home Screen | Works; the first boot of a new root takes ~15-25 min, later boots about a minute (k95, 13/12/2026: SpringBoard starts 7.6 s after the kernel, the bootloader takes about 1 s) |
 | CPU | All 8 cores at full speed with `cpus=8` (2.2 GHz A78, 1.8 GHz A55), with a temperature limit |
-| GPU (Adreno 619) | In progress: the GPU runs compute, textures and draws (Arcturus's hardware probe, no failures), and iOS's Metal finds it (`veuxmetal=1`) and runs a blit through it; the interface is still drawn by the CPU (CoreAnimation on Metal draws no frame yet) |
-| Wi-Fi, Modem | Not working (In progress): the modem boots (`veuxmodem=1`) and opens its storage service (rmtfs), then stops; no Wi-Fi yet |
-| Display | Works; Auto-brightness doesn't |
+| GPU (Adreno 619), Metal | In progress: with `veuxmetal=1 metal_ws=1` iOS's interface is drawn by the GPU through Metal (HakiOS's Arcturus engine, `ARCTURUS=1` in the root build): lock screen, Control Center, Home Screen and Settings, no artifacts since xnu 0039 (k95, seen by the user). About 10 frames a second for now: the frame is copied to the panel by the CPU. Apps other than the window server still draw in software. Without the boot-args the CPU draws everything, as before |
+| Wi-Fi, Modem | Not working (In progress): Wi-Fi runs inside the modem. The modem boots (`veuxmodem=1`), talks to the kernel (SMP2P, GLINK, QRTR), answers Xiaomi's SIM request and reads its EFS (the phone's own modemst1/2, read-only, in RAM), then takes the whole phone to Qualcomm's crash dump mode (hold Power + Volume down for fastboot). Leave it off |
+| Display | Works, brightness too; Auto-brightness doesn't |
 | Touch (Goodix GT9896) | Works |
 | Buttons (Power, Volume up, Volume down) | Work |
-| Bluetooth (Qualcomm WCN39xx) | Works: pairs with a phone and with headphones, which play audio (on by default, `veuxbt=0` turns it off); the Control Center toggle needs xnu 0058/0059 (address published at boot) |
+| Bluetooth (Qualcomm WCN39xx) | Works: pairs with a phone and with headphones, which play audio (on by default, `veuxbt=0` turns it off). When the controller is up the kernel restarts SpringBoard once, so that the Control Center toggle works (a short restart during boot is normal) |
 | Battery level, Charging | Battery level and charger state work; normal charging works, fast charging doesn't |
 | Camera | Not working |
 | Sound, Mic | In progress: Bluetooth headphones play; the phone's own speaker and mic are not done |
@@ -31,7 +31,7 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 | Temperatures | Work |
 | Date and time | Work |
 | Torch | Works: press Volume up + Volume down together to turn it on or off (iOS has no torch button here) |
-| Power off | Work |
+| Power off | Works from Settings (General, Shut Down); holding Volume up + Power does not open the power-off menu yet |
 
 ## What is in this repository
 
@@ -139,7 +139,8 @@ python3 tools/mkadt.py shim/out/veux.adt --highmem
 # kernel + device tree + boot-args -> shim boot image
 python3 tools/mkpayload.py ci/veux-kernel/kernel.development.veux.unstripped shim/out/veux.adt shim/out/payload.bin \
     --logo ~/veux/ipsw/applelogo@3x~iphone.im4p \
-    --cmdline 'debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 veuxfb_hz=30'
+    --gpufw ~/veux/gpu-fw/a630_sqe.fw --zapfw ~/veux/gpu-fw/a615_zap.mdt \
+    --cmdline 'debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 veuxfb_hz=30 veuxmetal=1 metal_ws=1'
 (cd shim && ./build.sh ../shim/out/payload.bin)      # -> shim/out/shim-boot.img (~22 MB)
 python3 tools/unpack_bootv2.py shim/out/shim-boot.img shim/out/check && cmp shim/out/check/ramdisk shim/out/payload.bin
 ```
@@ -148,6 +149,18 @@ What works is on by default: the writable disk and root, full CPU speed, the tou
 Bluetooth, and the GPU and ADSP when their firmware is given (`--gpufw`, `--zapfw`, `--adspfw`). A kernel older than
 xnu 0021 also needs `ufsrw=1 rootrw=1 veuxfb_noconsole=1 veuxtouchrawx=8640 veuxtouchrawy=19200 veuxcpufreq=1` in
 the line above. All the boot-args are in [docs/boot-args.md](docs/boot-args.md).
+
+The GPU firmware (`--gpufw`, `--zapfw`: `a630_sqe.fw`, and `a615_zap.mdt` with its `.bNN` files) is your phone's own,
+from its vendor partition ([docs/shim.md](docs/shim.md)), never from this repository. The boot-args you are most likely to change:
+
+| Boot-arg | What it does |
+| --- | --- |
+| `veuxmetal=1 metal_ws=1` | the interface drawn by the GPU through Metal (needs the GPU firmware and ArcturusEngine in the root, step 5); leave both out to draw with the CPU |
+| `veuxfb_hz=N` | at most N frames a second copied to the panel (30 above; 60 for more, at more CPU) |
+| `veuxrtcoffset=N` | your phone's clock offset, so iOS starts with the right date ([Date and time](#date-and-time)) |
+| `veuxsh=1` | the USB command server for `tools/veuxsh.py` (needs a root built with `VEUXSH=1`) |
+| `veuxdebug=1` | a detailed log (see step 7) |
+| `veuxmodem=1` | starts the modem: for development only, it currently crashes the phone |
 
 ### 5. The iOS root
 
@@ -210,8 +223,8 @@ Kernel text scrolls, then the Apple logo appears.
 
 - **The first boot of a new root stays on the Apple logo for about 20–25 minutes** while iOS builds its app database.
   Leave the phone alone.
-- Later boots reach the lock screen in a few minutes.
-- Touch starts about 45 s into the boot.
+- Later boots reach the lock screen in about a minute.
+- Touch starts 3 s into iOS's boot (45 s with a kernel before xnu 0023).
 - To get back to fastboot at any time, hold Power + Volume down.
 
 ### 7. Reading the kernel log
@@ -250,6 +263,8 @@ until the clock chip loses power (a fully drained battery).
 | Symptom | Fix |
 | --- | --- |
 | `fastboot boot` answers "unknown command" | normal on veux: flash to `boot_b` instead |
+| The phone goes black and shows up on the PC as Qualcomm `05c6:900e` | crash dump mode (with `veuxmodem=1`, the modem): hold Power + Volume down until fastboot |
+| With Metal the screen stops responding after some minutes | rebuild the root with the latest ArcturusEngine (`ARCTURUS=1`) and use a kernel with xnu 0033; or leave out `veuxmetal=1 metal_ws=1` |
 | Fastboot hangs after flashing `userdata` | Power + Volume down, then continue |
 | Apple logo forever, on later boots too | the root has empty files: rebuild it with the new apfs-fuse (step 1) |
 | Touch lands in the wrong place | a kernel before xnu 0021 needs the boot-args `veuxtouchrawx=8640 veuxtouchrawy=19200` |
