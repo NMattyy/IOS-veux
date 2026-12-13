@@ -6,10 +6,12 @@ made (guide step 4). Changing them needs a new boot image only, not a new kernel
 ## The standard line
 
 ```
-debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin ufsrw=1 rootrw=1 launchd_unsecure_cache=1 wdt=-1 veuxfb_noconsole=1 veuxfb_hz=30 veuxtouchrawx=8640 veuxtouchrawy=19200 veuxcpufreq=1 veuxrtcoffset=N
+debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 veuxfb_hz=30 veuxrtcoffset=N
 ```
 
-`veuxrtcoffset` is different on every phone: see "Date and time" in the main README.
+`veuxrtcoffset` is different on every phone: see "Date and time" in the main README. A kernel older than xnu 0021
+also needs `ufsrw=1 rootrw=1 veuxfb_noconsole=1 veuxtouchrawx=8640 veuxtouchrawy=19200 veuxcpufreq=1`: since 0021
+they are the defaults.
 
 ## Apple's boot-args in the standard line
 
