@@ -1,0 +1,80 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -1713,7 +1713,7 @@ veux_gpu_init(void)
+ 		return;
+ 	}
+ 	{
+-		int gov = 1;
++		int gov = 0;    /* (step 37) off by default: on k129 every PLL change failed ("latch NOT acked") */
+ 		thread_t gt;
+ 		(void)PE_parse_boot_argn("veuxgpugov", &gov, sizeof(gov));
+ 		if (gov && on >= 4 && kernel_thread_start(gg_thread, NULL, &gt) == KERN_SUCCESS) {
+diff --git a/bsd/dev/veux_scm.c b/bsd/dev/veux_scm.c
+--- a/bsd/dev/veux_scm.c
++++ b/bsd/dev/veux_scm.c
+@@ -283,11 +283,44 @@ void veux_adsp_start(void);
+ void veux_smem_dump(const char *when);
+ void veux_smp2p_adsp(void);
+ 
++static volatile bool veux_adsp_finished;
++extern bool veux_gpu_ready(void);
++static void adsp_body(void);
++
++/*
++ * (step 37) Not a fixed 120 s any more: after the GPU's own bring-up (veux_gpu_ready: its first command buffer went
++ * through; on the phone, 10/12/2026, at 30 s the load ran next to that bring-up and the kernel panicked before
++ * TrustZone's first answer), at least 15 s after boot, at most 120 s. The modem then follows the ADSP at once instead
++ * of at 180 s, so Wi-Fi comes up about a minute after boot instead of three. veuxdspwait=1: the old 120 s / 180 s.
++ */
++static int
++dsp_old_timing(void)
++{
++	int v = 0;
++	(void)PE_parse_boot_argn("veuxdspwait", &v, sizeof(v));
++	return v;
++}
++
+ static void
+ adsp_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	IOSleep(120000);	/* after the GPU's own bring-up (on the phone, 10/12/2026, at 30 s the load
+-				 * ran next to it and the kernel panicked before TrustZone's first answer) */
++	if (dsp_old_timing()) {
++		IOSleep(120000);
++	} else {
++		IOSleep(15000);
++		for (unsigned t = 15; t < 120 && !veux_gpu_ready(); t++) {
++			IOSleep(1000);
++		}
++		IOSleep(3000);
++	}
++	printf("VEUX PAS: ADSP start now\n");
++	adsp_body();
++	veux_adsp_finished = true;
++}
++
++static void
++adsp_body(void)
++{
+ 	DTEntry chosen;
+ 	void const *fw = NULL;
+ 	unsigned int fwsize = 0;
+@@ -534,7 +567,16 @@ bool veux_rmtfs_prepare(void);
+ static void
+ modem_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	IOSleep(180000);	/* after the ADSP (120 s) */
++	if (dsp_old_timing()) {
++		IOSleep(180000);	/* after the ADSP (120 s) */
++	} else {
++		IOSleep(20000);
++		for (unsigned t = 20; t < 180 && !veux_adsp_finished; t++) {
++			IOSleep(1000);
++		}
++		IOSleep(2000);
++	}
++	printf("VEUX PAS: modem start now (the ADSP %s)\n", veux_adsp_finished ? "done" : "not done after 180 s");
+ 	if (!veux_rmtfs_prepare()) {
+ 		/* (xnu 0043) without a shared buffer the modem can reach, it takes the whole SoC down: not started */
+ 		printf("VEUX PAS: modem NOT started: no rmtfs buffer below 4 GiB\n");
