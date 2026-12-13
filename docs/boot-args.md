@@ -95,6 +95,7 @@ The GPU is the Adreno 619; Metal on it is HakiOS's Arcturus engine (`userland/ve
 | `veuxfbwait=0` | 1 | the display's SwapWait answers at once instead of waiting until the frame is on the panel (xnu 0032; without the wait, Metal showed black frames and bands) |
 | `veuxbbpair=0` | 1 | do not restart SpringBoard when backboardd crashes (xnu 0031; without it, edge gestures stop working after a backboardd restart) |
 | `veuxgpumhz=N` | 532 | the GPU's clock in MHz (266-650; the GX rail stays at the bootloader's 800 mV) |
+| `veuxdspwait=1` | 0 | step 0037: the ADSP at a fixed 120 s and the modem at 180 s (default: on readiness, Wi-Fi about a minute after boot) |
 | `veuxgpugov=0` | 1 | 1 (step 0032): the GPU clock follows its load (266-900 MHz as the chip's speed bin allows, the GX rail voted to the RPM). 0: fixed at `veuxgpumhz` |
 | `veuxgpuboost=0` | 1 | never above 650 MHz (the rail not raised) |
 | `veuxpanelsleep=0` | 1 | step 0029: the panel stays on (black) with the display off |
@@ -103,7 +104,7 @@ The GPU is the Adreno 619; Metal on it is HakiOS's Arcturus engine (`userland/ve
 | `veuxlockdown=0` | 1 | step 0027: never publish AppleUSBCableType=USBHost (lockdownd's USB launch event) |
 | `veuxusbmux=1` | 0 | step 0031: show as an iPhone (05ac:12a8) with usbmux beside the USB network; `tools/usbmux-test.py` on the computer |
 | `veuxbb=0` | 1 | step 0024: no stand-in AppleBaseband for CommCenter |
-| `veuxdefaults=0` | 1 | step 0022: do not append the default boot-args (`veuxmetal=0` leaves out only the Metal ones) |
+| `veuxdefaults=0` | 1 | steps 0022/0042: do not append the default boot-args: veuxmetal=1 metal_ws=1 metal_procs=com.apple.WebKit.GPU veuxfbflip=1 veuxmodem=1 veuxwlan=2 rd=ufsroot0 ufsrw=1 rootrw=1 veuxfb_noconsole=1 veuxtouchrawx=8640 veuxtouchrawy=19200 veuxrtcoffset=1642597748 veuxgpu=4 veuxzap=1 ufslogsecs=1 veuxcharge=2 metal_all=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 (a boot-arg on the line wins; `veuxmetal=0` leaves out the Metal ones). With 0042 the line needs only `debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress` |
 | `veuxcharge=N` | 2 | step 0025: 2 = standard charging, 2 A from an adapter (500 mA from a computer); 3 = also Quick Charge 9 V |
 | `veuxgpucleanall=1` | 0 | clean every buffer the GPU used after every wait (the slow way before 0042) |
 | `veuxgpuseedskip=0` | 1 | clean surfaces at every submit even when the CPU has not written them |

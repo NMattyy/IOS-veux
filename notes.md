@@ -31,6 +31,13 @@ phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/
   lockdownd's USB launch event (0027), usbmux as an iPhone on the computer (0031, `veuxusbmux=1`, the user chose
   Apple's vendor ID), the GPU clock following the load up to the chip's speed bin (0032), the USB log keeping the boot's
   first lines (0033).
+- **k129 (user):** brightness after a wake, YouTube, wallpapers and Freeform still broken. Found: mediaserverd threw on
+  every video because the display's DisplayPipePlaneBaseAlignment was a number, not a dictionary (step 0038); the GPU
+  governor never moved (no latch ack: the PLL update is bypassed; step 0040 checks the measured clock); the panel
+  loses its Samsung settings in sleep (step 0041 resends the whole on-command); PosterBoard's 0x0 surface (step 0039).
+  Step 0037 starts the ADSP and modem on readiness (Wi-Fi sooner); 0042 makes every stable boot-arg a default.
+  k130 (0036-0041) flashed at the end of the session, not tested. Steps 0022-0042 are still separate patches: to be
+  merged into their components.
 - **Sensors:** later (the user). The ADSP answers every sensor lookup with 0 sensors; it needs its registry over FastRPC
   (`sscrpcd` on Android); the proximity sensor (SX933x) is behind the same.
 
