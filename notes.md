@@ -4,6 +4,18 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 13/12/2026 (k87): iOS's interface drawn by the GPU
+
+- k87 (0024: 'b3a8' surfaces made BGRA) with `veuxmetal=1 metal_ws=1`: backboardd draws through Metal on the Adreno
+  619, CoreAnimation's command buffers committed (256 in the first minutes), no GPU fault or stall. The screen shows
+  the interface (the user). Shown: 4.7 frames a second; the framebuffer's copy to the panel 15 ms a frame on average,
+  as in software. Sampled, backboardd's threads wait (the plug-in's completion poll, its idle worker, the haptics
+  group wait seen before).
+- The user: it does not feel slow, and taps work, but the system gestures from the screen's edges do not: no unlock
+  (swipe up), no Control Center (swipe down). In software they work. With Metal, backboardd builds the iPhone's own
+  display (IOMFB path) instead of software's short one; what differs for the edge gestures is not known yet. Nothing
+  about it in backboardd's or SpringBoard's output.
+
 ## 13/12/2026 (k86): why the modem stops: the single-SIM tag
 
 - k86 (0021-0023): everything started with the short boot-args (GPU, 2208 MHz, Bluetooth 4.5 s, USB, vibration);
