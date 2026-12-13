@@ -1,0 +1,143 @@
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+--- a/bsd/dev/veux_smem.c
++++ b/bsd/dev/veux_smem.c
+@@ -1751,6 +1751,118 @@ wl_host_cap(void)
+ 	wl_send();
+ }
+ 
++/*
++ * (step 27) servreg notifier (QMI service 0x42) client, as Linux's pdr_interface does for ath10k/icnss: register as
++ * a listener for msm/modem/root_pd and msm/modem/wlan_pd and log every state change. On k106 the modem took its EFS
++ * and configuration and then never asked for wlanmdsp.mbn nor queried our locator: the WLAN domain may only start
++ * once someone listens for it. Requests only; nothing is written anywhere.
++ */
++#define MS_SRN_PORT	0x4015u
++static struct {
++	uint32_t node, port;
++	uint16_t txn;
++	unsigned sent;
++} srn;
++static const char *const srn_paths[] = { "msm/modem/root_pd", "msm/modem/wlan_pd" };
++
++static const char *
++srn_state(uint32_t v)
++{
++	return v == 0x1fffffffu ? "UP" : v == 0x0fffffffu ? "DOWN" : v == 0x7fffffffu ? "UNINIT" : "?";
++}
++
++static void
++srn_request(uint16_t id, const char *path, int enable, int txn_ack)
++{
++	uint8_t q[128];
++	uint32_t n = 7;
++	uint16_t len;
++	q[0] = 0;
++	srn.txn++;
++	memcpy(q + 1, &srn.txn, 2);
++	memcpy(q + 3, &id, 2);
++	if (enable >= 0) {
++		uint8_t e = (uint8_t)enable;
++		qmi_tlv(q, &n, 0x01, &e, 1);
++		qmi_tlv(q, &n, 0x02, path, (uint16_t)strlen(path));
++	} else {
++		uint16_t t = (uint16_t)txn_ack;
++		qmi_tlv(q, &n, 0x01, path, (uint16_t)strlen(path));
++		qmi_tlv(q, &n, 0x02, &t, 2);
++	}
++	len = (uint16_t)(n - 7);
++	memcpy(q + 5, &len, 2);
++	ms_send(1, MS_SRN_PORT, srn.node, srn.port, q, n);
++}
++
++static void
++srn_found(uint32_t node, uint32_t port)
++{
++	int on = 0;
++	(void)PE_parse_boot_argn("veuxwlan", &on, sizeof(on));
++	if (!on || srn.port) {
++		return;
++	}
++	srn.node = node;
++	srn.port = port;
++	printf("VEUX SRN: servreg notifier at %u:%#x: listening for %s and %s\n", node, port, srn_paths[0], srn_paths[1]);
++	srn_request(0x20, srn_paths[0], 1, 0);
++}
++
++static void
++srn_rx(const uint8_t *p, uint32_t len)
++{
++	if (len < 7) {
++		return;
++	}
++	uint16_t id, mlen;
++	memcpy(&id, p + 3, 2);
++	memcpy(&mlen, p + 5, 2);
++	uint32_t off = 7, state = 0;
++	uint16_t res = 0xffff, err = 0, txn = 0;
++	char path[72] = "";
++	bool has_state = false;
++	while (off + 3 <= len && off + 3 <= 7u + mlen) {
++		uint8_t t = p[off];
++		uint16_t l;
++		memcpy(&l, p + off + 1, 2);
++		const uint8_t *v = p + off + 3;
++		if (off + 3 + l > len) {
++			break;
++		}
++		if (id == 0x20 && t == 0x02 && l >= 4) {
++			memcpy(&res, v, 2);
++			memcpy(&err, v + 2, 2);
++		} else if ((id == 0x20 && t == 0x10 && l >= 4) || (id == 0x22 && t == 0x01 && l >= 4)) {
++			memcpy(&state, v, 4);
++			has_state = true;
++		} else if (id == 0x22 && t == 0x02) {
++			uint16_t k = l < sizeof(path) - 1 ? l : sizeof(path) - 1;
++			memcpy(path, v, k);
++			path[k] = 0;
++		} else if (id == 0x22 && t == 0x03 && l >= 2) {
++			memcpy(&txn, v, 2);
++		}
++		off += 3u + l;
++	}
++	if (id == 0x20) {
++		const char *what = srn.sent < 2 ? srn_paths[srn.sent] : "?";
++		printf("VEUX SRN: listener for %s: result %u error %u, state %s (%#x)\n", what, res, err,
++		    has_state ? srn_state(state) : "not given", state);
++		srn.sent++;
++		if (srn.sent == 1) {
++			srn_request(0x20, srn_paths[1], 1, 0);
++		}
++	} else if (id == 0x22) {
++		printf("VEUX SRN: %s is now %s (%#x)\n", path, srn_state(state), state);
++		srn_request(0x23, path, -1, txn);	/* the ack the modem waits for before going on */
++	} else if (id == 0x23) {
++		/* ack's answer */
++	} else {
++		printf("VEUX SRN: message %#x (%u bytes)\n", id, len);
++	}
++}
++
+ static void
+ wl_found(uint32_t node, uint32_t port)
+ {
+@@ -1952,6 +2064,10 @@ wl_rx(const uint8_t *p, uint32_t len)
+ static bool
+ ms_rx(uint32_t node, uint32_t src_port, uint32_t dst_port, const uint8_t *p, uint32_t len)
+ {
++	if (dst_port == MS_SRN_PORT) {
++		srn_rx(p, len);
++		return true;
++	}
+ 	if (dst_port == MS_WLFW_PORT) {
+ 		(void)node;
+ 		(void)src_port;
+@@ -2036,6 +2152,9 @@ qrtr_rx(const uint8_t *p, uint32_t len)
+ 			if (c[1] == 0x45 && glc == &gl_edges[1]) {
+ 				wl_found(c[3], c[4]);		/* (step 22) */
+ 			}
++			if (c[1] == 0x42 && glc == &gl_edges[1]) {
++				srn_found(c[3], c[4]);		/* (step 27) */
++			}
+ 			if (c[1] == 0x190 && !sns_port && glc == &gl_edges[0]) {
+ 				sns_node = c[3];
+ 				sns_port = c[4];
