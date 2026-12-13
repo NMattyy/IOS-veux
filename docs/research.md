@@ -91,6 +91,68 @@ the ADSP (ASM, ADM, AFE over quaternary TDM) and the two amplifiers (patches 018
   So it is the Pixel 3's route with secondary MI2S in place of quaternary TDM: ASM stream, ADM copp, AFE port
   0x1002 started with the MI2S clocks, then the amplifiers.
 
+More from the phone's own device tree (13/12/2026; `work/vb/blob0.dts`, not in git):
+
+- **The DSP's view of the PCM buffer:** `qcom,msm-audio-ion` has `iommus = <&apps_smmu 0xa1 0x0>`
+  (`qcom,smmu-sid-mask` 0xf) and an IOVA pool at 0x10000000. So, as the Pixel 3 did for its stream 0x1821, an
+  identity context bank for **SID 0xa1** in the apps SMMU at 0x0c600000 (`veux_smmu_identity()`, already used by
+  Wi-Fi for 0x80) lets the ADSP read a buffer at its physical address.
+- **The pins are LPASS pins, not the main TLMM:** `msm_cdc_pinctrl_sec` (`qcom,sec-mi2s-gpios`) is
+  `#qcom,lpi-gpios`: LPI GPIO 10 (SCK, func1), 11 (WS, func1), 12 (SD0, func2), 13 (SD1, func2) of the LPI TLMM at
+  **0x0a7c0000**, one 0x1000 page per pin (`qcom,lpi-offset-tbl`). That block sits in the LPASS core, behind the
+  `lpass_audio_hw_vote` clock (`qcom,audio-ref-clk`): Linux votes it through the ADSP (AFE
+  `AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST`) before touching the pins. The vote first, then the pins, or the
+  access may hang the bus.
+- **The amplifiers:** `aw882xx_smartpa` at 0x34 (channel 0, IRQ GPIO 59) and 0x35 (channel 1, IRQ GPIO 60) on the
+  I2C bus at 0x04c90000; RX port 0x1002 with Awinic's own ADSP topology 0x1000ff01 (TX feedback 0x1003, 0x1000ff00).
+  A first tone can use the default COPP topology, as the Pixel 3 did; speaker protection is that topology.
+- **The order (Pixel 3 0187/0190, adapted):** ADSP up (done) → GLINK `apr_audio_svc` (seen open on k101) → APR core
+  ready → LPASS HW vote → LPI pins → AFE clock set and SECONDARY_MI2S_RX config/start → ASM stream (shared memory at
+  the identity-mapped buffer) → ADM COPP → matrix map → amplifiers on → tone; then `/dev/redwood-audio` and HackiOS's
+  RedwoodAudio.driver (MIT) in mediaserverd, as the Pixel 3 port (`0190`). About 3000 lines of the Pixel 3's
+  `blueline_audio_apr.c` port over; the TDM parts become MI2S.
+
+## USB as iOS sees it (native, not Ethernet)
+
+Today the kernel's DWC3 gadget is a USB Ethernet device (`ue0`): `tools/veuxsh.py` and the live log use it. A real
+iPhone shows up on a computer as **usbmux** (what Finder, iTunes and libimobiledevice use) plus optional PTP (photos)
+and NCM tethering. What the phone's root says (13/12/2026):
+
+- **lockdownd** (`com.apple.mobile.lockdown`, the service on port 62078 that pairs with computers) is started by
+  launchd on IOKit matching: an object of class **`IOPortTransportState`** with `Active` true, `TransportType` 2 (USB2)
+  or 3 (USB3) and `DataRole` 1 (device). Nothing in our kernel publishes one, so lockdownd never starts over USB.
+- **ptpd** starts on an `IOUSBDeviceInterface` with `USBDeviceFunction` = `PTP`; **addNetworkInterface** on any
+  `IONetworkInterface` (classes such as `AppleUSBDeviceNCMData`).
+- On a real iPhone the device side of usbmux is a kernel extension (AppleUSBDeviceMux, part of the closed
+  IOUSBDeviceFamily): it carries the computer's usbmuxd connections to local TCP ports such as 62078. None of the
+  reference ports (Pixel 3, ios-topaz, sweet/spesn, malmo) implements it.
+
+So a native USB would be: a vendor interface on our gadget (class 0xff, subclass 0xfe, protocol 2, two bulk
+endpoints, as usbmuxd on the computer looks for), the usbmux protocol in the kernel (version, connect, TCP-like
+packets) bridged to kernel sockets on 127.0.0.1, and an `IOPortTransportState` node so launchd starts lockdownd.
+The Ethernet function can stay alongside it for our tools. Open: usbmuxd on the computer matches Apple's USB vendor
+ID; whether to present it is the user's decision. Pairing then needs lockdownd's own records and the activation
+state, which our root fakes (expect pairing to be the hard part, not USB).
+
+## Charging
+
+What the phone has (device tree, 13/12/2026):
+
+- **Main charger:** TI **bq25890** at 0x6a (QUP SE10 bus, shared with the gauge): what `veux_gauge.c` drives now;
+  normal charging works.
+- **Fast charging (67 W):** four charge pumps, 2× Lion **LN8000** and 2× SouthChip **SC8551** (master and slave),
+  run by `qcom,cp_manager` / `xm_pd_adapter`. They only take over after a **USB-PD PPS** contract: the adapter's
+  APDO is raised step by step to about twice the battery voltage, and the pump halves it. The PD side is the Richtek
+  **RT1711H** Type-C/PD controller (TCPC over I2C, `richtek,rt-pd-manager`).
+- **Fuel gauge:** TI **bq27z561** (what gives the level today); limits from the vendor tree: float 4.48 V
+  (`qcom,fv-max-uv` 0x4434f0), up to 12.4 A in (`fcc-max-ua`, the pumps' figure), termination 250 mA.
+
+Fast charging means a PD stack (RT1711H: attach, source caps, request PPS, keep-alive every <10 s), then the pumps'
+own start-up and protection loops. A mistake here is not a crash but heat and a battery at risk, so it comes last,
+behind thermal checks on the gauge and the charger's NTCs; standard 5 V (and fixed 9 V PD on the bq25890, a smaller
+step) first. iOS's side is `VeuxBattery` (`ExternalConnected`, `IsCharging`, `AdapterDetails` with watts, which the
+battery settings and the charging sound use).
+
 ## Sensors
 
 The ADSP answers sensor lookups with no sensors (`accel: 0 sensor(s)`, every boot). The Pixel 4a and Pixel 5 ports
