@@ -83,7 +83,7 @@ diff --git a/bsd/dev/veux_wlan.c b/bsd/dev/veux_wlan.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/veux_wlan.c
-@@ -0,0 +1,1559 @@
+@@ -0,0 +1,1565 @@
 +/*
 + * VEUX Wi-Fi, the radio (step 36): copy engines, HTC, WMI, HTT and a passive scan, once WLFW has the WCN3990 in mission
 + * mode (veux_smem.c, steps 22-30). Ported from the Pixel 3 port (andyleenz/pixel3-ios, MIT), bsd/dev/blueline_wifi.c
@@ -103,6 +103,12 @@ new file mode 100644
 +#include <pexpert/pexpert.h>
 +#include <vm/pmap.h>
 +#include <machine/memory_types.h>
++#include <kern/sched_prim.h>
++#include <mach/mach_time.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
++extern kern_return_t thread_terminate(thread_t);
 +
 +static uint64_t wlfw_t0;
 +static unsigned
