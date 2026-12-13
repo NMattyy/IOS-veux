@@ -4,6 +4,14 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 13/12/2026: the root build without the test tools and two workarounds
+
+tools/build-ios-root.sh and veux-root-tweaks.py (and veux-root-update.sh) no longer have TORCH, GPUTEST and ARCTURUS
+(the programs stay in userland/; put them on the phone with veuxsh when needed), bluetoothd's KeepAlive (Bluetooth
+now comes early, xnu 0063) or BKNoWatchdogs (the CPUs run at full speed since veuxcpufreq). Not yet tried on a root
+built this way: if bluetoothd ends before the kernel's Bluetooth service exists, launchd starts it again only on
+demand. The generic scripts (minimal-build-ios-root.sh, generic-root-tweaks.py) are unchanged.
+
 ## 13/12/2026 (k84): CoreAnimation draws through Metal on the GPU
 
 - veuxca (userland/veuxca), run as /private/var/veux/veuxm with `veuxmetal=1 metal_procs=veuxm`: a CARenderer on a

@@ -348,8 +348,8 @@ if __name__ == '__main__':
     ap.add_argument('--serial', default=DEFAULT_SERIAL,
                     help='serial number iOS shows in Settings > General > About (default %(default)s, synthetic)')
     ap.add_argument('--flashlight', action='store_true',
-                    help="tell iOS the camera has a flash: Control Center's flashlight button (needs the "
-                         "mediaserverd library to light it)")
+                    help="tell iOS the camera has a flash: Control Center's flashlight button. It lights the torch only with "
+                         "userland/veuxtorch loaded into SpringBoard, which the root build no longer installs")
     a = ap.parse_args()
     blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.logo, a.gpufw, a.serial, a.flashlight, a.zapfw, a.adspfw)
     open(a.out, 'wb').write(blob)

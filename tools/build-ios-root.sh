@@ -43,44 +43,27 @@ sudo mkdir -p "$MNT"
 sudo mount -t hfsplus -o loop,force "$IMG" "$MNT"
 # SYSTEM_APPS=1: also move the removable system apps (Calendar, Notes, Weather...) into /Applications,
 # so they appear on the Home Screen (they are otherwise installed only by data migration, which is skipped).
-# TORCH=1: Control Center's flashlight on the kernel's torch. Builds userland/veuxtorch with the public
-# iOS SDK (SDK=path to iPhoneOS16.x.sdk, from github.com/theos/sdks); boot image with mkpayload.py --flashlight.
-torch_arg=()
-if [[ ${TORCH:-0} == 1 ]]; then
-  "$(dirname "$T")/userland/veuxtorch/build.sh" >/dev/null
-  torch_arg=(--torch "$(dirname "$T")/userland/veuxtorch/out/libveuxtorch.dylib")
-fi
-# GPUTEST=1: veuxgputest (userland/veuxgputest) run once at boot, output in the kernel log.
-if [[ ${GPUTEST:-0} == 1 ]]; then
-  "$(dirname "$T")/userland/veuxgputest/build.sh" >/dev/null
-  torch_arg+=(--gputest "$(dirname "$T")/userland/veuxgputest/out/veuxgputest")
-fi
-# ARCTURUS=1: veux-arcturus-cp (userland/veuxarcturus: HakiOS's Arcturus engine, command-processor stages only)
-# run once at boot, output in the kernel log. Needs SDK= and git (it fetches Arcturus at a pinned commit).
-if [[ ${ARCTURUS:-0} == 1 ]]; then
-  "$(dirname "$T")/userland/veuxarcturus/build.sh" >/dev/null
-  torch_arg+=(--arcturus "$(dirname "$T")/userland/veuxarcturus/out/veux-arcturus-cp")
-fi
+tweak_args=()
 # VEUXSH=1: veuxsh (userland/veuxsh), a root command server on the USB network (192.168.7.2:5142), which only
 # listens when the kernel has boot-arg veuxsh=1.
 if [[ ${VEUXSH:-0} == 1 ]]; then
   "$(dirname "$T")/userland/veuxsh/build.sh" >/dev/null
-  torch_arg+=(--veuxsh "$(dirname "$T")/userland/veuxsh/out/veuxsh")
+  tweak_args+=(--veuxsh "$(dirname "$T")/userland/veuxsh/out/veuxsh")
 fi
 # BLUETOOL=1 (default): veuxbluetool (userland/veuxbluetool) as /usr/sbin/BlueTool, so that bluetoothd's
 # Broadcom scripts are answered as done and it opens the WCN3990 the kernel started. BLUETOOL=0 to leave Apple's.
 if [[ ${BLUETOOL:-1} == 1 ]]; then
   "$(dirname "$T")/userland/veuxbluetool/build.sh" >/dev/null
-  torch_arg+=(--bluetool "$(dirname "$T")/userland/veuxbluetool/out/veuxbluetool")
+  tweak_args+=(--bluetool "$(dirname "$T")/userland/veuxbluetool/out/veuxbluetool")
 fi
 # AUDIO=1: VeuxAudio.driver (userland/veuxaudio), the HAL plug-in with the iPhone X's "Actuator": iOS's
 # vibrations and feedbacks on the motor (kernel with veuxvib=1). Leaves VirtualAudio on. Seen working on
 # the phone 11/12/2026, so on by default; needs SDK= (see userland/veuxaudio/build.sh). AUDIO=0 to leave out.
 if [[ ${AUDIO:-1} == 1 ]]; then
   "$(dirname "$T")/userland/veuxaudio/build.sh" >/dev/null
-  torch_arg+=(--audio "$(dirname "$T")/userland/veuxaudio/out/VeuxAudio.driver")
+  tweak_args+=(--audio "$(dirname "$T")/userland/veuxaudio/out/VeuxAudio.driver")
 fi
-sudo python3 -I "$T/veux-root-tweaks.py" ${SYSTEM_APPS:+$([[ $SYSTEM_APPS == 1 ]] && echo --system-apps)} "${torch_arg[@]}" "$MNT"
+sudo python3 -I "$T/veux-root-tweaks.py" ${SYSTEM_APPS:+$([[ $SYSTEM_APPS == 1 ]] && echo --system-apps)} "${tweak_args[@]}" "$MNT"
 
 echo "== 3/5 empty-file check (Apple's own empty files plus hard links: a few hundred)"
 # Linux hfsplus cannot look up a few non-ASCII names (Thai Shortcuts examples): ignore find's errors.
