@@ -9,9 +9,11 @@ made (guide step 4). Changing them needs a new boot image only, not a new kernel
 debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress
 ```
 
-Everything else is a kernel default (see `veuxdefaults` below); a boot-arg on the line wins. `veuxrtcoffset` is different on every phone: the default is the one of the phone this port was made on, so add yours (see "Date and time" in the [main README](../README.md)). A kernel older than xnu 0021
-also needs `ufsrw=1 rootrw=1 veuxfb_noconsole=1 veuxtouchrawx=8640 veuxtouchrawy=19200 veuxcpufreq=1`: since 0021
-they are the defaults.
+Everything else is a kernel default; a boot-arg on the line wins.
+
+| Boot-arg | Default | What it does |
+| --- | --- | --- |
+| `veuxdefaults=0` | 1 | do not append the default boot-args: veuxmetal=1 metal_ws=1 metal_procs=com.apple.WebKit.GPU veuxfbflip=1 veuxmodem=1 veuxwlan=2 rd=ufsroot0 ufsrw=1 rootrw=1 veuxfb_noconsole=1 veuxtouchrawx=8640 veuxtouchrawy=19200 veuxrtcoffset=1642597748 veuxgpu=4 veuxzap=1 ufslogsecs=1 veuxcharge=2 metal_all=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1
 
 ## Apple's boot-args in the standard line
 
@@ -36,42 +38,91 @@ What Apple's own boot-args do, as far as this port uses them (their full meaning
 
 Values are numbers unless said otherwise; "default" is the value when the boot-arg is absent.
 
-### Screen and log
+### Log
 
 | Boot-arg | Default | What it does |
 | --- | --- | --- |
 | `veuxconsole=1` | 0 | draw kernel and iOS boot text on the screen (and the early boot markers). A panic always draws |
-| `veuxdebug=1` | 0 | debugging: the log also gets one line per event (programs started, AppleKeyStore calls, IOKit lookups, touches, graphics surfaces; temperatures every minute instead of every 10), the process traces below on their default lists, and the log written to the disk every second. `veuxverbose=1` is its old name |
+| `veuxdebug=1` | 0 | debugging: the log also gets one line per event (programs started, AppleKeyStore calls, IOKit lookups, touches, graphics surfaces; temperatures every minute instead of every 10), the process traces below on their default lists, and the log written to the disk every second. |
 | `veuxlog=0` | 1 | do not keep the kernel log at the end of `userdata` (read it with `tools/veux-log-pull.sh`) |
 | `ufslogsecs=N` | 10 (1 with `veuxdebug=1`) | write the log to the disk every N seconds. 1 shows the last line before a freeze |
 | `veuxfb_noconsole=0` | 1 | keep drawing kernel text over iOS's own screen |
-| `veuxfb_hz=N` | 10 | without `veuxfbflip` (the default flips every frame): how many times a second the screen is copied |
-| `veuxfb_native=1` | 0 | show iOS at the panel's real size (1080x2400) instead of as an iPhone X (1125x2436) |
-| `veuxbl=0` | 1 | no brightness control (the brightness stays where the bootloader left it) |
-| `veuxbl_svc=0` | 1 | do not publish the brightness service iOS looks for (the slider then does nothing) |
-| `veuxbl_curve=N` | 60 | brightness slider curve, 0–100: 0 = linear, 100 = squared |
-
-### CPU, temperature, power
-
-| Boot-arg | Default | What it does |
-| --- | --- | --- |
-| `veuxcpufreq=N` | 2 | 2 (step 0028): the clock follows the load (every 20 ms; a touch holds the top for 1 s; display off: big cores at most the middle row). 1: always the top row (the old default). 0: the bootloader's speeds. The 75/85 C limits apply to 1 and 2 |
-| `veuxpsci_off=0` | 1 | power off and reboot by spinning instead of asking the firmware (PSCI) |
-| `veuxrtcoffset=N` | 0 | seconds to add to the clock chip's time: see "Date and time" in the [main README](../README.md) |
-| `veuxbattery=N` | 2 | battery service: 2 reads the fuel gauge and the charger; 0 always shows 100 %, on power; 1 an older PMIC estimate (uncalibrated) |
-| `veuxbattery_secs=N` | 1 | how often (seconds) the battery is read |
 
 ### Input
 
 | Boot-arg | Default | What it does |
 | --- | --- | --- |
-| `veuxtouchrawx=N veuxtouchrawy=N` | 8640, 19200 | the touch controller's coordinate range (the veux's own: no need to set them) |
+| `veuxtouchrawx=N veuxtouchrawy=N` | 8640, 19200 | the touch controller's coordinate range |
 | `veuxtouch=0` | 1 | no touch |
-| `veuxtouchdelay=N` | 3 (45 before xnu 0023) | seconds after boot before touch starts |
+| `veuxtouchdelay=N` | 3 | seconds after boot before touch starts |
 | `veuxkeys=0` | 1 | no buttons (Power, Volume) |
 | `veuxtorchlevel=N` | 48 | torch brightness, 1–127 (Volume up + Volume down toggles the torch) |
 | `veuxhidtest=N` | 0 | press Home every N seconds (to test input without touching the phone) |
+| `veuxtapwake=0` | 1 | no tap to wake |
 | `veuxtouchforce`, `veuxtouchirq`, `veuxtouchgpi`, `veuxtouchstep`, `veuxtouchsmmu`, `veuxtouchbb` | — | touch driver bring-up switches; leave them unset |
+
+### Display
+
+| Boot-arg | Default | What it does |
+| --- | --- | --- |
+| `veuxfb_hz=N` | 10 | without `veuxfbflip` (the default flips every frame): how many times a second the screen is copied |
+| `veuxbl=0` | 1 | no brightness control (the brightness stays where the bootloader left it) |
+| `veuxbl_svc=0` | 1 | do not publish the brightness service iOS looks for (the slider then does nothing) |
+| `veuxbl_curve=N` | 60 | brightness slider curve, 0–100: 0 = linear, 100 = squared |
+| `veuxpanelsleep=0` | 1 | the panel stays on (black) with the display off |
+| `veuxfbfade=1` | 0 | the old screen-off fade, done by the CPU at about 1 frame a second |
+| `veuxfb_native=1` | 0 | show iOS at the panel's real size (1080x2400) instead of as an iPhone X (1125x2436). With it iOS doesn't show anything: only for tests  |
+| `veuxfbuuid=1` | 0 | give the display and the touch screen a UUID. With it iOS gets no touch at all: only for tests |
+
+### CPU, temperature, power
+
+| Boot-arg | Default | What it does |
+| --- | --- | --- |
+| `veuxcpufreq=N` | 2 | 2: the clock follows the load (every 20 ms; a touch holds the top for 1 s; display off: big cores at most the middle row). 1: always the top row (the old default). 0: the bootloader's speeds. The 75/85 C limits apply to 1 and 2 |
+| `veuxpsci_off=0` | 1 | power off and reboot by spinning instead of asking the firmware (PSCI) |
+| `veuxrtcoffset=N` | 0 | seconds to add to the clock chip's time: see "Date and time" in the [main README](../README.md) |
+| `veuxbattery=N` | 2 | battery service: 2 reads the fuel gauge and the charger; 0 always shows 100 %, on power; 1 an older PMIC estimate (uncalibrated) |
+| `veuxbattery_secs=N` | 1 | how often (seconds) the battery is read |
+| `veuxcharge=N` | 2 | 2 = standard charging, 2 A from an adapter (500 mA from a computer); 3 = also Quick Charge 9 V |
+
+### Graphics (Metal)
+
+The GPU is the Adreno 619; Metal on it is HakiOS's Arcturus engine (`userland/veuxarcturus`), installed as
+`/System/Library/Extensions/ArcturusEngine.bundle`. 
+Without these boot-args iOS draws in software.
+
+| Boot-arg | Default | What it does |
+| --- | --- | --- |
+| `veuxmetal=1` | 0 | the kernel names Arcturus as the GPU's Metal plug-in (IOAcceleratorES `MetalPluginName`) |
+| `metal_ws=1` | 0 | backboardd (the window server) draws iOS's interface with Metal; needs `veuxmetal=1` |
+| `metal_procs=LIST` | — | the other processes (comma separated) the plug-in shows its device to. |
+| `metal_fps=1` | 0 | the plug-in logs frame timings |
+| `veuxbbpair=0` | 1 | do not restart SpringBoard when backboardd crashes |
+| `veuxgpumhz=N` | 532 | the GPU's clock in MHz (266-650; the GX rail stays at the bootloader's 800 mV) |
+| `veuxgpugov=0` | 1 | 1: the GPU clock follows its load (266-900 MHz as the chip's speed bin allows, the GX rail voted to the RPM). 0: fixed at `veuxgpumhz` |
+| `veuxgpuboost=0` | 1 | never above 650 MHz (the rail not raised) |
+| `veuxgpucleanall=1` | 0 | clean every buffer the GPU used after every wait |
+| `veuxgpuseedskip=0` | 1 | clean surfaces at every submit even when the CPU has not written them |
+| `veuxfbthread=0` | 1 | copy frames to the panel from the vsync timer instead of their own thread |
+| `veuxfbgpuwait=0` | 1 | copy a frame without waiting for the GPU first (artifacts) |
+| `veuxfbcopythreads=N` | 4 | threads sharing the copy to the panel (1-8) |
+| `veuxfbinval=0` | 1 | the copy does not make its source rows good first |
+| `veuxfbpoll=0` | 1 | SwapWait polls wait until the frame is shown instead of answering at once |
+| `veuxfbwait=0` | 1 | the display's SwapWait answers at once instead of waiting until the frame is on the panel |
+| `veuxfbflip=1` | 0 | the display shows backboardd's frames directly from a 22-buffer scanout pool (16 MiB each from 0xd0400000), with no CPU copy |
+| `veuxpoolzero=1` | 0 | clear a scanout-pool buffer at every take, not only on first use |
+| `veuxgpupoolid=0` | 1 | map scanout-pool surfaces into the GPU's tables instead of using their physical address (they then take GPU address space) |
+| `veuxgpupoolclean=1` | 0 | clean scanout-pool surfaces' caches at submit, as other surfaces |
+| `veuxgpumapskip=0` | 1 | clean GPU buffers the program never mapped too |
+| `veuxgpugemclean=0` | 1 | do not clean Arcturus's own buffers. With this the GPU stopped within two minutes: do not use |
+| `veuxgpugembig=N` | 0 | do not clean Arcturus's own buffers of N MB or more (not tried yet) |
+
+### Wifi, Modem and Bluetooth
+
+| Boot-arg | Default | What it does |
+| --- | --- | --- |
+| `veuxbb=0` | 1 | no stand-in AppleBaseband for CommCenter |
+| `veuxdspwait=1` | 0 | the ADSP at a fixed 120 s and the modem at 180 s |
 
 ### Storage
 
@@ -81,47 +132,17 @@ Values are numbers unless said otherwise; "default" is the value when the boot-a
 | `ufsrw=0`, `rootrw=0` | 1 | the disk read-only, the root filesystem mounted read-only (iOS needs both writable) |
 | `ufscache=1`, `ufswait=1` | 0 | UFS driver bring-up switches; leave them unset |
 
-### Graphics (Metal)
-
-The GPU is the Adreno 619; Metal on it is HakiOS's Arcturus engine (`userland/veuxarcturus`), installed as
-`/System/Library/Extensions/ArcturusEngine.bundle` with veuxsh. Without these boot-args iOS draws in software.
+### USB
 
 | Boot-arg | Default | What it does |
 | --- | --- | --- |
-| `veuxmetal=1` | 0 | the kernel names Arcturus as the GPU's Metal plug-in (IOAcceleratorES `MetalPluginName`) |
-| `metal_ws=1` | 0 | backboardd (the window server) draws iOS's interface with Metal; needs `veuxmetal=1` |
-| `metal_procs=LIST` | — | the other processes (comma separated) the plug-in shows its device to. `com.apple.WebKit.GPU`: Safari's pages drawn through Metal (k117; without it they stay black on Metal). `veuxm` for `userland/veuxmtl` |
-| `metal_fps=1` | 0 | the plug-in logs frame timings |
-| `veuxfbwait=0` | 1 | the display's SwapWait answers at once instead of waiting until the frame is on the panel (xnu 0032; without the wait, Metal showed black frames and bands) |
-| `veuxbbpair=0` | 1 | do not restart SpringBoard when backboardd crashes (xnu 0031; without it, edge gestures stop working after a backboardd restart) |
-| `veuxgpumhz=N` | 532 | the GPU's clock in MHz (266-650; the GX rail stays at the bootloader's 800 mV) |
-| `veuxdspwait=1` | 0 | step 0037: the ADSP at a fixed 120 s and the modem at 180 s (default: on readiness, Wi-Fi about a minute after boot) |
-| `veuxgpugov=0` | 1 | 1 (step 0032): the GPU clock follows its load (266-900 MHz as the chip's speed bin allows, the GX rail voted to the RPM). 0: fixed at `veuxgpumhz` |
-| `veuxgpuboost=0` | 1 | never above 650 MHz (the rail not raised) |
-| `veuxpanelsleep=0` | 1 | step 0029: the panel stays on (black) with the display off |
-| `veuxtapwake=0` | 1 | step 0030: no tap to wake |
-| `veuxaudio=1` | 0 | step 0026: open the audio DSP's APR channel and ask its core service (first step of the speaker) |
-| `veuxlockdown=0` | 1 | step 0027: never publish AppleUSBCableType=USBHost (lockdownd's USB launch event) |
-| `veuxusbmux=1` | 0 | step 0031: show as an iPhone (05ac:12a8) with usbmux beside the USB network; `tools/usbmux-test.py` on the computer |
-| `veuxbb=0` | 1 | step 0024: no stand-in AppleBaseband for CommCenter |
-| `veuxdefaults=0` | 1 | steps 0022/0042: do not append the default boot-args: veuxmetal=1 metal_ws=1 metal_procs=com.apple.WebKit.GPU veuxfbflip=1 veuxmodem=1 veuxwlan=2 rd=ufsroot0 ufsrw=1 rootrw=1 veuxfb_noconsole=1 veuxtouchrawx=8640 veuxtouchrawy=19200 veuxrtcoffset=1642597748 veuxgpu=4 veuxzap=1 ufslogsecs=1 veuxcharge=2 metal_all=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 (a boot-arg on the line wins; `veuxmetal=0` leaves out the Metal ones). With 0042 the line needs only `debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress` |
-| `veuxcharge=N` | 2 | step 0025: 2 = standard charging, 2 A from an adapter (500 mA from a computer); 3 = also Quick Charge 9 V |
-| `veuxgpucleanall=1` | 0 | clean every buffer the GPU used after every wait (the slow way before 0042) |
-| `veuxgpuseedskip=0` | 1 | clean surfaces at every submit even when the CPU has not written them |
-| `veuxfbthread=0` | 1 | copy frames to the panel from the vsync timer instead of their own thread |
-| `veuxfbgpuwait=0` | 1 | copy a frame without waiting for the GPU first (artifacts) |
-| `veuxfbcopythreads=N` | 4 | threads sharing the copy to the panel (1-8) |
-| `veuxfbinval=0` | 1 | the copy does not make its source rows good first |
-| `veuxfbflip=1` | 0 | the display shows backboardd's frames directly from a 22-buffer scanout pool (16 MiB each from 0xd0400000), with no CPU copy (k117: every frame) |
-| `veuxfbpoll=0` | 1 | SwapWait polls wait until the frame is shown instead of answering at once (before xnu 0013's evening step 48; k119: 16 fps, k121: 20.5) |
-| `veuxfbfade=1` | 0 | the old screen-off fade, done by the CPU at about 1 frame a second |
-| `veuxpoolzero=1` | 0 | clear a scanout-pool buffer at every take, not only on first use |
-| `veuxgpupoolid=0` | 1 | map scanout-pool surfaces into the GPU's tables instead of using their physical address (they then take GPU address space) |
-| `veuxgpupoolclean=1` | 0 | clean scanout-pool surfaces' caches at submit, as other surfaces |
-| `veuxgpumapskip=0` | 1 | clean GPU buffers the program never mapped too |
-| `veuxgpugemclean=0` | 1 | do not clean Arcturus's own buffers. k113: the GPU stopped within two minutes: do not use |
-| `veuxgpugembig=N` | 0 | do not clean Arcturus's own buffers of N MB or more (not tried yet) |
-| `veuxfbuuid=1` | 0 | give the display and the touch screen a UUID (xnu 0027, 0028). With it iOS gets no touch at all: only for tests |
+| `veuxlockdown=0` | 1 | never publish AppleUSBCableType=USBHost (lockdownd's USB launch event) |
+| `veuxusbmux=1` | 0 | show as an iPhone (05ac:12a8) with usbmux beside the USB network; `tools/usbmux-test.py` on the computer |
+
+### Audio
+| Boot-arg | Default | What it does |
+| --- | --- | --- |
+| `veuxaudio=1` | 0 | open the audio DSP's APR channel and ask its core service |
 
 ### Development and tests
 
