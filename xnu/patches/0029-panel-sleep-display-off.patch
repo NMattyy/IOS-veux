@@ -1,0 +1,99 @@
+diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+--- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
++++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+@@ -237,6 +237,7 @@ public:
+ 	IOLock            *fBlLock;
+ 	uint32_t           fBlWant, fBlHave, fBlFails;
+ 	bool               fBlReq;
++	int                fPanelSleepWant, fPanelSleepHave;   /* (step 29) DCS sleep in/out with the display off/on */
+ 	bool               fBlService;  /* AppleARMBacklight published: it alone drives the panel */
+ 	void presentScaled(VeuxSurface *s, int32_t sx, int32_t sy, int32_t dx, int32_t dy, int32_t w, int32_t h);
+ 	/* (step 31) zero-copy present: the display's VIG0 pipe scans out a scanout-pool surface, QSEED3 scales it */
+@@ -256,6 +257,7 @@ public:
+ 	bool dsiDcs(const uint8_t *payload, uint32_t len);
+ 	void blSet(uint32_t level);
+ 	static void blLoop(void *arg);
++	void panelSleep(bool sleep);
+ 	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
+ 
+ 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+@@ -392,7 +394,35 @@ AppleCLCD::blLoop(void *arg)
+ 		}
+ 		fb->fBlReq = false;
+ 		uint32_t want = fb->fBlWant;
++		int sleepWant = fb->fPanelSleepWant;
+ 		IOLockUnlock(fb->fBlLock);
++		if (sleepWant != fb->fPanelSleepHave && fb->fBlFails < 3) {
++			/*
++			 * (step 29) the panel asleep while the display is off, as Android's suspend does (MIPI DCS display off
++			 * 0x28, then enter sleep 0x10; back: exit sleep 0x11, 120 ms, display on 0x29), instead of an AMOLED
++			 * showing black all night. The video stream keeps going; the panel ignores it while asleep.
++			 */
++			static const uint8_t off1[1] = { 0x28 }, off2[1] = { 0x10 }, on1[1] = { 0x11 }, on2[1] = { 0x29 };
++			bool ok;
++			if (sleepWant) {
++				ok = fb->dsiDcs(off1, 1);
++				IOSleep(20);
++				ok = fb->dsiDcs(off2, 1) && ok;
++				IOSleep(120);
++			} else {
++				ok = fb->dsiDcs(on1, 1);
++				IOSleep(120);
++				ok = fb->dsiDcs(on2, 1) && ok;
++				IOSleep(20);
++				fb->fBlHave = 0;        /* the level again after the wake */
++			}
++			fb->fPanelSleepHave = sleepWant;
++			IOLog("VEUX BL: panel %s: %s\n", sleepWant ? "asleep (DCS 28, 10)" : "awake (DCS 11, 29)",
++			    ok ? "sent" : "NO DMA DONE");
++		}
++		if (fb->fPanelSleepHave) {
++			continue;
++		}
+ 		if (want == fb->fBlHave || fb->fBlFails >= 3) {
+ 			continue;
+ 		}
+@@ -413,6 +443,25 @@ AppleCLCD::blLoop(void *arg)
+ 	}
+ }
+ 
++void
++AppleCLCD::panelSleep(bool sleep)
++{
++	static int on = -1;
++	if (on < 0) {
++		int v = 1;
++		PE_parse_boot_argn("veuxpanelsleep", &v, sizeof(v));
++		on = v ? 1 : 0;
++	}
++	if (fBlLock == NULL || !on) {
++		return;
++	}
++	IOLockLock(fBlLock);
++	fPanelSleepWant = sleep ? 1 : 0;
++	fBlReq = true;
++	IOLockWakeup(fBlLock, &fBlReq, false);
++	IOLockUnlock(fBlLock);
++}
++
+ void
+ AppleCLCD::blSet(uint32_t level)
+ {
+@@ -437,6 +486,7 @@ AppleCLCD::blStart(void)
+ 	fBlWant = fBlHave = fBlFails = 0;
+ 	fBlReq = false;
+ 	fBlService = false;
++	fPanelSleepWant = fPanelSleepHave = 0;
+ 	PE_parse_boot_argn("veuxbl", &on, sizeof(on));
+ 	if (!on) {
+ 		return false;
+@@ -1889,7 +1939,8 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 			}
+ 			IOLockUnlock(fFB->fLock);
+ 			IOLog("VEUX FB: display %s\n", off ? "off" : "on");
+-			veux_cpu_display(off ? 1 : 0);  /* (step 28) bsd/dev/veux_thermal.c: the CPU clock with the display off */
++			veux_cpu_display(off ? 1 : 0);
++			fFB->panelSleep(off);   /* (step 29) */  /* (step 28) bsd/dev/veux_thermal.c: the CPU clock with the display off */
+ 		}
+ 		break;
+ 	case kVeuxFBSwapWait: {
