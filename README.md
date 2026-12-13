@@ -158,12 +158,12 @@ from its vendor partition ([docs/shim.md](docs/shim.md)), never from this reposi
 
 | Boot-arg | What it does |
 | --- | --- |
-| `veuxmetal=1 metal_ws=1` | the interface drawn by the GPU through Metal (needs the GPU firmware and ArcturusEngine in the root, step 5); leave both out to draw with the CPU |
-| `veuxfb_hz=N` | at most N frames a second copied to the panel (30 above; 60 for more, at more CPU) |
+| `veuxmetal=0` | Metal is on by default in every app (needs the GPU firmware and ArcturusEngine in the root, step 5); 0 draws with the CPU |
+| `veuxrtcoffset=N` | your phone's clock offset (see "Date and time"); the default is another phone's |
 | `veuxrtcoffset=N` | your phone's clock offset, so iOS starts with the right date ([Date and time](#date-and-time)) |
 | `veuxsh=1` | the USB command server for `tools/veuxsh.py` (needs a root built with `VEUXSH=1`) |
 | `veuxdebug=1` | a detailed log (see step 7) |
-| `veuxmodem=1` | starts the modem (needed for Wi-Fi) |
+| `veuxmodem=0` | the modem (and so Wi-Fi) is on by default; 0 leaves it off |
 | `veuxwlan=2` | Wi-Fi: the radio and iOS's Wi-Fi (needs `veuxmodem=1`; ready about 3 minutes after boot) |
 | `veuxfbflip=1` | the display shows backboardd's frames directly, with no CPU copy |
 | `metal_procs=com.apple.WebKit.GPU` | Safari's pages drawn through Metal too (with `veuxmetal=1 metal_ws=1`); without it they stay black on Metal |

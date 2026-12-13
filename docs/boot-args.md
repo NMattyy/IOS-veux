@@ -6,10 +6,10 @@ made (guide step 4). Changing them needs a new boot image only, not a new kernel
 ## The standard line
 
 ```
-debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 veuxfb_hz=30 veuxrtcoffset=N
+debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress
 ```
 
-`veuxrtcoffset` is different on every phone: see "Date and time" in the [main README](../README.md). A kernel older than xnu 0021
+Everything else is a kernel default (see `veuxdefaults` below); a boot-arg on the line wins. `veuxrtcoffset` is different on every phone: the default is the one of the phone this port was made on, so add yours (see "Date and time" in the [main README](../README.md)). A kernel older than xnu 0021
 also needs `ufsrw=1 rootrw=1 veuxfb_noconsole=1 veuxtouchrawx=8640 veuxtouchrawy=19200 veuxcpufreq=1`: since 0021
 they are the defaults.
 
@@ -45,7 +45,7 @@ Values are numbers unless said otherwise; "default" is the value when the boot-a
 | `veuxlog=0` | 1 | do not keep the kernel log at the end of `userdata` (read it with `tools/veux-log-pull.sh`) |
 | `ufslogsecs=N` | 10 (1 with `veuxdebug=1`) | write the log to the disk every N seconds. 1 shows the last line before a freeze |
 | `veuxfb_noconsole=0` | 1 | keep drawing kernel text over iOS's own screen |
-| `veuxfb_hz=N` | 10 | how many times a second the screen is refreshed (30 in the standard line; 60 or more = every vsync) |
+| `veuxfb_hz=N` | 10 | without `veuxfbflip` (the default flips every frame): how many times a second the screen is copied |
 | `veuxfb_native=1` | 0 | show iOS at the panel's real size (1080x2400) instead of as an iPhone X (1125x2436) |
 | `veuxbl=0` | 1 | no brightness control (the brightness stays where the bootloader left it) |
 | `veuxbl_svc=0` | 1 | do not publish the brightness service iOS looks for (the slider then does nothing) |
@@ -137,14 +137,14 @@ These are for working on the port; a normal boot does not need them.
 | `veuxvib=0` | 1 | 1: vibration motor (AW8624): 12 s after boot one 0.3 s buzz, then `/dev/veux-haptic` for iOS's haptics (felt on the phone on 10/12/2026) |
 | `veuxadsp=0` | 1 | 1: start the audio DSP (sensors go through it) when `mkpayload.py --adspfw` gave your phone's own `adsp.mdt`; without it nothing starts |
 | `veuxspk=1` | 0 | 15 s after boot: scan the speaker amplifiers' I2C bus (gpio25/26) and read their chip ids; writes nothing |
-| `veuxmodem=1` | 0 | start the modem from the phone's own `modem_a` partition (read only), 180 s after boot |
+| `veuxmodem=1` | 1 (default) | start the modem from the phone's own `modem_a` partition (read only), as soon as the ADSP is up (about a minute after boot; `veuxdspwait=1`: 180 s) |
 | `veuxefs=0` | 1 | with the modem: its EFS (`modem_fs1`, `modem_fs2`) blank in RAM instead of read from the phone's own `modemst1`/`modemst2` (xnu 0034; read-only, in RAM, never written back). With blank copies the modem takes the whole phone to Qualcomm's crash dump mode |
 | `veuxsimtag=N` | 2 | the modem's single-SIM tag (Xiaomi's rmtfs request 0x7): 2 dual SIM, 1 single SIM (xnu 0025) |
 | `veuxmsslow=1` | 0 | 1.5 s before every packet to the modem, so each step reaches the disk log before the modem goes on (to find where it stops) |
 | `veuxrmtfspa=ADDR` | 0xc6000000 | with the modem: where the rmtfs shared buffer goes when no contiguous memory below 4 GiB is free (the modem uses 32-bit addresses) |
 | `veuxtftpblk=N` | 1024 | the largest TFTP block given to the modem (8-4096) |
 | `veuxwlan=1` | 0 | with the modem: drive the WLAN firmware's WLFW service when it comes up (host caps, MSA, board data from modem_a, mission mode) |
-| `veuxwlan=2` | 0 | also the radio and iOS's Wi-Fi: copy engines, scans, the station (WPA2 in the kernel), en0 and wifid's calls. Ready about 3 minutes after boot (the modem starts first). k117: joins a WPA2 network from Settings |
+| `veuxwlan=2` | 2 (default) | also the radio and iOS's Wi-Fi: copy engines, scans, the station (WPA2 in the kernel), en0 and wifid's calls. Ready about 3 minutes after boot (the modem starts first). k117: joins a WPA2 network from Settings |
 | `veuxwlanactive=1` | 0 | with `veuxwlan=2`: active scans (probe requests). k119: no more networks than passive, and Bluetooth much worse |
 | `veuxwlanfloor=-N` | -80 | with `veuxwlan=2`: the weakest signal (dBm) wifid is told is worth joining |
 | `veuxwlanwatch=N` | 0 | with `veuxwlan=2`: stop driving the radio after N seconds (0: never) |
