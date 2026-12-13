@@ -2664,3 +2664,109 @@ diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_
  #ifdef ARM64_BOARD_CONFIG_VMAPPLE
  #include <pexpert/arm64/VMAPPLE.h>
  
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -390,6 +390,92 @@ PE_slide_devicetree(vm_offset_t slide)
+ 	SecureDTInit(PE_state.deviceTreeHead, PE_state.deviceTreeSize);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++/* whether the boot line names this boot-arg (as its own word, with or without a value) */
++static bool
++veux_line_has(const char *line, const char *name, size_t len)
++{
++	for (const char *t = line; *t != 0;) {
++		while (*t == ' ' || *t == '\t') {
++			t++;
++		}
++		const char *n = *t == '-' ? t + 1 : t;
++		if (strncmp(n, name, len) == 0 && (n[len] == 0 || n[len] == '=' || n[len] == ' ' || n[len] == '\t')) {
++			return true;
++		}
++		while (*t != 0 && *t != ' ' && *t != '\t') {
++			t++;
++		}
++	}
++	return false;
++}
++
++/* whether the boot line has this exact word (as "veuxmetal=0") */
++static bool
++veux_line_word(const char *line, const char *word)
++{
++	size_t len = strlen(word);
++	for (const char *t = line; *t != 0;) {
++		while (*t == ' ' || *t == '\t') {
++			t++;
++		}
++		if (strncmp(t, word, len) == 0 && (t[len] == 0 || t[len] == ' ' || t[len] == '\t')) {
++			return true;
++		}
++		while (*t != 0 && *t != ' ' && *t != '\t') {
++			t++;
++		}
++	}
++	return false;
++}
++
++/*
++ * (veux) What works is on without a boot-arg: each of these the boot line does not name is added at its end, before
++ * anything reads it, so the kernel's drivers and the programs that read kern.bootargs (ArcturusEngine's metal_ws and
++ * metal_procs) see the same line. A boot-arg on the line wins (the first one counts); veuxdefaults=0 adds none.
++ * Metal's two only when veuxmetal is not turned off.
++ */
++static void
++veux_default_bootargs(boot_args *ba)
++{
++	static const char *const defs[] = {
++		"veuxmetal=1", "metal_ws=1", "metal_procs=com.apple.WebKit.GPU", "veuxfbflip=1", "veuxmodem=1", "veuxwlan=2",
++		/*
++		 * (step 42) the rest of what every boot since k100 has had on its line: the root on UFS read-write, no
++		 * console text on the panel, the touch's raw range, the clock's offset, the GPU (mode 4, its zap shader),
++		 * the disk log every second, standard charging, Metal in every app (k124: 26 fps, the user: apps work),
++		 * and launchd's and the watchdog's settings this unsigned system boots with.
++		 */
++		"rd=ufsroot0", "ufsrw=1", "rootrw=1", "veuxfb_noconsole=1", "veuxtouchrawx=8640", "veuxtouchrawy=19200",
++		"veuxrtcoffset=1642597748", "veuxgpu=4", "veuxzap=1", "ufslogsecs=1", "veuxcharge=2", "metal_all=1",
++		"unentitled_ios_sim_launch=1", "ignition_level=1", "wdt_test=no_user_checkin", "launchd_unsecure_cache=1",
++		"wdt=-1",
++	};
++	char *line = ba->CommandLine;
++	if (veux_line_word(line, "veuxdefaults=0")) {
++		return;
++	}
++	bool metal_off = veux_line_word(line, "veuxmetal=0");
++	for (unsigned i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
++		size_t len = 0;
++		while (defs[i][len] != 0 && defs[i][len] != '=') {
++			len++;
++		}
++		if (veux_line_has(line, defs[i], len) || (metal_off && strncmp(defs[i], "metal_", 6) == 0)) {
++			continue;
++		}
++		size_t used = strnlen(line, BOOT_LINE_LENGTH);
++		if (used + 1 + strlen(defs[i]) + 1 > BOOT_LINE_LENGTH) {
++			break;          /* no room: the rest stay off */
++		}
++		if (used != 0) {
++			line[used++] = ' ';
++		}
++		strlcpy(line + used, defs[i], BOOT_LINE_LENGTH - used);
++	}
++}
++#endif
++
+ void
+ PE_init_platform(boolean_t vm_initialized, void *args)
+ {
+@@ -401,6 +487,9 @@ PE_init_platform(boolean_t vm_initialized, void *args)
+ 	if (PE_state.initialized == FALSE) {
+ 		PE_state.initialized = TRUE;
+ 		PE_state.bootArgs = boot_args_ptr;
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++		veux_default_bootargs(boot_args_ptr);
++#endif
+ 		PE_state.deviceTreeHead = boot_args_ptr->deviceTreeP;
+ 		PE_state.deviceTreeSize = boot_args_ptr->deviceTreeLength;
+ 		PE_state.video.v_baseAddr = boot_args_ptr->Video.v_baseAddr;

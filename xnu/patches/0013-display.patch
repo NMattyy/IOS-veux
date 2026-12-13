@@ -2,7 +2,7 @@ diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebu
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
-@@ -0,0 +1,1940 @@
+@@ -0,0 +1,2108 @@
 +/*
 + * Built-in IOMobileFramebuffer for VEUX: the ABL's continuous-splash
 + * framebuffer (1080x2400 a8r8g8b8 in RAM, the panel scans it out by
@@ -99,18 +99,22 @@ new file mode 100644
 +static uint32_t veux_fb_sel_count[96];     /* (xnu 0042) SwapWait over a minute */
 +
 +static bool
-+veux_fb_gpu_idle(unsigned ms)
++veux_fb_gpu_seq_done(uint32_t seq, unsigned ms)
 +{
 +	if (!veux_fb_gpuwait) {
 +		return true;
 +	}
-+	uint32_t seq = veux_gpu_submitted();
 +	if (seq == 0 || veux_gpu_done(seq)) {
 +		return true;
 +	}
++	/* 1 ms in short steps, then 1 ms sleeps: the presenter no longer holds a core while the GPU draws */
 +	uint64_t t0 = mach_absolute_time(), ns;
-+	for (unsigned i = 0; i < ms * 4u; i++) {
-+		IODelay(250);
++	for (unsigned i = 0; i < 10u + ms; i++) {
++		if (i < 10u) {
++			IODelay(100);
++		} else {
++			IOSleep(1);
++		}
 +		if (veux_gpu_done(seq)) {
 +			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 +			veux_fb_gpu_waits++;
@@ -120,6 +124,12 @@ new file mode 100644
 +	}
 +	veux_fb_gpu_late++;
 +	return false;
++}
++
++static bool
++veux_fb_gpu_idle(unsigned ms)
++{
++	return veux_fb_gpu_seq_done(veux_gpu_submitted(), ms);
 +}
 +
 +struct VeuxScaleJob {
@@ -132,6 +142,7 @@ new file mode 100644
 +	uint32_t py0, py1;
 +};
 +#include <sys/proc.h>
++extern "C" void veux_cpu_display(int off);
 +extern "C" int veux_verbose(void);  /* osfmk/console/serial_console.c */
 +
 +enum {
@@ -231,10 +242,12 @@ new file mode 100644
 +	IOLock            *fBlLock;
 +	uint32_t           fBlWant, fBlHave, fBlFails;
 +	bool               fBlReq;
++	int                fPanelSleepWant, fPanelSleepHave;   /* (step 29) DCS sleep in/out with the display off/on */
 +	bool               fBlService;  /* AppleARMBacklight published: it alone drives the panel */
 +	void presentScaled(VeuxSurface *s, int32_t sx, int32_t sy, int32_t dx, int32_t dy, int32_t w, int32_t h);
 +	/* (step 31) zero-copy present: the display's VIG0 pipe scans out a scanout-pool surface, QSEED3 scales it */
 +	bool          fFlip;          /* veuxfbflip=1 and the pipeline as expected */
++	bool          fLastFlipped;   /* (veux) the last frame presented was flipped, not copied */
 +	bool          fFlipped;       /* VIG0 is on a pool surface now (not on the panel memory) */
 +	bool          fFlipGeom;      /* the scaled geometry is written (only addresses change after) */
 +	volatile uint8_t *fMdp;       /* MDSS 0x05e00000 */
@@ -249,6 +262,7 @@ new file mode 100644
 +	bool dsiDcs(const uint8_t *payload, uint32_t len);
 +	void blSet(uint32_t level);
 +	static void blLoop(void *arg);
++	void panelSleep(bool sleep);
 +	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
 +
 +	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
@@ -385,7 +399,98 @@ new file mode 100644
 +		}
 +		fb->fBlReq = false;
 +		uint32_t want = fb->fBlWant;
++		int sleepWant = fb->fPanelSleepWant;
 +		IOLockUnlock(fb->fBlLock);
++		if (sleepWant != fb->fPanelSleepHave && fb->fBlFails < 3) {
++			/*
++			 * (step 29) the panel asleep while the display is off, as Android's suspend does (MIPI DCS display off
++			 * 0x28, then enter sleep 0x10; back: exit sleep 0x11, 120 ms, display on 0x29), instead of an AMOLED
++			 * showing black all night. The video stream keeps going; the panel ignores it while asleep.
++			 */
++			static const uint8_t off1[1] = { 0x28 }, off2[1] = { 0x10 }, on1[1] = { 0x11 }, on2[1] = { 0x29 };
++			bool ok;
++			if (sleepWant) {
++				ok = fb->dsiDcs(off1, 1);
++				IOSleep(20);
++				ok = fb->dsiDcs(off2, 1) && ok;
++				IOSleep(120);
++			} else {
++				ok = fb->dsiDcs(on1, 1);
++				IOSleep(120);
++				/*
++				 * (step 34) brightness control on again (WRCTRLD 0x53 = 0x20, BCTRL), as the panel's on-command does
++				 * before 0x51 and 0x29: after sleep out the panel ignored 0x51 (k126, the user's video: the slider low,
++				 * the screen bright)
++				 */
++				/*
++				 * (step 41) the rest of the panel's on-command (the device tree's qcom,mdss-dsi-on-command for "xiaomi
++				 * k6s 38 0c 0a", between 0x11 and 0x53) again, as Android's resume does: the Samsung controller's
++				 * settings behind the F0/FC unlocks (gamma, ELVSS, the brightness path) are lost in sleep, and 0x53 and
++				 * 0x51 alone left the slider without effect after a wake (k126-k129, the user). Only the DSC picture
++				 * parameters (0x9e, 90 bytes) are not sent: the picture comes back without them.
++				 */
++				static const struct { uint8_t n; uint8_t b[8]; } oncmd[] = {
++					{ 3, { 0xf0, 0x5a, 0x5a } },
++					{ 3, { 0xb2, 0x01, 0x31 } },
++					{ 6, { 0xdf, 0x09, 0x30, 0x95, 0x46, 0xe9 } },
++					{ 3, { 0xf0, 0xa5, 0xa5 } },
++					{ 2, { 0x9d, 0x01 } },
++					{ 3, { 0xf0, 0x5a, 0x5a } },
++					{ 2, { 0x60, 0x21 } },
++					{ 2, { 0xf7, 0x0b } },
++					{ 3, { 0xf0, 0xa5, 0xa5 } },
++					{ 3, { 0xf0, 0x5a, 0x5a } },
++					{ 4, { 0xb0, 0x00, 0x15, 0xf6 } },
++					{ 2, { 0xf6, 0xf0 } },
++					{ 4, { 0xb0, 0x00, 0x28, 0xf6 } },
++					{ 2, { 0xf6, 0xf0 } },
++					{ 4, { 0xb0, 0x00, 0x3b, 0xf6 } },
++					{ 2, { 0xf6, 0xf0 } },
++					{ 4, { 0xb0, 0x00, 0x0a, 0xf4 } },
++					{ 2, { 0xf4, 0x98 } },
++					{ 4, { 0xb0, 0x00, 0x11, 0xf4 } },
++					{ 2, { 0xf4, 0xee } },
++					{ 4, { 0xb0, 0x00, 0x18, 0xb2 } },
++					{ 2, { 0xb2, 0x1c } },
++					{ 3, { 0xfc, 0x5a, 0x5a } },
++					{ 4, { 0xb0, 0x00, 0x11, 0xfe } },
++					{ 2, { 0xfe, 0x00 } },
++					{ 3, { 0xfc, 0xa5, 0xa5 } },
++					{ 4, { 0xb0, 0x00, 0x0d, 0xb2 } },
++					{ 2, { 0xb2, 0x20 } },
++					{ 4, { 0xb0, 0x00, 0x0c, 0xb2 } },
++					{ 2, { 0xb2, 0x30 } },
++					{ 2, { 0xf7, 0x0b } },
++					{ 3, { 0xf0, 0xa5, 0xa5 } },
++					{ 3, { 0xf0, 0x5a, 0x5a } },
++					{ 3, { 0xfc, 0x5a, 0x5a } },
++					{ 4, { 0xed, 0x01, 0xcd, 0x00 } },
++					{ 2, { 0xe1, 0x93 } },
++					{ 4, { 0xb0, 0x00, 0x06, 0xf4 } },
++					{ 2, { 0xf4, 0x1f } },
++					{ 3, { 0xf0, 0xa5, 0xa5 } },
++					{ 3, { 0xfc, 0xa5, 0xa5 } }
++				};
++				for (unsigned i = 0; i < sizeof(oncmd) / sizeof(oncmd[0]); i++) {
++					ok = fb->dsiDcs(oncmd[i].b, oncmd[i].n) && ok;
++				}
++				static const uint8_t bctrl[2] = { 0x53, 0x20 };
++				ok = fb->dsiDcs(bctrl, 2) && ok;
++				if (fb->fBlWant != 0) {
++					uint8_t lv[3] = { 0x51, (uint8_t)(fb->fBlWant >> 8), (uint8_t)fb->fBlWant };
++					ok = fb->dsiDcs(lv, 3) && ok;
++				}
++				ok = fb->dsiDcs(on2, 1) && ok;
++				IOSleep(20);
++				fb->fBlHave = 0;        /* the level again after the wake */
++			}
++			fb->fPanelSleepHave = sleepWant;
++			IOLog("VEUX BL: panel %s: %s\n", sleepWant ? "asleep (DCS 28, 10)" : "awake (DCS 11, 29)",
++			    ok ? "sent" : "NO DMA DONE");
++		}
++		if (fb->fPanelSleepHave) {
++			continue;
++		}
 +		if (want == fb->fBlHave || fb->fBlFails >= 3) {
 +			continue;
 +		}
@@ -404,6 +509,25 @@ new file mode 100644
 +		}
 +		IODelay(16000);         /* at most one command a frame; later requests coalesce */
 +	}
++}
++
++void
++AppleCLCD::panelSleep(bool sleep)
++{
++	static int on = -1;
++	if (on < 0) {
++		int v = 1;
++		PE_parse_boot_argn("veuxpanelsleep", &v, sizeof(v));
++		on = v ? 1 : 0;
++	}
++	if (fBlLock == NULL || !on) {
++		return;
++	}
++	IOLockLock(fBlLock);
++	fPanelSleepWant = sleep ? 1 : 0;
++	fBlReq = true;
++	IOLockWakeup(fBlLock, &fBlReq, false);
++	IOLockUnlock(fBlLock);
 +}
 +
 +void
@@ -430,6 +554,7 @@ new file mode 100644
 +	fBlWant = fBlHave = fBlFails = 0;
 +	fBlReq = false;
 +	fBlService = false;
++	fPanelSleepWant = fPanelSleepHave = 0;
 +	PE_parse_boot_argn("veuxbl", &on, sizeof(on));
 +	if (!on) {
 +		return false;
@@ -785,7 +910,7 @@ new file mode 100644
 +		IOLog("VEUX FB: no vsync timer\n");
 +		return false;
 +	}
-+	uint32_t hz = 10;
++	uint32_t hz = 30;       /* (veux) 30 by default, as the standard line had it */
 +	PE_parse_boot_argn("veuxfb_hz", &hz, sizeof(hz));
 +	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
 +	/*
@@ -842,7 +967,19 @@ new file mode 100644
 +
 +	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 +	setProperty("external", false);
-+	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	/* (step 38) a dictionary, as IOMFB's: VideoToolbox (FigGetAlignmentForIOSurfaceOutputToDisplayService) reads
++	 * PlaneBaseAlignmentLinear from it, and a number here made mediaserverd throw (-[__NSCFNumber objectForKey:]) on
++	 * every video (k129, YouTube in Safari). */
++	{
++		OSDictionary *al = OSDictionary::withCapacity(1);
++		OSNumber *n = OSNumber::withNumber(64ULL, 32);
++		if (al && n) {
++			al->setObject("PlaneBaseAlignmentLinear", n);
++			setProperty("DisplayPipePlaneBaseAlignment", al);
++		}
++		OSSafeReleaseNULL(n);
++		OSSafeReleaseNULL(al);
++	}
 +	/*
 +	 * The display's UUID. With Metal (metal_ws=1) backboardd builds the IOMFB display and reads IOMFBUUID (QuartzCore
 +	 * reads it too); system gestures come through touch streams named by display UUID (BKSTouchStream
@@ -1263,8 +1400,35 @@ new file mode 100644
 +			IOLockSleep(fb->fLock, &fb->fDirty, THREAD_UNINT);
 +		}
 +		IOLockUnlock(fb->fLock);
-+		/* the GPU's work up to now (this frame's drawing) done before the copy; then the latest swap */
-+		(void)veux_fb_gpu_idle(100);
++		/*
++		 * The GPU's work on this frame done before it is shown; then the latest swap. (veux) Only the submissions
++		 * that used the swap's surface (its gpuSeq), not every client's: k121, 7.7-11.5 ms a frame waited for all of
++		 * the GPU, Safari's work too. A frame swapped meanwhile is waited for in turn (at most 3). veuxfbgpuall=1:
++		 * all of the GPU, as before.
++		 */
++		static int all = -1;
++		if (all < 0) {
++			int v = 0;
++			(void)PE_parse_boot_argn("veuxfbgpuall", &v, sizeof(v));
++			all = v ? 1 : 0;
++		}
++		if (all) {
++			(void)veux_fb_gpu_idle(100);
++		}
++		uint32_t waited_for = 0;
++		for (int round = 0; !all && round < 3; round++) {
++			IOLockLock(fb->fLock);
++			uint32_t sid = get32(fb->fPending, 0x54), swap = get32(fb->fPending, 0x50);
++			IOLockUnlock(fb->fLock);
++			if (swap == waited_for) {
++				break;
++			}
++			VeuxSurface *ws = sid != 0 ? veux_surface_copy(sid) : NULL;
++			uint32_t seq = ws != NULL ? ws->gpuSeq : veux_gpu_submitted();
++			OSSafeReleaseNULL(ws);
++			(void)veux_fb_gpu_seq_done(seq, 100);
++			waited_for = swap;
++		}
 +		IOLockLock(fb->fLock);
 +		memcpy(rec, fb->fPending, VEUX_FB_SWAP_REC_SIZE);
 +		fb->fDirty = false;
@@ -1283,7 +1447,8 @@ new file mode 100644
 +		}
 +		IOLockWakeup(fb->fLock, &fb->fShownSwap, false);
 +		IOLockUnlock(fb->fLock);
-+		if (fb->fCopyGapAbs != 0 && mach_absolute_time() < t0 + fb->fCopyGapAbs) {
++		/* (veux) the gap is for the CPU copy only: a flipped frame is paced by the panel's own latch */
++		if (!fb->fLastFlipped && fb->fCopyGapAbs != 0 && mach_absolute_time() < t0 + fb->fCopyGapAbs) {
 +			clock_delay_until(t0 + fb->fCopyGapAbs);
 +		}
 +	}
@@ -1589,6 +1754,7 @@ new file mode 100644
 +		bool done = why == NULL && fFlip && flipTo(fs, pa);
 +		IOLockUnlock(fFlipLock);
 +		OSSafeReleaseNULL(fs);
++		fLastFlipped = done;
 +		if (done) {
 +			return;
 +		}
@@ -1853,6 +2019,8 @@ new file mode 100644
 +			}
 +			IOLockUnlock(fFB->fLock);
 +			IOLog("VEUX FB: display %s\n", off ? "off" : "on");
++			veux_cpu_display(off ? 1 : 0);
++			fFB->panelSleep(off);   /* (step 29) */  /* (step 28) bsd/dev/veux_thermal.c: the CPU clock with the display off */
 +		}
 +		break;
 +	case kVeuxFBSwapWait: {
@@ -1947,7 +2115,7 @@ diff --git a/iokit/Kernel/arm/VeuxSurface.cpp b/iokit/Kernel/arm/VeuxSurface.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/VeuxSurface.cpp
-@@ -0,0 +1,1084 @@
+@@ -0,0 +1,1106 @@
 +/*
 + * Built-in IOSurface for VEUX.
 + *
@@ -2465,7 +2633,12 @@ new file mode 100644
 +		alloc = end;
 +	}
 +	alloc = round_page(alloc);
-+	if (alloc == 0 || alloc > VEUX_SURFACE_MAX_ALLOC) {
++	if (alloc == 0) {
++		/* (step 39) a 0x0 surface (PosterBoard's, 'RGhA', for the wallpapers, k124-k129) gets one page, as a
++		 * placeholder its owner sizes later, instead of a refusal that left the wallpapers empty */
++		alloc = PAGE_SIZE;
++	}
++	if (alloc > VEUX_SURFACE_MAX_ALLOC) {
 +		return kIOReturnNoMemory;
 +	}
 +	s->allocSize = (uint32_t)alloc;
@@ -2860,6 +3033,23 @@ new file mode 100644
 +		IOLog("VEUX SURF: %s create id %u %ux%u fmt 0x%x bpe %u bpr %u planes %u size %u keys %u -> 0x%x\n",
 +		    name, s->id, s->width, s->height, s->pixelFormat, s->bytesPerElement,
 +		    s->bytesPerRow, s->planeCount, s->allocSize, props->getCount(), ret);
++		/* (step 35) a refused one: every key with its value (numbers) or its type, to see what the caller asks for */
++		static unsigned keys_logged;
++		if (ret != kIOReturnSuccess && keys_logged < 12) {
++			keys_logged++;
++			OSCollectionIterator *it = OSCollectionIterator::withCollection(props);
++			OSSymbol *k;
++			while (it != NULL && (k = OSDynamicCast(OSSymbol, it->getNextObject())) != NULL) {
++				OSObject *v = props->getObject(k);
++				OSNumber *num = OSDynamicCast(OSNumber, v);
++				if (num != NULL) {
++					IOLog("VEUX SURF:   %s = %llu\n", k->getCStringNoCopy(), num->unsigned64BitValue());
++				} else {
++					IOLog("VEUX SURF:   %s: %s\n", k->getCStringNoCopy(), v != NULL ? v->getMetaClass()->getClassName() : "?");
++				}
++			}
++			OSSafeReleaseNULL(it);
++		}
 +	}
 +	props->release();
 +	if (ret != kIOReturnSuccess) {
@@ -3036,7 +3226,7 @@ diff --git a/iokit/Kernel/arm/VeuxSurface.h b/iokit/Kernel/arm/VeuxSurface.h
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/VeuxSurface.h
-@@ -0,0 +1,79 @@
+@@ -0,0 +1,80 @@
 +/*
 + * Built-in IOSurface for VEUX (see VeuxSurface.cpp).
 + *
@@ -3079,6 +3269,7 @@ new file mode 100644
 +	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
 +	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
 +	uint8_t                   poolSlot;     /* (step 31) 1 + its scanout pool buffer, 0: none */
++	volatile uint32_t         gpuSeq;       /* (veux) the last GPU submission that used it (HakiosGPU) */
 +	uint64_t                  bornAt;       /* (step 40) mach time of creation, display-sized surfaces */
 +
 +	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }

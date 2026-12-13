@@ -2,7 +2,7 @@ diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/veux_gpu.c
-@@ -0,0 +1,1682 @@
+@@ -0,0 +1,1892 @@
 +/*
 + * veux Adreno 619 (holi, chip id 0x06010901), GPU bring-up step 1: a
 + * READ-ONLY probe of the GPU's clocks and power domains as the bootloader
@@ -337,12 +337,20 @@ new file mode 100644
 + * k66; Linux gives the A619 ADRENO_QUIRK_4GB_VA (its GPU addresses below 4 GiB), and on k65 a compute shader's stores
 + * through a buffer at 0x40_xxxx_xxxx never landed, while the command processor's own copies there did.
 + */
-+#define GMMU_USER_VA	0x40000000ull
-+#define GMMU_L3_MAX	512			/* up to 512 level 3 tables (made on demand): 1 GiB of 4 KiB pages */
++/*
++ * (step 36) 1.75 GiB: from 256 MiB up to 2 GiB, the two level-1 slots below the identity blocks (each its own level 2
++ * table). With Metal in every app (metal_all=1) the 1 GiB from 1 GiB ran out (k126, YouTube in Safari: "GPU addresses
++ * full", WebKit's textures refused). The first 256 MiB stay unmapped: GMEM is routed at 0x100000 (UCHE_GMEM_RANGE).
++ * GMMU_USER_VA is now the tables' base (0): the level 3 tables are indexed by GPU address / 2 MiB.
++ */
++#define GMMU_USER_VA	0x0ull
++#define GMMU_USER_LO	0x10000000ull
++#define GMMU_USER_HI	0x80000000ull
++#define GMMU_L3_MAX	1024			/* up to 1024 level 3 tables (made on demand): 2 GiB of 4 KiB pages */
 +static struct {
 +	bool on;
-+	uint64_t *l1, *l2, *l3[GMMU_L3_MAX];
-+	uint64_t l1_pa, l2_pa, l3_pa[GMMU_L3_MAX];
++	uint64_t *l1, *l2x[2], *l3[GMMU_L3_MAX];
++	uint64_t l1_pa, l2x_pa[2], l3_pa[GMMU_L3_MAX];
 +	vm_offset_t cb;
 +	bool ib_ok;	/* the CP fetched a command buffer through the tables (mmu test 2) */
 +} gmmu;
@@ -372,20 +380,24 @@ new file mode 100644
 +	gmmu_step("tables");
 +	gmmu.cb = cb;
 +	gmmu.l1 = (uint64_t *)gpu_contig(0x1000, &gmmu.l1_pa);
-+	gmmu.l2 = (uint64_t *)gpu_contig(0x1000, &gmmu.l2_pa);
-+	if (!gmmu.l1 || !gmmu.l2) {
++	gmmu.l2x[0] = (uint64_t *)gpu_contig(0x1000, &gmmu.l2x_pa[0]);
++	gmmu.l2x[1] = (uint64_t *)gpu_contig(0x1000, &gmmu.l2x_pa[1]);
++	if (!gmmu.l1 || !gmmu.l2x[0] || !gmmu.l2x[1]) {
 +		printf("VEUX GPU: mmu: no memory for tables\n");
 +		return false;
 +	}
 +	bzero(gmmu.l1, 0x1000);
-+	bzero(gmmu.l2, 0x1000);
++	bzero(gmmu.l2x[0], 0x1000);
++	bzero(gmmu.l2x[1], 0x1000);
 +	/* Block: AF (10), SH outer (2 << 8), AP[1:0] = 01 RW at any level (1 << 6), AttrIndx 0, type 01. */
 +	for (uint64_t gb = 2; gb < 16; gb++) {
 +		gmmu.l1[gb] = (gb << 30) | (1ull << 10) | (2ull << 8) | (1ull << 6) | 1ull;
 +	}
-+	gmmu.l1[GMMU_USER_VA >> 30] = gmmu.l2_pa | 3ull;	/* table */
++	gmmu.l1[0] = gmmu.l2x_pa[0] | 3ull;	/* tables: 0-1 GiB, 1-2 GiB */
++	gmmu.l1[1] = gmmu.l2x_pa[1] | 3ull;
 +	flush_dcache((vm_offset_t)gmmu.l1, 0x1000, 0);
-+	flush_dcache((vm_offset_t)gmmu.l2, 0x1000, 0);
++	flush_dcache((vm_offset_t)gmmu.l2x[0], 0x1000, 0);
++	flush_dcache((vm_offset_t)gmmu.l2x[1], 0x1000, 0);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	gmmu_step("registers (translation still off)");
 +	gpu_wr(cb, 0x0, 0);					/* SCTLR: off while programming */
@@ -434,8 +446,7 @@ new file mode 100644
 +bool
 +veux_gpu_map(uint64_t va, uint64_t pa, uint64_t size, bool read_only)
 +{
-+	if (!gmmu.on || (va & 0xfffu) || (pa & 0xfffu) || va < GMMU_USER_VA ||
-+	    va + size > GMMU_USER_VA + (uint64_t)GMMU_L3_MAX * (2ull << 20)) {
++	if (!gmmu.on || (va & 0xfffu) || (pa & 0xfffu) || va < GMMU_USER_LO || va + size > GMMU_USER_HI) {
 +		return false;
 +	}
 +	for (uint64_t o = 0; o < size; o += 0x1000) {
@@ -448,8 +459,8 @@ new file mode 100644
 +			}
 +			bzero(gmmu.l3[i2], 0x1000);
 +			flush_dcache((vm_offset_t)gmmu.l3[i2], 0x1000, 0);
-+			gmmu.l2[i2] = gmmu.l3_pa[i2] | 3ull;
-+			flush_dcache((vm_offset_t)&gmmu.l2[i2], 8, 0);
++			gmmu.l2x[i2 >> 9][i2 & 511u] = gmmu.l3_pa[i2] | 3ull;
++			flush_dcache((vm_offset_t)&gmmu.l2x[i2 >> 9][i2 & 511u], 8, 0);
 +		}
 +		/* Page: AF, SH outer, AP 01 (RW) or 11 (RO), AttrIndx 0, type 11. */
 +		gmmu.l3[i2][i3] = (pa + o) | (1ull << 10) | (2ull << 8) | ((read_only ? 3ull : 1ull) << 6) | 3ull;
@@ -463,7 +474,7 @@ new file mode 100644
 +bool
 +veux_gpu_unmap(uint64_t va, uint64_t size)
 +{
-+	if (!gmmu.on || va < GMMU_USER_VA) {
++	if (!gmmu.on || va < GMMU_USER_LO || va >= GMMU_USER_HI) {
 +		return false;
 +	}
 +	for (uint64_t o = 0; o < size; o += 0x1000) {
@@ -487,7 +498,7 @@ new file mode 100644
 +	if (va >= 0x80000000ull && va < 0x400000000ull) {
 +		return va;
 +	}
-+	if (!gmmu.on || va < GMMU_USER_VA) {
++	if (!gmmu.on || va < GMMU_USER_LO || va >= GMMU_USER_HI) {
 +		return 0;
 +	}
 +	uint64_t off = va - GMMU_USER_VA;
@@ -505,7 +516,7 @@ new file mode 100644
 +	if (va >= 0x80000000ull && va < 0x400000000ull) {
 +		return 1;
 +	}
-+	if (!gmmu.on || va < GMMU_USER_VA) {
++	if (!gmmu.on || va < GMMU_USER_LO || va >= GMMU_USER_HI) {
 +		return 0;
 +	}
 +	uint64_t off = va - GMMU_USER_VA;
@@ -1505,6 +1516,197 @@ new file mode 100644
 +	return (v & 0x80000000u) ? "off" : "on";
 +}
 +
++/*
++ * ---- (step 32) the GPU's clock follows its load ----
++ *
++ * The levels of the phone's own device tree (qcom,gpu-pwrlevels, and Linux gpucc-sm6375's gfx3d table): 266, 390, 490,
++ * 650, 770, 840, 900 MHz, each with its GX rail level (RPM "rwgx" id 0, key "vlvl": 64 LOW_SVS ... 416 TURBO_L1). The
++ * speed bin fuse (QFPROM 0x1b46015) says how high this chip goes: 0x00/0xbe 900, 0xb1 840, others 650 here. A change is
++ * Linux's Lucid set_rate (alpha_pll_trion_set_rate): PLL0 at twice the clock (the RCG stays at even / 2), L and alpha
++ * written, PLL_UPDATE (MODE bit 22) latched, ALPHA_PLL_ACK_LATCH (bit 29) checked, the latch cleared, LOCK_DET (bit 31)
++ * waited for. Up: the rail first, then the clock; down: the clock first, then the rail. Above 650 MHz only when the
++ * RPM's vote is seen to raise the rail (PM6125 S8 VSET, read only, higher at the top level than at 650 MHz's);
++ * veuxgpuboost=0: never above 650. Load: every 2 ms whether the GPU has unfinished work; every 50 ms the share
++ * decides: from 85 % one level up (from 97 % two), under 35 % twice in a row one down. Display off: the lowest level.
++ * veuxgpugov=0: the fixed clock of veuxgpumhz, as before.
++ */
++extern bool veux_rpm_vote(uint32_t type, uint32_t id, uint32_t key, uint32_t value);
++extern int veux_display_is_off(void);
++extern int veux_verbose(void);
++#define RPM_RWGX	0x78677772u	/* "rwgx" */
++#define RPM_VLVL	0x6c766c76u	/* "vlvl" */
++
++static const struct { uint16_t mhz, lvl; } gg_lv[] = {
++	{266, 0x40}, {390, 0x80}, {490, 0xc0}, {650, 0x100}, {770, 0x140}, {840, 0x180}, {900, 0x1a0},
++};
++#define GG_N	(sizeof(gg_lv) / sizeof(gg_lv[0]))
++static struct {
++	int cur, max;
++	bool rpm;
++	uint32_t changes, fails, ticks_at[GG_N], windows;
++	uint64_t busy_sum, samples;
++} gg = { .cur = -1, .max = 3 };
++
++static unsigned
++gg_vset_mv(void)
++{
++	uint8_t lo = 0, hi = 0;
++	if (veux_spmi_read(1, 0x2940u, &lo) != 0 || veux_spmi_read(1, 0x2941u, &hi) != 0) {
++		return 0;
++	}
++	return ((unsigned)hi << 8) | lo;
++}
++
++static bool
++gg_pll(unsigned mhz)
++{
++	vm_offset_t cc = gpu_cc;
++	if (!cc) {
++		return false;
++	}
++	uint32_t pll_khz = 2u * mhz * 1000u;
++	uint32_t l_val = pll_khz / 19200u, alpha = (uint32_t)(((uint64_t)(pll_khz % 19200u) << 16) / 19200u);
++	gpu_wr(cc, 0x04, (gpu_rd(cc, 0x04) & ~0xffffu) | l_val);
++	gpu_wr(cc, 0x40, alpha);
++	gpu_wr(cc, 0x0, gpu_rd(cc, 0x0) | (1u << 22));          /* PLL_UPDATE */
++	bool acked = false;
++	for (unsigned t = 0; t < 50 && !acked; t++) {
++		IODelay(1);
++		acked = (gpu_rd(cc, 0x0) & (1u << 29)) != 0;   /* ALPHA_PLL_ACK_LATCH */
++	}
++	gpu_wr(cc, 0x0, gpu_rd(cc, 0x0) & ~(1u << 22));
++	bool ok;
++	(void)gpu_wait(cc, 0x0, 0x80000000u, 0x80000000u, 1500, &ok);
++	IODelay(100);
++	/*
++	 * (step 40) The boot's PLL setup sets PLL_UPDATE_BYPASS (MODE bit 21): the new L and alpha are taken without the
++	 * latch, so no ack comes (k129: mode 0xd8200005 on every change, "latch NOT acked", and the governor never moved).
++	 * Without an ack, the clock the GPU really runs at (its always-on counter over 10 ms) says whether it moved.
++	 */
++	uint32_t seen = 0;
++	if (!acked && ok && gpu_core) {
++		seen = gpu_mhz(gpu_core);
++		acked = seen + seen / 8u >= mhz && seen <= mhz + mhz / 8u;
++	}
++	if (!acked || !ok) {
++		gg.fails++;
++		if (gg.fails <= 8) {
++			printf("VEUX GPU: clock to %u MHz: %s (mode %#x, measured %u MHz)\n", mhz,
++			    !ok ? "NO LOCK" : "not taken", gpu_rd(cc, 0x0), seen);
++		}
++	} else if (seen && gg.changes < 4) {
++		printf("VEUX GPU: clock to %u MHz: measured %u MHz (no latch ack: the update is bypassed)\n", mhz, seen);
++	}
++	return acked && ok;
++}
++
++static void
++gg_go(int idx)
++{
++	if (idx == gg.cur || idx < 0 || idx > gg.max) {
++		return;
++	}
++	if (idx > gg.cur && gg.rpm) {
++		(void)veux_rpm_vote(RPM_RWGX, 0, RPM_VLVL, gg_lv[idx].lvl);
++	}
++	if (!gg_pll(gg_lv[idx].mhz)) {
++		return;
++	}
++	int was = gg.cur;
++	gg.cur = idx;
++	gg.changes++;
++	if (idx < was && gg.rpm) {
++		(void)veux_rpm_vote(RPM_RWGX, 0, RPM_VLVL, gg_lv[idx].lvl);
++	}
++}
++
++static void
++gg_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	while (!veux_gpu_ready()) {
++		IOSleep(500);
++	}
++	IOSleep(5000);          /* the RPM channel opens 3 s after boot */
++	int boost = 1;
++	(void)PE_parse_boot_argn("veuxgpuboost", &boost, sizeof(boost));
++	unsigned bin = 0xffff;
++	vm_offset_t q = ml_io_map(0x01b46000u, 0x1000);
++	if (q) {
++		bin = (gpu_rd(q, 0x14) >> 8) & 0xffu;
++	}
++	int binmax = (bin == 0x00 || bin == 0xbe) ? 6 : bin == 0xb1 ? 5 : 3;
++	gg.rpm = veux_rpm_vote(RPM_RWGX, 0, RPM_VLVL, gg_lv[3].lvl);
++	unsigned mv_nom = gg_vset_mv(), mv_top = 0;
++	if (gg.rpm && boost && binmax > 3) {
++		(void)veux_rpm_vote(RPM_RWGX, 0, RPM_VLVL, gg_lv[binmax].lvl);
++		IODelay(2000);
++		mv_top = gg_vset_mv();
++		(void)veux_rpm_vote(RPM_RWGX, 0, RPM_VLVL, gg_lv[3].lvl);
++		if (mv_top > mv_nom && mv_nom != 0) {
++			gg.max = binmax;
++		}
++	}
++	printf("VEUX GPU: governor: speed bin %#x (up to %u MHz on this chip), RPM rail votes %s, rail %u mV at 650 MHz's level, "
++	    "%u mV at the top's: up to %u MHz\n", bin, gg_lv[binmax].mhz, gg.rpm ? "acked" : "NOT available", mv_nom, mv_top,
++	    gg_lv[gg.max].mhz);
++	if (gg_pll(gg_lv[3].mhz)) {
++		gg.cur = 3;
++	}
++	unsigned samples = 0, busy = 0, low = 0;
++	uint32_t last_log = 0;
++	for (;;) {
++		if (veux_display_is_off()) {
++			if (gg.cur > 0) {
++				gg_go(0);
++			}
++			samples = busy = low = 0;
++			IOSleep(100);
++			continue;
++		}
++		bool b = !veux_gpu_done(veux_gpu_submitted());
++		busy += b;
++		samples++;
++		if (samples >= 25) {
++			unsigned pct = busy * 100u / samples;
++			gg.busy_sum += pct;
++			gg.windows++;
++			if (gg.cur >= 0) {
++				gg.ticks_at[gg.cur]++;
++			}
++			if (pct >= 97) {
++				gg_go(gg.cur + 2 > gg.max ? gg.max : gg.cur + 2);
++				low = 0;
++			} else if (pct >= 85) {
++				gg_go(gg.cur + 1);
++				low = 0;
++			} else if (pct < 35) {
++				if (++low >= 2 && gg.cur > 0) {
++					gg_go(gg.cur - 1);
++					low = 0;
++				}
++			} else {
++				low = 0;
++			}
++			samples = busy = 0;
++			if (gg.windows - last_log >= (veux_verbose() ? 1200u : 12000u)) {     /* every 60 s / 10 min */
++				char line[160];
++				unsigned n = 0;
++				for (unsigned i = 0; i <= (unsigned)gg.max; i++) {
++					n += (unsigned)snprintf(line + n, sizeof(line) - n, " %u:%u%%", gg_lv[i].mhz,
++					    gg.ticks_at[i] * 100u / (gg.windows - last_log));
++					gg.ticks_at[i] = 0;
++				}
++				printf("VEUX GPU: governor: load avg %llu%%, %u changes, %u failed, now %u MHz, time per MHz:%s\n",
++				    gg.busy_sum / (gg.windows - last_log), gg.changes, gg.fails, gg.cur >= 0 ? gg_lv[gg.cur].mhz : 0, line);
++				gg.busy_sum = 0;
++				gg.changes = 0;
++				last_log = gg.windows;
++			}
++		}
++		IOSleep(2);
++	}
++}
++
 +void
 +veux_gpu_init(void)
 +{
@@ -1532,6 +1734,14 @@ new file mode 100644
 +	if (!on) {
 +		printf("VEUX GPU: disabled (veuxgpu=0)\n");
 +		return;
++	}
++	{
++		int gov = 1;    /* (step 40) on again: a change is checked by the measured clock */
++		thread_t gt;
++		(void)PE_parse_boot_argn("veuxgpugov", &gov, sizeof(gov));
++		if (gov && on >= 4 && kernel_thread_start(gg_thread, NULL, &gt) == KERN_SUCCESS) {
++			thread_deallocate(gt);
++		}
 +	}
 +	vm_offset_t gcc = ml_io_map(GPU_GCC_PA + 0x36000u, 0x1000);
 +	vm_offset_t gcc79 = ml_io_map(GPU_GCC_PA + 0x79000u, 0x1000);
@@ -2039,7 +2249,7 @@ diff --git a/iokit/Kernel/arm/VeuxHakiosGPU.cpp b/iokit/Kernel/arm/VeuxHakiosGPU
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
-@@ -0,0 +1,952 @@
+@@ -0,0 +1,956 @@
 +/*
 + * HakiosGPU on veux: the Adreno 619 for programs, with the interface of Linux's msm DRM driver the
 + * way HakiOS's kernel offers it (oosexgang/hakios-xnu-kernel, drivers/iokit/BoardGPU.cpp), so that
@@ -2151,8 +2361,8 @@ new file mode 100644
 +struct hakios_surface { uint32_t surface, handle; uint64_t size; uint32_t offset, rowBytes, width, height, pixelFormat, planes; };
 +#define HK_SURFACE_DESCRIBE 0xffffffffu         /* handle in: only describe the surface, no buffer */
 +
-+#define HK_VA_START     0x40000000ull           /* veux_gpu.c GMMU_USER_VA: below 4 GiB (A619, ADRENO_QUIRK_4GB_VA) */
-+#define HK_VA_PAGES     (262144u)               /* 1 GiB of 4 KiB pages (one level 2 table) */
++#define HK_VA_START     0x10000000ull           /* veux_gpu.c GMMU_USER_LO: below 4 GiB (A619, ADRENO_QUIRK_4GB_VA) */
++#define HK_VA_PAGES     (458752u)               /* (step 36) 1.75 GiB of 4 KiB pages, up to 2 GiB (GMMU_USER_HI) */
 +#define HK_BUFFERS      4096u
 +#define HK_BUFFER_MAX   (64ull << 20)
 +#define HK_CMDS         64u
@@ -2824,7 +3034,11 @@ new file mode 100644
 +	}
 +	if (fence) {
 +		for (uint32_t i = 0; i < nbos; i++) {
-+			find(bos[i].handle)->fence = fence;
++			Buffer *b = find(bos[i].handle);
++			b->fence = fence;
++			if (b->surf != NULL) {
++				b->surf->gpuSeq = fence;        /* the display waits for this one before showing it */
++			}
 +		}
 +		fLastFence = fence;
 +		r->fence = fence;

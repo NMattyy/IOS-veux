@@ -128,7 +128,7 @@ diff --git a/bsd/dev/veux_rpmglink.c b/bsd/dev/veux_rpmglink.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/veux_rpmglink.c
-@@ -0,0 +1,343 @@
+@@ -0,0 +1,370 @@
 +/*
 + * veux: requests to the RPM (resource power manager) over GLINK in its message RAM (vendor DT
 + * memory@045f0000, 0x7000; rpm-glink doorbell IPCC client 0 signal 0), on unless veuxbt=0.
@@ -151,6 +151,7 @@ new file mode 100644
 +#include <sys/systm.h>
 +#include <string.h>
 +#include <kern/thread.h>
++#include <kern/locks.h>
 +#include <pexpert/pexpert.h>
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
@@ -315,6 +316,9 @@ new file mode 100644
 +}
 +
 +static uint32_t msg_id;
++static bool rpm_open, rpm_quiet;
++static LCK_GRP_DECLARE(rpm_grp, "veux_rpm");
++static LCK_MTX_DECLARE(rpm_lock, &rpm_grp);
 +
 +/* One rpm_requests message: resource type/id, active set, KVPs (key, 4-byte value). Waits for the ack. */
 +static bool
@@ -327,6 +331,7 @@ new file mode 100644
 +		uint32_t msg_id, set, type, id, data_len;
 +		uint32_t key, size, value;
 +	} __attribute__((packed)) r;
++	lck_mtx_lock(&rpm_lock);
 +	bzero(&r, sizeof(r));
 +	r.g.cmd = 9;
 +	r.g.p1 = 1;
@@ -347,12 +352,16 @@ new file mode 100644
 +	for (int i = 0; i < 20; i++) {
 +		if (rx_next(&m, ack, sizeof(ack), &n, 50) && m.cmd == 9) {
 +			/* ack: service "msg", length, then msg id and an error string if any */
-+			printf("VEUX RPM: %s: ack %u bytes [%#x %#x %#x %#x]\n", what, n, ack[0], ack[1], n > 8 ? ack[2] : 0,
-+			    n > 12 ? ack[3] : 0);
++			if (!rpm_quiet) {
++				printf("VEUX RPM: %s: ack %u bytes [%#x %#x %#x %#x]\n", what, n, ack[0], ack[1], n > 8 ? ack[2] : 0,
++				    n > 12 ? ack[3] : 0);
++			}
++			lck_mtx_unlock(&rpm_lock);
 +			return true;
 +		}
 +	}
 +	printf("VEUX RPM: %s: no ack\n", what);
++	lck_mtx_unlock(&rpm_lock);
 +	return false;
 +}
 +
@@ -424,6 +433,7 @@ new file mode 100644
 +		return;
 +	}
 +	printf("VEUX RPM: rpm_requests open (rcid %u)\n", rcid);
++	rpm_open = true;
 +	static const struct { uint32_t type, id, uv; const char *name; } sup[] = {
 +		{ 0x61706d73u, 5, 984000, "smpa5 (BT smps)" },
 +		{ 0x616f646cu, 9, 1700000, "ldoa9 (BT io)" },
@@ -450,6 +460,23 @@ new file mode 100644
 +	all &= rpm_set(0x616b6c63u, 5, 0x62616e45u, 1, "rf_clk2");
 +	bt_ready = all;
 +	printf("VEUX RPM: Bluetooth supplies %s\n", all ? "on (acked)" : "NOT all acked");
++}
++
++/*
++ * (step 32) One request for other drivers (the GPU rail's level): false until rpm_requests is open, or without an ack.
++ * Not logged unless it fails.
++ */
++bool veux_rpm_vote(uint32_t type, uint32_t id, uint32_t key, uint32_t value);
++bool
++veux_rpm_vote(uint32_t type, uint32_t id, uint32_t key, uint32_t value)
++{
++	if (!rpm_open) {
++		return false;
++	}
++	rpm_quiet = true;
++	bool ok = rpm_set(type, id, key, value, "vote");
++	rpm_quiet = false;
++	return ok;
 +}
 +
 +bool

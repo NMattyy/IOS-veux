@@ -16,18 +16,18 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 | What | State |
 | --- | --- |
 | Boot to the lock screen and the Home Screen | Works; the first boot of a new root takes ~15-25 min, later boots about a minute (k95, 13/12/2026: SpringBoard starts 7.6 s after the kernel, the bootloader takes about 1 s) |
-| CPU | All 8 cores at full speed with `cpus=8` (2.2 GHz A78, 1.8 GHz A55), with a temperature limit |
+| CPU | All 8 cores; the clock follows the load (governor, k126), lower with the screen off; temperature limits |
 | GPU (Adreno 619), Metal | In progress: with `veuxmetal=1 metal_ws=1` iOS's interface is drawn by the GPU through Metal (HakiOS's Arcturus engine, `ARCTURUS=1` in the root build): lock screen, Control Center, Home Screen and Settings, no artifacts since k95 (seen by the user). About 20 frames a second in use (k121, 13/12/2026, the kernel's own count: 20.5-20.7 a second over a minute; the user: "20 fps at most"): the GPU runs at 532 MHz (`veuxgpumhz`), and with `veuxfbflip=1` the display shows backboardd's frames directly, with no CPU copy (k117: 717 flips, 0 copies). Safari draws through Metal with `metal_procs=com.apple.WebKit.GPU` (k117: pages show, with light artifacts that came from the GPU running out of addresses; the fix, xnu 0018, is not confirmed yet). Other apps still draw in software. Without the boot-args the CPU draws everything, as before |
 | Wi-Fi, Modem | In progress: the modem boots (`veuxmodem=1`), reads its EFS (read-only, in RAM) and runs the WLAN firmware. With `veuxwlan=2` the kernel brings the radio up and scans (5-7 networks heard, k113), and iOS's wifid runs and talks to the driver (k116). The user joined their WPA2 network from Settings and Safari loaded pages (k117). 2.4 GHz only (no 5 GHz yet), and Settings lists only the joined network although the radio hears 5-7 (k119). Mobile data and calls: not working |
-| Display | Works, brightness and auto-lock too (k110, k119); auto-brightness doesn't. About 20 fps (k121): with `veuxfbflip=1` every frame of backboardd's is shown directly, with no CPU copy (k117); turning the screen on and off is still rough (the user's video, k119) |
+| Display | Works, auto-lock too; about 26 fps with Metal in every app (k124). The panel sleeps with the screen off (k126) and a tap wakes it (k126). Brightness after a wake: fixed in k130, not yet seen; auto-brightness does not work |
 | Touch (Goodix GT9896) | Works |
 | Buttons (Power, Volume up, Volume down) | Work |
 | Bluetooth (Qualcomm WCN39xx) | Works: pairs with a phone and with headphones, which play audio (on by default, `veuxbt=0` turns it off). When the controller is up the kernel restarts SpringBoard once, so that the Control Center toggle works (a short restart during boot is normal). With Wi-Fi on (`veuxwlan=2`), devices connected late or not at all while scans were active (k119); with passive scans headphones connect, but play no sound while Wi-Fi is joined (k121) |
 | Battery level, Charging | Battery level and charger state work; normal charging works, fast charging doesn't |
 | Camera | Not working |
-| Sound, Mic | In progress: Bluetooth headphones play; the phone's own speaker and mic are not done |
+| Sound, Mic | In progress: Bluetooth headphones play; mediaserverd crashed on every video (fixed in k130, not yet seen); the speaker's DSP channel is opened (not yet seen); mic not done |
 | Vibration (AW8624) | Working: iOS haptics drive the motor (on by default, root built with `AUDIO=1`); on/off only, no waveform shaping |
-| Sensors | Not working (In progress) |
+| Sensors | Not working: the ADSP answers with no sensors (its registry over FastRPC is not done); the proximity sensor is behind it |
 | Temperatures | Work |
 | Date and time | Work |
 | Torch | Works: press Volume up + Volume down together to turn it on or off (iOS has no torch button here) |
@@ -140,7 +140,10 @@ python3 tools/mkadt.py shim/out/veux.adt --highmem
 python3 tools/mkpayload.py ci/veux-kernel/kernel.development.veux.unstripped shim/out/veux.adt shim/out/payload.bin \
     --logo ~/veux/ipsw/applelogo@3x~iphone.im4p \
     --gpufw ~/veux/gpu-fw/a630_sqe.fw --zapfw ~/veux/gpu-fw/a615_zap.mdt \
-    --cmdline 'debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 veuxfb_hz=30 veuxmetal=1 metal_ws=1'
+    --adspfw ~/veux/modem-fw/image/adsp.mdt \
+    --cmdline 'debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress'
+# Everything else is a kernel default (the root partition, Metal in every app, Wi-Fi, the GPU, standard charging...:
+# the list is in docs/boot-args.md, under veuxdefaults). A boot-arg written on this line wins over its default.
 (cd shim && ./build.sh ../shim/out/payload.bin)      # -> shim/out/shim-boot.img (~22 MB)
 python3 tools/unpack_bootv2.py shim/out/shim-boot.img shim/out/check && cmp shim/out/check/ramdisk shim/out/payload.bin
 ```

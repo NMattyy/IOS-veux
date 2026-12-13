@@ -2,7 +2,7 @@ diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/veux_smem.c
-@@ -0,0 +1,2837 @@
+@@ -0,0 +1,3034 @@
 +/*
 + * veux SMEM, step 1: READ-ONLY look at the memory the processors share (vendor DT smem@80900000,
 + * 0x200000; layout as Linux drivers/soc/qcom/smem.c and smp2p.c). The partition table "$TOC" is in
@@ -2221,6 +2221,142 @@ new file mode 100644
 +	}
 +}
 +
++/*
++ * (veux, step 26) The audio DSP's APR channel, "apr_audio_svc", on the ADSP edge, as a second GLINK channel (our lcid
++ * 2) beside IPCRTR, with its own intents and reassembly. Only with veuxaudio=1. The first step only asks the DSP's
++ * core service whether it is ready (AVCS_CMD_ADSP_EVENT_GET_STATE) and its framework version, as the Pixel 3 port's
++ * bsnd_apr_core_ready does (andyleenz/pixel3-ios 0187, MIT; the opcodes from Linux's q6core): the speaker path
++ * (AFE, ASM, ADM, the amplifiers) comes next.
++ */
++#define APR_LCID	2
++#define APR_HDR_SIZE	20u
++static struct {
++	int on;                 /* -1: not read yet */
++	uint32_t rcid;
++	bool remote_open, open_sent, open_acked, asked;
++	struct { uint32_t id, size; bool used; } ri[16];
++	unsigned ri_count;
++	uint8_t asm_buf[4096];
++	uint32_t asm_len;
++	uint32_t token, replies;
++} apr = { .on = -1 };
++
++static bool
++apr_enabled(void)
++{
++	if (apr.on < 0) {
++		int v = 0;
++		(void)PE_parse_boot_argn("veuxaudio", &v, sizeof(v));
++		apr.on = v ? 1 : 0;
++	}
++	return apr.on == 1 && strcmp(gl.label, "adsp") == 0;
++}
++
++static void
++apr_intents(uint32_t count, uint32_t size)
++{
++	struct { struct gl_msg m; uint32_t pair[2 * 4]; } __attribute__((packed)) m;
++	bzero(&m, sizeof(m));
++	m.m.cmd = 5;
++	m.m.p1 = APR_LCID;
++	m.m.p2 = count;
++	for (uint32_t i = 0; i < count && i < 4; i++) {
++		m.pair[2 * i] = size;
++		m.pair[2 * i + 1] = gl.next_intent++;
++	}
++	gl_tx(&m, (uint32_t)sizeof(struct gl_msg) + 8u * count, NULL, 0);
++}
++
++static bool
++apr_send(const void *data, uint32_t len)
++{
++	unsigned i;
++	for (i = 0; i < apr.ri_count; i++) {
++		if (!apr.ri[i].used && apr.ri[i].size >= len) {
++			break;
++		}
++	}
++	if (i == apr.ri_count) {
++		gl_cmd(7, APR_LCID, len);
++		printf("VEUX APR: no free DSP intent for %u bytes: asked for one\n", len);
++		return false;
++	}
++	struct { struct gl_msg m; uint32_t chunk, left; } __attribute__((packed)) h = { { 9, APR_LCID, apr.ri[i].id }, len, 0 };
++	apr.ri[i].used = true;
++	return gl_tx(&h, sizeof(h), data, len);
++}
++
++/* An APR command to the ADSP (domain 4) from APPS (domain 5): a sequenced command, 20-byte header, then the payload. */
++static bool
++apr_cmd(uint8_t svc, uint16_t dest_port, uint32_t opcode, const void *payload, uint32_t plen)
++{
++	uint8_t pkt[APR_HDR_SIZE + 64];
++	if (plen > 64) {
++		return false;
++	}
++	uint16_t field = 0x0250u, size = (uint16_t)(APR_HDR_SIZE + plen), port0 = 0;
++	uint32_t token = ++apr.token;
++	bzero(pkt, sizeof(pkt));
++	memcpy(pkt + 0, &field, 2);
++	memcpy(pkt + 2, &size, 2);
++	pkt[4] = svc;           /* src svc */
++	pkt[5] = 5;             /* src domain: APPS */
++	memcpy(pkt + 6, &port0, 2);
++	pkt[8] = svc;           /* dest svc */
++	pkt[9] = 4;             /* dest domain: ADSP */
++	memcpy(pkt + 10, &dest_port, 2);
++	memcpy(pkt + 12, &token, 4);
++	memcpy(pkt + 16, &opcode, 4);
++	if (plen) {
++		memcpy(pkt + APR_HDR_SIZE, payload, plen);
++	}
++	bool ok = apr_send(pkt, APR_HDR_SIZE + plen);
++	printf("VEUX APR: -> svc %u opcode %#x token %u (%u bytes): %s\n", svc, opcode, token, APR_HDR_SIZE + plen,
++	    ok ? "sent" : "NOT sent");
++	return ok;
++}
++
++/* the first questions, once the channel is open and the DSP has given us a buffer */
++static void
++apr_maybe_ask(void)
++{
++	if (apr.asked || !apr.open_acked || !apr.remote_open || apr.ri_count == 0) {
++		return;
++	}
++	apr.asked = true;
++	(void)apr_cmd(3, 0, 0x0001290Cu, NULL, 0);     /* CORE: AVCS_CMD_ADSP_EVENT_GET_STATE */
++}
++
++static void
++apr_rx(const uint8_t *p, uint32_t len)
++{
++	if (len < APR_HDR_SIZE) {
++		printf("VEUX APR: <- %u bytes, too short\n", len);
++		return;
++	}
++	uint32_t token, opcode, a0 = 0, a1 = 0;
++	memcpy(&token, p + 12, 4);
++	memcpy(&opcode, p + 16, 4);
++	if (len >= APR_HDR_SIZE + 4) {
++		memcpy(&a0, p + APR_HDR_SIZE, 4);
++	}
++	if (len >= APR_HDR_SIZE + 8) {
++		memcpy(&a1, p + APR_HDR_SIZE + 4, 4);
++	}
++	if (apr.replies++ < 32) {
++		printf("VEUX APR: <- svc %u port %u opcode %#x token %u, %u bytes: %#x %#x\n", p[4], (unsigned)(p[6] | (p[7] << 8)),
++		    opcode, token, len, a0, a1);
++	}
++	if (opcode == 0x0001290Du) {            /* AVCS_CMDRSP_ADSP_EVENT_GET_STATE {state} */
++		printf("VEUX APR: the audio DSP says it is %s (state %u)\n", a0 == 1 ? "ready" : "not ready yet", a0);
++		if (a0 == 1) {
++			(void)apr_cmd(3, 0, 0x0001292Cu, NULL, 0);     /* AVCS_CMD_GET_FWK_VERSION */
++		}
++	} else if (opcode == 0x0001292Du) {     /* AVCS_CMDRSP_GET_FWK_VERSION {build major, minor, ...} */
++		printf("VEUX APR: the audio DSP's framework: version %u.%u: the APR path works\n", a0, a1);
++	}
++}
++
 +static bool
 +gl_rx_one(void)
 +{
@@ -2265,6 +2401,17 @@ new file mode 100644
 +			if (!gl.open_sent) {
 +				gl_open();
 +			}
++		} else if (strcmp(name, "apr_audio_svc") == 0 && apr_enabled()) {
++			apr.rcid = m.p1;
++			apr.remote_open = true;
++			gl_cmd(4, (uint16_t)apr.rcid, 0);
++			if (!apr.open_sent) {
++				struct { struct gl_msg m; char name[16]; } __attribute__((packed)) req = { { 2, APR_LCID, 14 },
++					"apr_audio_svc" };
++				gl_tx(&req, sizeof(req), NULL, 0);
++				apr.open_sent = true;
++			}
++			printf("VEUX APR: apr_audio_svc opened on our side (lcid %u, the DSP's %u)\n", APR_LCID, apr.rcid);
 +		}
 +		break;
 +	}
@@ -2273,6 +2420,10 @@ new file mode 100644
 +		printf("VEUX GLINK: %s: t=%u ms: OPEN_ACK lcid %u\n", gl.label, gl.ms, m.p1);
 +		if (m.p1 == GL_LCID) {
 +			gl.open_acked = true;
++		} else if (m.p1 == APR_LCID && apr_enabled()) {
++			apr.open_acked = true;
++			apr_intents(4, 4096);
++			apr_maybe_ask();
 +		}
 +		break;
 +	case 3:	/* CLOSE */
@@ -2301,14 +2452,35 @@ new file mode 100644
 +				gl.ri[gl.ri_count].id = pair[1];
 +				gl.ri[gl.ri_count].used = false;
 +				gl.ri_count++;
++			} else if (apr.remote_open && m.p1 == apr.rcid && apr.ri_count < 16 && apr_enabled()) {
++				apr.ri[apr.ri_count].size = pair[0];
++				apr.ri[apr.ri_count].id = pair[1];
++				apr.ri[apr.ri_count].used = false;
++				apr.ri_count++;
 +			}
 +		}
 +		gl_rx_advance(n);
 +		gl.intent_req_sent = false;
++		if (apr.remote_open && m.p1 == apr.rcid && apr_enabled()) {
++			apr_maybe_ask();
++		}
 +		break;
 +	case 6:		/* RX_DONE */
 +	case 14:	/* RX_DONE_W_REUSE */
 +		gl_rx_advance(8);
++		if (apr.remote_open && m.p1 == apr.rcid && m.p1 != gl.rcid && apr_enabled()) {
++			for (unsigned i = 0; i < apr.ri_count; i++) {
++				if (apr.ri[i].id == m.p2) {
++					if (m.cmd == 14) {
++						apr.ri[i].used = false;
++					} else {
++						apr.ri[i] = apr.ri[--apr.ri_count];
++					}
++					break;
++				}
++			}
++			break;
++		}
 +		for (unsigned i = 0; i < gl.ri_count; i++) {
 +			if (gl.ri[i].id == m.p2) {
 +				if (m.cmd == 14) {
@@ -2322,6 +2494,11 @@ new file mode 100644
 +		break;
 +	case 7:	/* RX_INTENT_REQ */
 +		gl_rx_advance(8);
++		if (apr.remote_open && m.p1 == apr.rcid && m.p1 != gl.rcid && apr_enabled()) {
++			apr_intents(1, m.p2 > 4096 ? m.p2 : 4096);
++			gl_cmd(8, APR_LCID, 1);
++			break;
++		}
 +		gl_intents(1, m.p2 > GL_INTENT_SIZE ? m.p2 : GL_INTENT_SIZE);
 +		gl_cmd(8, GL_LCID, 1);
 +		break;
@@ -2357,6 +2534,26 @@ new file mode 100644
 +		n = (16u + hdr[0] + 7u) & ~7u;
 +		if (avail < n) {
 +			return false;
++		}
++		if (apr.remote_open && m.p1 == apr.rcid && m.p1 != gl.rcid && apr_enabled()) {
++			if (m.cmd == 9) {
++				apr.asm_len = 0;
++			}
++			if (apr.asm_len + hdr[0] <= sizeof(apr.asm_buf)) {
++				gl_rx_peek(16, apr.asm_buf + apr.asm_len, hdr[0]);
++				apr.asm_len += hdr[0];
++			}
++			gl_rx_advance(n);
++			if (hdr[1] == 0) {
++				apr_rx(apr.asm_buf, apr.asm_len);
++				if (gl.features & 1) {
++					gl_cmd(14, APR_LCID, m.p2);
++				} else {
++					gl_cmd(6, APR_LCID, m.p2);
++					apr_intents(1, 4096);
++				}
++			}
++			break;
 +		}
 +		if (m.cmd == 9) {
 +			gl.asm_len = 0;
