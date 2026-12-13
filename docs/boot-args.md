@@ -81,6 +81,21 @@ Values are numbers unless said otherwise; "default" is the value when the boot-a
 | `ufsrw=0`, `rootrw=0` | 1 | the disk read-only, the root filesystem mounted read-only (iOS needs both writable) |
 | `ufscache=1`, `ufswait=1` | 0 | UFS driver bring-up switches; leave them unset |
 
+### Graphics (Metal)
+
+The GPU is the Adreno 619; Metal on it is HakiOS's Arcturus engine (`userland/veuxarcturus`), installed as
+`/System/Library/Extensions/ArcturusEngine.bundle` with veuxsh. Without these boot-args iOS draws in software.
+
+| Boot-arg | Default | What it does |
+| --- | --- | --- |
+| `veuxmetal=1` | 0 | the kernel names Arcturus as the GPU's Metal plug-in (IOAcceleratorES `MetalPluginName`) |
+| `metal_ws=1` | 0 | backboardd (the window server) draws iOS's interface with Metal; needs `veuxmetal=1` |
+| `metal_procs=LIST` | — | the other processes (comma separated) the plug-in shows its device to, for tests (`veuxm` for `userland/veuxmtl`) |
+| `metal_fps=1` | 0 | the plug-in logs frame timings |
+| `veuxfbwait=0` | 1 | the display's SwapWait answers at once instead of waiting until the frame is on the panel (xnu 0032; without the wait, Metal showed black frames and bands) |
+| `veuxbbpair=0` | 1 | do not restart SpringBoard when backboardd crashes (xnu 0031; without it, edge gestures stop working after a backboardd restart) |
+| `veuxfbuuid=1` | 0 | give the display and the touch screen a UUID (xnu 0027, 0028). With it iOS gets no touch at all: only for tests |
+
 ### Development and tests
 
 These are for working on the port; a normal boot does not need them.
@@ -96,6 +111,9 @@ These are for working on the port; a normal boot does not need them.
 | `veuxadsp=0` | 1 | 1: start the audio DSP (sensors go through it) when `mkpayload.py --adspfw` gave your phone's own `adsp.mdt`; without it nothing starts |
 | `veuxspk=1` | 0 | 15 s after boot: scan the speaker amplifiers' I2C bus (gpio25/26) and read their chip ids; writes nothing |
 | `veuxmodem=1` | 0 | start the modem from the phone's own `modem_a` partition (read only), 180 s after boot |
+| `veuxefs=0` | 1 | with the modem: its EFS (`modem_fs1`, `modem_fs2`) blank in RAM instead of read from the phone's own `modemst1`/`modemst2` (xnu 0034; read-only, in RAM, never written back). With blank copies the modem takes the whole phone to Qualcomm's crash dump mode |
+| `veuxsimtag=N` | 2 | the modem's single-SIM tag (Xiaomi's rmtfs request 0x7): 2 dual SIM, 1 single SIM (xnu 0025) |
+| `veuxmsslow=1` | 0 | 1.5 s before every packet to the modem, so each step reaches the disk log before the modem goes on (to find where it stops) |
 | `veuxtorch=N` | 0 | torch tests 30 s after boot: 1 lights it for 3 s; 2 only scans the camera bus |
 | `veuxrpm=N` | 0 | RPM memory reads: 1 and 2 freeze the phone (still being studied) |
 | `veuxusb=N` | 2 | USB: 0 off; 1 report its state; 2 also start the USB device (network and live log) |

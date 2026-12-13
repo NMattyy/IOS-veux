@@ -4,6 +4,27 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 13/12/2026 (k92): iOS usable on the GPU; the modem's EFS
+
+- k92 (xnu 0031-0034) with `veuxmetal=1 metal_ws=1`, no modem: the user's video shows the lock screen, unlock by
+  swipe, Control Center, the Home Screen, Settings opened and scrolled, all drawn by the Adreno 619 through Arcturus.
+  The first backboardd crashed early as on every boot (signal 11, in an image outside the shared cache at the same
+  offsets as k91's) and the kernel restarted SpringBoard with it (0031): the edge gestures worked from then on.
+  SwapWait (0032) is called with the swap id first; it now waits for the panel copy. No Arcturus refusal and no GPU
+  address shortage in the log (0033). Still seen: some frames partly black (lock screen to Home) and doubled
+  images while scrolling (the camera or the screen: not known). CoreAnimation swapped 348 frames in the first
+  minute (5.8 a second, idle included), each panel copy 16 ms: the limit is before the panel; `metal_fps=1` next.
+  Boot is longer: two SpringBoard restarts (Bluetooth's, then backboardd's crash). 0036 names the crashing image.
+- The power-off menu does not open with the buttons, on Metal or in software (it does from Settings); Volume up +
+  Power reaches iOS as two key presses and releases (0xe9, 0x30). After it the apps froze. Not known yet; Volume
+  down + Power (no screenshot chord) is the next try.
+- Modem: k91 with `veuxmsslow=1`: with both EFS copies blank the modem read one sector of each, asked nothing more
+  and took the SoC to crash dump. With the user's permission the kernel now gives it the phone's own modemst1/2,
+  read-only, in RAM (0034). k92: reading them at the modem's OPEN took too long (the modem sent OPEN again, then
+  crash dump); 0035 reads them before the modem starts.
+- CI: xnu-arm takes 6-9 minutes; a patch is pushed only when the awaited build started under 3 minutes ago.
+  xnu-intel-cache's running build is never cancelled; GitHub keeps only the newest queued one of its group.
+
 ## 13/12/2026 (k88-k91): modem past the SIM tag; Metal's edge gestures
 
 - Modem. k88 (0025): the single-SIM tag (2) accepted; the modem then stopped on its first EFS read, which we refused:
