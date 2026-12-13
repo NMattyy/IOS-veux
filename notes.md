@@ -4,6 +4,13 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 13/12/2026 (k96-k99): 18 fps, the modem runs, GPU at 532 MHz
+
+- **k96 (0040, 0041):** Bluetooth no longer waits 3 s per step (6 steps were 18 s), so SpringBoard's restart moved from 28 s to 13 s. The panel copy, split over four threads, went from 15 ms to 4.6 ms.
+- **k97 (0042):** the caches of a buffer are made good once per GPU use instead of on every wait: 10.3 → 18.0 frames a second (1085 frames in a minute). The user: "slightly smoother".
+- **k98 (0043):** the modem crashed because the rmtfs buffer was above 4 GiB (0x1_0795_0000) and the modem uses 32-bit addresses. With the buffer at 0xc6000000 it read its EFS from RAM and ran for 5 minutes without a crash. It published 52 QMI services and opened its data channels (DS, DATA1-4, DATA11). Wi-Fi's service (WLFW) did not appear. The modem wrote /readwrite/server_check.txt 27 times over TFTP; each write was refused (0045 keeps them in RAM).
+- **k99 (0044):** GPU clock at 532 MHz (the perf counter shows 585 MHz), no hang, modem and Metal together. GPU wait 11.5 ms per frame (k97: 13-19 ms), 13.2-16.9 fps depending on the minute: the clock is not the limit. 48 MB of caches are still cleaned per submit (0046 skips unchanged surfaces).
+
 ## 13/12/2026 (k93-k95): the artifacts gone, backboardd's crash found, where boot time goes
 
 - xnu 0036 named the image of the first backboardd's crash (every boot with Metal since k87): ArcturusEngine itself
