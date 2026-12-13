@@ -1,0 +1,42 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -922,9 +922,27 @@ gpu_clk_try(vm_offset_t gpu, uint32_t *rb, uint64_t rb_pa)
+ 	if (!gpu_stage(8, "gpu pll0 configure and enable")) {
+ 		return;
+ 	}
+-	gpu_wr(cc, 0x04, 0x1bu);			/* L_VAL */
++	/*
++	 * (xnu 0044) The GPU's clock: veuxgpumhz=N, default 532. As Linux's gpucc-sm6375 freq table, the gfx3d RCG stays on
++	 * PLL0_OUT_EVEN / 2 and the PLL runs at twice the clock: L = 2N MHz / 19.2, alpha its 16-bit fraction (266 gives
++	 * the L 0x1b, alpha 0xb555 used until 0044). k97: 266 MHz, 13-19 ms of GPU per frame, 18 frames a second. The GX rail
++	 * stays at the bootloader's 800 mV (no SPMI channel to it): at most 650 MHz here, a corner Linux's table runs below
++	 * that voltage.
++	 */
++	uint32_t mhz = 532;
++	(void)PE_parse_boot_argn("veuxgpumhz", &mhz, sizeof(mhz));
++	if (mhz < 266) {
++		mhz = 266;
++	}
++	if (mhz > 650) {
++		mhz = 650;
++	}
++	uint32_t pll_khz = 2u * mhz * 1000u;
++	uint32_t l_val = pll_khz / 19200u, alpha = (uint32_t)(((uint64_t)(pll_khz % 19200u) << 16) / 19200u);
++	printf("VEUX GPU: gfx3d at %u MHz: pll0 %u kHz, L %#x alpha %#x\n", mhz, pll_khz, l_val, alpha);
++	gpu_wr(cc, 0x04, l_val);			/* L_VAL */
+ 	gpu_wr(cc, 0x08, 0x44u);			/* CAL_L_VAL (TRION_PLL_CAL_VAL) */
+-	gpu_wr(cc, 0x40, 0xb555u);			/* ALPHA_VAL */
++	gpu_wr(cc, 0x40, alpha);			/* ALPHA_VAL */
+ 	gpu_wr(cc, 0x18, 0x20485699u);			/* CONFIG_CTL */
+ 	gpu_wr(cc, 0x1c, 0x00002261u);			/* CONFIG_CTL_U */
+ 	gpu_wr(cc, 0x20, 0x329a299cu);			/* CONFIG_CTL_U1 */
+@@ -945,7 +963,7 @@ gpu_clk_try(vm_offset_t gpu, uint32_t *rb, uint64_t rb_pa)
+ 	printf("VEUX GPU: pll0 %s: mode=%#x l=%#x alpha=%#x user=%#x opmode=%#x status=%#x\n", ok ? "locked" : "NO LOCK",
+ 	    gpu_rd(cc, 0x0), gpu_rd(cc, 0x4), gpu_rd(cc, 0x40), gpu_rd(cc, 0x0c), gpu_rd(cc, 0x38), gpu_rd(cc, 0x30));
+ 	(void)mode;
+-	if (!ok || !gpu_stage(9, "gfx3d on pll0 even / 2 (266 MHz)")) {
++	if (!ok || !gpu_stage(9, "gfx3d on pll0 even / 2")) {
+ 		return;
+ 	}
+ 	gpu_wr(cc, 0x1020, (1u << 8) | 3u);		/* RCG cfg: source 1, divider 2 (2*2-1) */
