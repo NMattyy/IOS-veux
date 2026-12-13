@@ -223,7 +223,12 @@ def build(seed=None, qemu=False, highmem=False):
             node('bluetooth', [ph(), ('device_type', cstr('bluetooth')), ('vendor-id', u32(0x5ac)),
                                ('product-id', u32(0x12a0)), ('supported-profiles', u32(0x2ffb)),
                                ('transport-encoding', u32(3))]),
-        ])])
+        ]),
+        # Wi-Fi: launchd starts wifid only with a "wlan" node (com.apple.wifid's _LimitLoadToDeviceTree: wlan,
+        # marconi-wifi), as the Pixel 3 and ios-topaz ports add it. No driver matches it: en0 and Apple80211 are
+        # the kernel's (veuxwlan=2, xnu step 41).
+        node('wlan', [ph(), ('device_type', cstr('wlan')), ('compatible', cstr('veux,wcn3990'))]),
+    ])
 
     fbcon = node('veux-fbcon', [
         ph(),
