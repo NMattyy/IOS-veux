@@ -1,0 +1,15 @@
+diff --git a/bsd/dev/veux_wlan.c b/bsd/dev/veux_wlan.c
+--- a/bsd/dev/veux_wlan.c
++++ b/bsd/dev/veux_wlan.c
+@@ -1155,8 +1155,9 @@ scan_mgmt_rx(const uint8_t *t, uint32_t len)
+ 	if (!fresh) {
+ 		return;
+ 	}
+-	RLOG("net %2u: %02x:%02x:%02x:**:**:** ch %3u %4d dBm '%s'", nbss, b->bssid[0], b->bssid[1],
+-	    b->bssid[2], b->chan, b->rssi, b->ssid);
++	/* (step 39) network names say where the phone is: only their length is logged */
++	RLOG("net %2u: %02x:%02x:%02x:**:**:** ch %3u %4d dBm, %s %u-byte name", nbss, b->bssid[0], b->bssid[1],
++	    b->bssid[2], b->chan, b->rssi, b->raw_ssid_len ? "a" : "no (hidden)", b->raw_ssid_len);
+ }
+ 
+ /* ---------------- HTT setup (ath10k htt.c, 64-bit, WCN3990; from ios-flame phone/wifi/radio.c, MIT)
