@@ -1,0 +1,109 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -1151,6 +1151,13 @@ veux_gpu_completed(void)
+ 	return *gs.fence;
+ }
+ 
++/* The latest submission number given out (0: none): the display waits for it before copying a frame (xnu 0039). */
++uint32_t
++veux_gpu_submitted(void)
++{
++	return gs.ready ? gs.seq : 0;
++}
++
+ bool
+ veux_gpu_done(uint32_t seq)
+ {
+diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+--- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
++++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+@@ -51,6 +51,43 @@ extern "C" int veux_console_muted;     /* osfmk/console/serial_console.c */
+ #include <pexpert/pexpert.h>
+ #include <kern/clock.h>
+ #include <kern/thread.h>
++
++extern "C" uint32_t veux_gpu_submitted(void);
++extern "C" bool veux_gpu_done(uint32_t seq);
++
++/*
++ * (xnu 0039) Has the GPU finished what was submitted up to now? A swap comes as soon as CoreAnimation has handed
++ * its frame to the GPU, not when the GPU has drawn it (the display on an iPhone waits for that; ours did not). With
++ * the copy right after the swap (0038), k94 showed frames half drawn, worse than with the copy on the timer's tick.
++ * Waits up to ms milliseconds; returns false if the GPU is still busy then (the copy goes on: a late frame beats a
++ * frozen screen). veuxfbgpuwait=0: no wait.
++ */
++static uint32_t veux_fb_gpuwait = 1;
++static uint64_t veux_fb_gpu_waits, veux_fb_gpu_wait_us, veux_fb_gpu_late;
++
++static bool
++veux_fb_gpu_idle(unsigned ms)
++{
++	if (!veux_fb_gpuwait) {
++		return true;
++	}
++	uint32_t seq = veux_gpu_submitted();
++	if (seq == 0 || veux_gpu_done(seq)) {
++		return true;
++	}
++	uint64_t t0 = mach_absolute_time(), ns;
++	for (unsigned i = 0; i < ms * 4u; i++) {
++		IODelay(250);
++		if (veux_gpu_done(seq)) {
++			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++			veux_fb_gpu_waits++;
++			veux_fb_gpu_wait_us += ns / 1000;
++			return true;
++		}
++	}
++	veux_fb_gpu_late++;
++	return false;
++}
+ #include <sys/proc.h>
+ extern "C" int veux_verbose(void);  /* osfmk/console/serial_console.c */
+ 
+@@ -637,6 +674,7 @@ AppleCLCD::start(IOService *provider)
+ 	 * the copy: k93, Metal, 10 frames a second with the GPU busy 25%. Now a thread copies each swap as it comes, at most
+ 	 * veuxfb_hz times a second, and the timer only ticks vsync. veuxfbthread=0: the old way.
+ 	 */
++	PE_parse_boot_argn("veuxfbgpuwait", &veux_fb_gpuwait, sizeof(veux_fb_gpuwait));
+ 	uint32_t threaded = 1;
+ 	PE_parse_boot_argn("veuxfbthread", &threaded, sizeof(threaded));
+ 	fThreaded = threaded != 0;
+@@ -719,11 +757,14 @@ veux_fb_stat_present(uint64_t ns)
+ 	if (el >= 60000000000ULL) {
+ 		if (veux_fb_stat_lines < 30) {
+ 			veux_fb_stat_lines++;
+-			IOLog("VEUX FB: last %llu s: %llu frames shown (%llu.%llu/s), copy avg %llu us max %llu us, %llu swaps\n",
++			IOLog("VEUX FB: last %llu s: %llu frames shown (%llu.%llu/s), copy avg %llu us max %llu us, %llu swaps; "
++			    "waited for the GPU %llu times, avg %llu us, still busy after 100 ms %llu\n",
+ 			    el / 1000000000ULL, veux_fb_stat_n, veux_fb_stat_n * 10 / (el / 1000000000ULL) / 10,
+ 			    veux_fb_stat_n * 10 / (el / 1000000000ULL) % 10, veux_fb_stat_sum / veux_fb_stat_n / 1000,
+-			    veux_fb_stat_max / 1000, veux_fb_swap_count - veux_fb_stat_swaps0);
++			    veux_fb_stat_max / 1000, veux_fb_swap_count - veux_fb_stat_swaps0, veux_fb_gpu_waits,
++			    veux_fb_gpu_waits ? veux_fb_gpu_wait_us / veux_fb_gpu_waits : 0, veux_fb_gpu_late);
+ 		}
++		veux_fb_gpu_waits = veux_fb_gpu_wait_us = veux_fb_gpu_late = 0;
+ 		veux_fb_stat_t0 = 0;
+ 		veux_fb_stat_n = veux_fb_stat_sum = veux_fb_stat_max = 0;
+ 	}
+@@ -794,7 +835,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		sender->setTimeoutUS(VEUX_FB_VSYNC_US);
+ 		return;
+ 	}
+-	bool flush = !fb->fThreaded && fb->fDirty && (count % fb->fFlushTicks) == 0;
++	bool flush = !fb->fThreaded && fb->fDirty && (count % fb->fFlushTicks) == 0 && veux_fb_gpu_idle(0);
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(VEUX_FB_SWAP_REC_SIZE);
+@@ -868,6 +909,10 @@ AppleCLCD::presenterMain(void *arg, wait_result_t w)
+ 		while (!fb->fDirty || fb->fPowerOff) {
+ 			IOLockSleep(fb->fLock, &fb->fDirty, THREAD_UNINT);
+ 		}
++		IOLockUnlock(fb->fLock);
++		/* the GPU's work up to now (this frame's drawing) done before the copy; then the latest swap */
++		(void)veux_fb_gpu_idle(100);
++		IOLockLock(fb->fLock);
+ 		memcpy(rec, fb->fPending, VEUX_FB_SWAP_REC_SIZE);
+ 		fb->fDirty = false;
+ 		IOLockUnlock(fb->fLock);
