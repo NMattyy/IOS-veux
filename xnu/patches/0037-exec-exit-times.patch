@@ -1,0 +1,34 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7417,7 +7417,10 @@ process_signature(proc_t p, struct image_params *imgp)
+ #if defined(ARM64_BOARD_CONFIG_VEUX)
+ 			/* VEUX runs every iOS binary this way: one short line per exec. */
+ 			if (veux_verbose()) {
+-				printf("exec %s\n", p->p_name);
++				/* with the time since boot (xnu 0037): the boot's timeline, to see where boot time goes */
++				uint64_t ns;
++				absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++				printf("exec %s @%llu.%01llus\n", p->p_name, ns / NSEC_PER_SEC, (ns / (NSEC_PER_SEC / 10)) % 10);
+ 			}
+ #else
+ 			printf("Allowing spawn of iOS binary %s since it has "
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2192,10 +2192,13 @@ proc_exit(proc_t p)
+ 			veux_backboardd_signalled();
+ 		}
+ 		if (veux_verbose()) {
++			uint64_t ns;
++			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++			unsigned long long sec = ns / NSEC_PER_SEC, ds = (ns / (NSEC_PER_SEC / 10)) % 10;
+ 			if (WIFSIGNALED(exitval)) {
+-				printf("exit %s[%d] signal %d\n", p->p_comm, proc_getpid(p), WTERMSIG(exitval));
++				printf("exit %s[%d] signal %d @%llu.%01llus\n", p->p_comm, proc_getpid(p), WTERMSIG(exitval), sec, ds);
+ 			} else {
+-				printf("exit %s[%d] status %d\n", p->p_comm, proc_getpid(p), WEXITSTATUS(exitval));
++				printf("exit %s[%d] status %d @%llu.%01llus\n", p->p_comm, proc_getpid(p), WEXITSTATUS(exitval), sec, ds);
+ 			}
+ 		}
+ 	}
