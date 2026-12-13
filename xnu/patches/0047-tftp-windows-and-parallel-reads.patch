@@ -1,0 +1,258 @@
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+--- a/bsd/dev/veux_smem.c
++++ b/bsd/dev/veux_smem.c
+@@ -706,18 +706,50 @@ static struct {
+ 	bool fat_ok, fat_tried, x_final;
+ 	uint8_t q[4][32 + 32 + MS_BLK_MAX];	/* packets the modem had no buffer for yet, in order */
+ 	uint32_t q_len[4], q_head, q_count, q_lost;
+-	/* the one transfer at a time */
+-	bool xfer;
+-	uint32_t x_node, x_port, x_cl, x_size, x_seek, x_end, x_blk, x_last;
+-	int x_ram;		/* (xnu 0045) the transfer's file is ms_rw[x_ram] (RAM), not modem_a's; -1: modem_a */
+-	char x_name[64];
+-	unsigned files, blocks;
++	unsigned files, blocks, x_next;
+ 	/* (xnu 0045) the one write at a time, into ms_rw[w_file] */
+ 	bool wx;
+ 	uint32_t w_node, w_port, w_blk, w_next;
+ 	int w_file;
+ } ms;
+ 
++/*
++ * (xnu 0047) Reads, several at a time (k100: a new request took the place of one not finished), each sending up to
++ * a window of blocks per ACK (the modem asks for wsize 10 and acknowledges only a window's last block: k100 waited
++ * forever on a two-block read, and the modem's watchdog stopped it 65 s later, "DOG detects stalled initialization").
++ */
++#define MS_XFERS	4
++#define MS_WIN_MAX	4	/* the window we give: ms_send keeps at most 4 packets the modem has no buffer for */
++struct ms_xfer {
++	bool on, final;
++	uint32_t node, port, cl, size, seek, end, blk, last, win;
++	int ram;		/* (xnu 0045) the file is ms_rw[ram] (RAM), not modem_a's; -1: modem_a */
++	char name[64];
++};
++static struct ms_xfer ms_xs[MS_XFERS];
++
++/* the transfer for this port: its own, else a free one, else the oldest given out */
++static struct ms_xfer *
++ms_xfer_for(uint32_t node, uint32_t port, bool make)
++{
++	for (int i = 0; i < MS_XFERS; i++) {
++		if (ms_xs[i].on && ms_xs[i].node == node && ms_xs[i].port == port) {
++			return &ms_xs[i];
++		}
++	}
++	if (!make) {
++		return NULL;
++	}
++	for (int i = 0; i < MS_XFERS; i++) {
++		if (!ms_xs[i].on) {
++			return &ms_xs[i];
++		}
++	}
++	struct ms_xfer *x = &ms_xs[ms.x_next++ % MS_XFERS];
++	printf("VEUX MPSS: tftp: %s: dropped for a new request (%u at once)\n", x->name, MS_XFERS);
++	return x;
++}
++
+ /*
+  * (xnu 0045) /readwrite/ files the modem writes over TFTP, kept in RAM only (as tqftpserv keeps them in a directory of
+  * its own): never written to any partition, gone at the next boot. k98: with the EFS read, the modem wrote
+@@ -907,27 +939,39 @@ ms_tftp_error(uint32_t node, uint32_t port, uint16_t code, const char *text)
+ 	ms_send(1, MS_XFER_PORT, node, port, e, 5 + l);
+ }
+ 
+-/* the next block of the transfer, from ms.x_seek + (block - 1) * blksize */
+-static void
+-ms_tftp_block(uint32_t blk)
++/* block blk of the transfer, from seek + (blk - 1) * blksize; false when it cannot be read */
++static bool
++ms_tftp_block(struct ms_xfer *x, uint32_t blk)
+ {
+ 	static uint8_t d[4 + MS_BLK_MAX];
+-	uint32_t from = ms.x_seek + (blk - 1) * ms.x_blk;
+-	uint32_t n = from >= ms.x_end ? 0 : (ms.x_end - from < ms.x_blk ? ms.x_end - from : ms.x_blk);
++	uint32_t from = x->seek + (blk - 1) * x->blk;
++	uint32_t n = from >= x->end ? 0 : (x->end - from < x->blk ? x->end - from : x->blk);
+ 	d[0] = 0; d[1] = 3; d[2] = (uint8_t)(blk >> 8); d[3] = (uint8_t)blk;
+-	if (n && ms.x_ram >= 0) {
+-		memcpy(d + 4, ms_rw[ms.x_ram].data + from, n);
+-	} else if (n && veux_fat_read(ms.x_cl, ms.x_size, from, d + 4, n)) {
+-		ms_tftp_error(ms.x_node, ms.x_port, 0, "read error");
+-		ms.xfer = false;
+-		return;
++	if (n && x->ram >= 0) {
++		memcpy(d + 4, ms_rw[x->ram].data + from, n);
++	} else if (n && veux_fat_read(x->cl, x->size, from, d + 4, n)) {
++		ms_tftp_error(x->node, x->port, 0, "read error");
++		x->on = false;
++		return false;
+ 	}
+-	ms.x_last = blk;
+-	ms.x_final = n < ms.x_blk;
++	x->last = blk;
++	x->final = n < x->blk;
+ 	ms.blocks++;
+-	ms_send(1, MS_XFER_PORT, ms.x_node, ms.x_port, d, 4 + n);
+-	if (n < ms.x_blk) {
+-		printf("VEUX MPSS: tftp: %s: %u bytes sent (from %u) in %u blocks\n", ms.x_name, ms.x_end - ms.x_seek, ms.x_seek, blk);
++	ms_send(1, MS_XFER_PORT, x->node, x->port, d, 4 + n);
++	if (x->final) {
++		printf("VEUX MPSS: tftp: %s: %u bytes sent (from %u) in %u blocks\n", x->name, x->end - x->seek, x->seek, blk);
++	}
++	return true;
++}
++
++/* a window of blocks from blk on, to the short last one at most */
++static void
++ms_tftp_window(struct ms_xfer *x, uint32_t blk)
++{
++	for (uint32_t i = 0; i < x->win; i++) {
++		if (!ms_tftp_block(x, blk + i) || x->final) {
++			return;
++		}
+ 	}
+ }
+ 
+@@ -1015,32 +1059,37 @@ ms_tftp_request(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
+ 		if (seek > ms_rw[f].size) {
+ 			seek = ms_rw[f].size;
+ 		}
+-		ms.xfer = true;
++		struct ms_xfer *x = ms_xfer_for(node, port, true);
++		x->on = true;
++		x->final = false;
+ 		ms.files++;
+-		ms.x_node = node;
+-		ms.x_port = port;
+-		ms.x_ram = f;
+-		ms.x_size = ms_rw[f].size;
+-		ms.x_seek = seek;
+-		ms.x_end = has_rsize && rsize < ms_rw[f].size - seek ? seek + rsize : ms_rw[f].size;
+-		ms.x_blk = blk > MS_BLK_MAX ? MS_BLK_MAX : (blk ? blk : 512);
+-		ms.x_last = 0;
+-		strlcpy(ms.x_name, file, sizeof(ms.x_name));
++		x->node = node;
++		x->port = port;
++		x->ram = f;
++		x->cl = 0;
++		x->size = ms_rw[f].size;
++		x->seek = seek;
++		x->end = has_rsize && rsize < ms_rw[f].size - seek ? seek + rsize : ms_rw[f].size;
++		x->blk = blk > MS_BLK_MAX ? MS_BLK_MAX : (blk ? blk : 512);
++		x->win = has_wsize && wsize ? (wsize < MS_WIN_MAX ? wsize : MS_WIN_MAX) : 1;
++		x->last = 0;
++		strlcpy(x->name, file, sizeof(x->name));
+ 		char oack[160];
+ 		uint32_t o = 2;
+ 		oack[0] = 0; oack[1] = 6;
+ #define ROPT(k, v) do { o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%s", k) + 1; \
+ 	o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%u", (unsigned)(v)) + 1; } while (0)
+-		if (has_blk) ROPT("blksize", ms.x_blk);
++		if (has_blk) ROPT("blksize", x->blk);
+ 		if (has_tsize) ROPT("tsize", ms_rw[f].size);
+-		if (has_rsize) ROPT("rsize", ms.x_end - ms.x_seek);
++		if (has_rsize) ROPT("rsize", x->end - x->seek);
+ 		if (has_seek) ROPT("seek", seek);
+ 		if (has_to) ROPT("timeoutms", timeout);
++		if (has_wsize && wsize) ROPT("wsize", x->win);
+ #undef ROPT
+ 		if (o > 2) {
+ 			ms_send(1, MS_XFER_PORT, node, port, oack, o);
+ 		} else {
+-			ms_tftp_block(1);
++			ms_tftp_window(x, 1);
+ 		}
+ 		return;
+ 	}
+@@ -1068,35 +1117,38 @@ ms_tftp_request(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
+ 	if (seek > size) {
+ 		seek = size;
+ 	}
+-	ms.xfer = true;
++	struct ms_xfer *x = ms_xfer_for(node, port, true);
++	x->on = true;
++	x->final = false;
+ 	ms.files++;
+-	ms.x_node = node;
+-	ms.x_port = port;
+-	ms.x_ram = -1;
+-	ms.x_cl = cl;
+-	ms.x_size = size;
+-	ms.x_seek = seek;
+-	ms.x_end = has_rsize && rsize < size - seek ? seek + rsize : size;
+-	ms.x_blk = blk > MS_BLK_MAX ? MS_BLK_MAX : (blk ? blk : 512);
+-	ms.x_last = 0;
+-	strlcpy(ms.x_name, rel, sizeof(ms.x_name));
++	x->node = node;
++	x->port = port;
++	x->ram = -1;
++	x->cl = cl;
++	x->size = size;
++	x->seek = seek;
++	x->end = has_rsize && rsize < size - seek ? seek + rsize : size;
++	x->blk = blk > MS_BLK_MAX ? MS_BLK_MAX : (blk ? blk : 512);
++	x->win = has_wsize && wsize ? (wsize < MS_WIN_MAX ? wsize : MS_WIN_MAX) : 1;
++	x->last = 0;
++	strlcpy(x->name, rel, sizeof(x->name));
+ 	/* OACK with the options asked for, blksize as we take it, tsize the file's */
+ 	char oack[256];
+ 	uint32_t o = 2;
+ 	oack[0] = 0; oack[1] = 6;
+ #define OPT(k, v) do { o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%s", k) + 1; \
+ 	o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%u", (unsigned)(v)) + 1; } while (0)
+-	if (has_blk) OPT("blksize", ms.x_blk);
++	if (has_blk) OPT("blksize", x->blk);
+ 	if (has_tsize) OPT("tsize", size);
+-	if (has_rsize) OPT("rsize", ms.x_end - ms.x_seek);
++	if (has_rsize) OPT("rsize", x->end - x->seek);
+ 	if (has_seek) OPT("seek", seek);
+ 	if (has_to) OPT("timeoutms", timeout);
++	if (has_wsize && wsize) OPT("wsize", x->win);
+ #undef OPT
+-	(void)has_wsize;	/* no window: one block per ACK */
+ 	if (o > 2) {
+ 		ms_send(1, MS_XFER_PORT, node, port, oack, o);
+ 	} else {
+-		ms_tftp_block(1);
++		ms_tftp_window(x, 1);
+ 	}
+ }
+ 
+@@ -1132,26 +1184,29 @@ ms_tftp_xfer(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
+ 			return;
+ 		}
+ 	}
+-	if (len < 4 || !ms.xfer || node != ms.x_node || port != ms.x_port) {
++	struct ms_xfer *x = len >= 4 ? ms_xfer_for(node, port, false) : NULL;
++	if (x == NULL) {
+ 		return;
+ 	}
+ 	uint16_t op = (uint16_t)(p[0] << 8 | p[1]), blk = (uint16_t)(p[2] << 8 | p[3]);
+ 	if (op == 5) {
+-		printf("VEUX MPSS: tftp: %s: the modem ended it (error %u)\n", ms.x_name, blk);
+-		ms.xfer = false;
++		printf("VEUX MPSS: tftp: %s: the modem ended it (error %u)\n", x->name, blk);
++		x->on = false;
+ 		return;
+ 	}
+ 	if (op != 4) {
+ 		return;
+ 	}
+-	if (blk != (uint16_t)ms.x_last) {
++	/* blocks acknowledged up to blk: on from the next (a window's last, or one lost in it: sent again from there) */
++	uint16_t behind = (uint16_t)((uint16_t)x->last - blk);
++	if (behind > x->win) {
+ 		return;		/* an old ACK again */
+ 	}
+-	if (ms.x_last && ms.x_final) {
+-		ms.xfer = false;	/* the short last block acknowledged: done */
++	if (behind == 0 && x->last && x->final) {
++		x->on = false;	/* the short last block acknowledged: done */
+ 		return;
+ 	}
+-	ms_tftp_block((uint32_t)blk + 1);
++	ms_tftp_window(x, x->last - behind + 1);
+ }
+ 
+ /*
