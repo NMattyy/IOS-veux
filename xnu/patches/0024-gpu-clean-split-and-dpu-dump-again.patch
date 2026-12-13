@@ -1,0 +1,53 @@
+diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+--- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
++++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+@@ -804,6 +804,9 @@ veux_fb_stat_present(uint64_t ns)
+ 	absolutetime_to_nanoseconds(now - veux_fb_stat_t0, &el);
+ 	if (el >= 60000000000ULL) {
+ 		if (veux_fb_stat_lines < 30) {
++			if (veux_fb_stat_lines == 0) {
++				veux_fb_dpu_dump();     /* (step 24) again: at boot it comes before the USB live log */
++			}
+ 			veux_fb_stat_lines++;
+ 			IOLog("VEUX FB: last %llu s: %llu frames shown (%llu.%llu/s), copy avg %llu us max %llu us, %llu swaps; "
+ 			    "waited for the GPU %llu times, avg %llu us, still busy after 100 ms %llu; SwapWait %llu calls, avg %llu us, "
+diff --git a/iokit/Kernel/arm/VeuxHakiosGPU.cpp b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+--- a/iokit/Kernel/arm/VeuxHakiosGPU.cpp
++++ b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+@@ -248,7 +248,7 @@ HakiosGPU::start(IOService *provider)
+ /* (xnu 0042) a minute's cache maintenance and waits, on the log: where a frame's time goes */
+ static uint32_t hk_clean_all;           /* veuxgpucleanall=1: every used buffer after every wait, as before 0042 */
+ static uint32_t hk_seed_skip = 1;       /* (xnu 0046) veuxgpuseedskip=0: clean surfaces on every submit, as before */
+-static uint64_t hk_stat_skip_bytes;
++static uint64_t hk_stat_skip_bytes, hk_stat_surf_bytes, hk_stat_gem_bytes, hk_stat_gem_big;
+ static uint64_t hk_stat_t0, hk_stat_submits, hk_stat_waits, hk_stat_submit_bytes, hk_stat_wait_bytes;
+ static uint64_t hk_stat_submit_abs, hk_stat_wait_abs, hk_stat_clean_abs;
+ static uint32_t hk_stat_lines;
+@@ -280,9 +280,12 @@ hk_stat_report(void)
+ 		    "then caches %llu MB, %llu us each; %llu MB of unchanged surfaces not cleaned\n", hk_stat_submits, hk_stat_submit_bytes >> 20,
+ 		    hk_us(hk_stat_submit_abs) / hk_stat_submits, hk_stat_waits, hk_us(hk_stat_wait_abs) / hk_stat_waits,
+ 		    hk_stat_wait_bytes >> 20, hk_us(hk_stat_clean_abs) / hk_stat_waits, hk_stat_skip_bytes >> 20);
++		IOLog("VEUX HKGPU: last 60 s at submit: %llu MB of surfaces the CPU wrote, %llu MB of Arcturus's own buffers "
++		    "(largest %llu KB)\n", hk_stat_surf_bytes >> 20, hk_stat_gem_bytes >> 20, hk_stat_gem_big >> 10);
+ 	}
+ 	hk_stat_t0 = now;
+ 	hk_stat_submits = hk_stat_waits = hk_stat_submit_bytes = hk_stat_wait_bytes = hk_stat_skip_bytes = 0;
++	hk_stat_surf_bytes = hk_stat_gem_bytes = hk_stat_gem_big = 0;
+ 	hk_stat_submit_abs = hk_stat_wait_abs = hk_stat_clean_abs = 0;
+ }
+ 
+@@ -682,6 +685,14 @@ HakiosGPUUserClient::submit(struct msm_gem_submit *r)
+ 			} else {
+ 				flush_dcache((vm_offset_t)b->kva, (unsigned)b->size, 0);
+ 				hk_stat_submit_bytes += b->size;
++				if (b->surf != NULL) {
++					hk_stat_surf_bytes += b->size;          /* (step 24) a surface the CPU wrote */
++				} else {
++					hk_stat_gem_bytes += b->size;           /* (step 24) Arcturus's own buffer */
++					if (b->size > hk_stat_gem_big) {
++						hk_stat_gem_big = b->size;
++					}
++				}
+ 				b->cleanSeed = seed;
+ 				b->seedValid = b->surf != NULL;
+ 			}
