@@ -67,8 +67,17 @@ SM6375's DPU (mainline `dpu_6_9_sm6375.h`) is smaller than SDM845's, which makes
 | INTF_1 | 0x6a800 | DSI 0 |
 
 The Pixel 3 needed two pipes and two mixers (one per half). Here one VIG pipe with its scaler covers the whole
-frame. Its surfaces must be contiguous and below 4 GiB (the pipes' addresses are 32-bit). To do first: a probe
-that only reads the pipes' registers as the bootloader left them.
+frame. Its surfaces must be contiguous and below 4 GiB (the pipes' addresses are 32-bit).
+
+What the bootloader leaves (the boot-time DPU dump): VIG0 scans the 1080x2400 splash out from 0x85200000
+(stride 4320, ARGB), DMA0 is unused, LM0 is 1080x2400, and INTF1's timing engine is on: a **video-mode** panel, so
+a new address takes effect at the next vsync after a CTL flush. Step 0023 also reads VIG0's QSEED3 registers: the
+Pixel 3's scaler code is for SDM845's version (0x1003); SM6375's is "qseed3 3.0", to check before writing it.
+
+Memory for the scanout surfaces: the ADT is built with `--highmem`, so XNU's RAM is above 4 GiB and the low bank's
+usable RAM (0xd0400000-0xf3400000 per the phone's own /proc/iomem) is free, apart from the 3 MiB rmtfs buffer at
+0xc6000000. Three 1125x2436 BGRA buffers take 33 MiB. `veux_surface_create_physical()` already makes an IOSurface
+on fixed physical memory (the framebuffer's own surface uses it).
 
 ## Audio: the speaker
 

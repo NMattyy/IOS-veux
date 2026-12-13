@@ -1,0 +1,25 @@
+diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+--- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
++++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+@@ -847,6 +847,21 @@ veux_fb_dpu_dump(void)
+ 	}
+ 	IOLog("VEUX FB: dpu ctl0 layer0 %#x top %#x flush %#x; lm0 op %#x out_size %#x; intf1 timing_en %#x\n",
+ 	    R(0x2000), R(0x2014), R(0x2018), R(0x45000), R(0x45004), R(0x6b800));
++	/*
++	 * (step 23) What a scanout of iOS's own surfaces would program, as the bootloader left it: VIG0's fetch and
++	 * pixel-extension registers and its QSEED3 scaler (VIG0 + 0xa00; SM6375's is "qseed3 3.0", the Pixel 3 port's
++	 * SDM845 one 0x1003, whose phase fields are 21 bits). Read only.
++	 */
++	{
++		uint32_t v = 0x5000, q = v + 0xa00;
++		IOLog("VEUX FB: dpu vig0 fetch %#x qos %#x sw_status %#x multirect %#x pe c0 lr %#x tb %#x req %#x\n",
++		    R(v + 0x48), R(v + 0x6c), R(v + 0x70), R(v + 0x170), R(v + 0x100), R(v + 0x104), R(v + 0x108));
++		IOLog("VEUX FB: dpu vig0 qseed3 version %#x op %#x step y %#x/%#x uv %#x/%#x preload %#x src %#x/%#x dst %#x "
++		    "init y %#x/%#x uv %#x/%#x\n", R(q + 0x00), R(q + 0x04), R(q + 0x10), R(q + 0x14), R(q + 0x18), R(q + 0x1c),
++		    R(q + 0x20), R(q + 0x40), R(q + 0x44), R(q + 0x48), R(q + 0x90), R(q + 0x94), R(q + 0x98), R(q + 0x9c));
++		IOLog("VEUX FB: dpu ctl0 start %#x layer_ext %#x; lm0 border %#x/%#x\n", R(0x201c), R(0x2040), R(0x45008),
++		    R(0x45010));
++	}
+ #undef R
+ }
+ 
