@@ -24,6 +24,9 @@ on:
       - "xnu/patches/**"
       - ".github/workflows/xnu-intel-cache.yml"
 
+concurrency:
+  group: xnu-intel-cache-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build

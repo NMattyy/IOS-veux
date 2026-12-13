@@ -23,6 +23,9 @@ on:
       - "xnu/patches/**"
       - ".github/workflows/xnu-arm.yml"
 
+concurrency:
+  group: xnu-arm-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
