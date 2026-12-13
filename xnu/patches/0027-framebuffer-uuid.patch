@@ -1,0 +1,21 @@
+diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+--- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
++++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+@@ -631,6 +631,17 @@ AppleCLCD::start(IOService *provider)
+ 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
+ 	setProperty("external", false);
+ 	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	/*
++	 * The display's UUID. With Metal (metal_ws=1) backboardd builds the IOMFB display and reads IOMFBUUID (QuartzCore
++	 * reads it too); system gestures come through touch streams named by display UUID (BKSTouchStream
++	 * initWithContextID:displayUUID:). k87: taps worked but no edge gesture (unlock, Control Center), and IOMFBUUID
++	 * was missing. A fixed, made-up value: the same on every boot. veuxfbuuid=0 leaves it out.
++	 */
++	uint32_t uuid = 1;
++	PE_parse_boot_argn("veuxfbuuid", &uuid, sizeof(uuid));
++	if (uuid) {
++		setProperty("IOMFBUUID", "5645555E-0000-4000-8000-564555584642");
++	}
+ 	if (blStart()) {
+ 		uint32_t svc = 1;
+ 		PE_parse_boot_argn("veuxbl_svc", &svc, sizeof(svc));
