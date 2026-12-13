@@ -67,7 +67,7 @@ Values are numbers unless said otherwise; "default" is the value when the boot-a
 | --- | --- | --- |
 | `veuxtouchrawx=N veuxtouchrawy=N` | 8640, 19200 | the touch controller's coordinate range (the veux's own: no need to set them) |
 | `veuxtouch=0` | 1 | no touch |
-| `veuxtouchdelay=N` | 45 | seconds after boot before touch starts |
+| `veuxtouchdelay=N` | 3 (45 before xnu 0023) | seconds after boot before touch starts |
 | `veuxkeys=0` | 1 | no buttons (Power, Volume) |
 | `veuxtorchlevel=N` | 48 | torch brightness, 1–127 (Volume up + Volume down toggles the torch) |
 | `veuxhidtest=N` | 0 | press Home every N seconds (to test input without touching the phone) |
