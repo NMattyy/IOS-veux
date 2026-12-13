@@ -87,8 +87,13 @@ def launchd(root):
     removed = [k for k, j in jobs.items() if j.get('Label') == 'com.apple.CommCenter' and 'noncellular' not in k]
     for k in removed:
         del jobs[k]
+    # lskdd (FairPlay key services) exits with -42660 about once a second here once the network is up, and launchd
+    # restarts it at once (ThrottleInterval 0): two processes spawned a second for good (k117, 13/12/2026).
+    lskdd = '/System/Library/LaunchDaemons/com.apple.lskdd.plist'
+    dropped = jobs.pop(lskdd, None) is not None
     save(path, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
-    print(f'launchd.plist: {renamed} _PanicOnCrash renamed, {len(removed)} CommCenter jobs removed')
+    print(f'launchd.plist: {renamed} _PanicOnCrash renamed, {len(removed)} CommCenter jobs removed'
+          f'{", lskdd removed" if dropped else ""}')
 
 
 def containers(root):
