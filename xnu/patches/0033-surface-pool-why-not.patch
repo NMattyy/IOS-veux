@@ -1,0 +1,18 @@
+diff --git a/iokit/Kernel/arm/VeuxSurface.cpp b/iokit/Kernel/arm/VeuxSurface.cpp
+--- a/iokit/Kernel/arm/VeuxSurface.cpp
++++ b/iokit/Kernel/arm/VeuxSurface.cpp
+@@ -117,6 +117,14 @@ veux_pool_take(VeuxSurface *s)
+ {
+ 	if (veux_pool.n == 0 || s->width != veux_pool.w || s->height != veux_pool.h || s->pixelFormat != 0x42475241u ||
+ 	    s->planeCount > 1 || s->bytesPerElement != 4 || s->allocSize > veux_pool.slot) {
++		/* (step 33) k110: zero-copy on, but no surface ever came from the pool: say why for the big ones */
++		static uint32_t told;
++		if (veux_pool.n != 0 && s->width * s->height >= 1000000u && told < 12) {
++			told++;
++			IOLog("VEUX SURF: not for the scanout pool: %ux%u (want %ux%u) fmt %#x planes %u bpe %u bpr %u offset %u "
++			    "size %u (slot %llu)\n", s->width, s->height, veux_pool.w, veux_pool.h, s->pixelFormat, s->planeCount,
++			    s->bytesPerElement, s->bytesPerRow, s->offset, s->allocSize, (unsigned long long)veux_pool.slot);
++		}
+ 		return false;
+ 	}
+ 	IOLockLock(veux_surface_lock);
