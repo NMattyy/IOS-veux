@@ -1,0 +1,62 @@
+diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+--- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
++++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+@@ -417,6 +417,58 @@ AppleCLCD::blLoop(void *arg)
+ 				 * before 0x51 and 0x29: after sleep out the panel ignored 0x51 (k126, the user's video: the slider low,
+ 				 * the screen bright)
+ 				 */
++				/*
++				 * (step 41) the rest of the panel's on-command (the device tree's qcom,mdss-dsi-on-command for "xiaomi
++				 * k6s 38 0c 0a", between 0x11 and 0x53) again, as Android's resume does: the Samsung controller's
++				 * settings behind the F0/FC unlocks (gamma, ELVSS, the brightness path) are lost in sleep, and 0x53 and
++				 * 0x51 alone left the slider without effect after a wake (k126-k129, the user). Only the DSC picture
++				 * parameters (0x9e, 90 bytes) are not sent: the picture comes back without them.
++				 */
++				static const struct { uint8_t n; uint8_t b[8]; } oncmd[] = {
++					{ 3, { 0xf0, 0x5a, 0x5a } },
++					{ 3, { 0xb2, 0x01, 0x31 } },
++					{ 6, { 0xdf, 0x09, 0x30, 0x95, 0x46, 0xe9 } },
++					{ 3, { 0xf0, 0xa5, 0xa5 } },
++					{ 2, { 0x9d, 0x01 } },
++					{ 3, { 0xf0, 0x5a, 0x5a } },
++					{ 2, { 0x60, 0x21 } },
++					{ 2, { 0xf7, 0x0b } },
++					{ 3, { 0xf0, 0xa5, 0xa5 } },
++					{ 3, { 0xf0, 0x5a, 0x5a } },
++					{ 4, { 0xb0, 0x00, 0x15, 0xf6 } },
++					{ 2, { 0xf6, 0xf0 } },
++					{ 4, { 0xb0, 0x00, 0x28, 0xf6 } },
++					{ 2, { 0xf6, 0xf0 } },
++					{ 4, { 0xb0, 0x00, 0x3b, 0xf6 } },
++					{ 2, { 0xf6, 0xf0 } },
++					{ 4, { 0xb0, 0x00, 0x0a, 0xf4 } },
++					{ 2, { 0xf4, 0x98 } },
++					{ 4, { 0xb0, 0x00, 0x11, 0xf4 } },
++					{ 2, { 0xf4, 0xee } },
++					{ 4, { 0xb0, 0x00, 0x18, 0xb2 } },
++					{ 2, { 0xb2, 0x1c } },
++					{ 3, { 0xfc, 0x5a, 0x5a } },
++					{ 4, { 0xb0, 0x00, 0x11, 0xfe } },
++					{ 2, { 0xfe, 0x00 } },
++					{ 3, { 0xfc, 0xa5, 0xa5 } },
++					{ 4, { 0xb0, 0x00, 0x0d, 0xb2 } },
++					{ 2, { 0xb2, 0x20 } },
++					{ 4, { 0xb0, 0x00, 0x0c, 0xb2 } },
++					{ 2, { 0xb2, 0x30 } },
++					{ 2, { 0xf7, 0x0b } },
++					{ 3, { 0xf0, 0xa5, 0xa5 } },
++					{ 3, { 0xf0, 0x5a, 0x5a } },
++					{ 3, { 0xfc, 0x5a, 0x5a } },
++					{ 4, { 0xed, 0x01, 0xcd, 0x00 } },
++					{ 2, { 0xe1, 0x93 } },
++					{ 4, { 0xb0, 0x00, 0x06, 0xf4 } },
++					{ 2, { 0xf4, 0x1f } },
++					{ 3, { 0xf0, 0xa5, 0xa5 } },
++					{ 3, { 0xfc, 0xa5, 0xa5 } }
++				};
++				for (unsigned i = 0; i < sizeof(oncmd) / sizeof(oncmd[0]); i++) {
++					ok = fb->dsiDcs(oncmd[i].b, oncmd[i].n) && ok;
++				}
+ 				static const uint8_t bctrl[2] = { 0x53, 0x20 };
+ 				ok = fb->dsiDcs(bctrl, 2) && ok;
+ 				if (fb->fBlWant != 0) {
