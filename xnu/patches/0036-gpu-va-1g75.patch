@@ -1,0 +1,120 @@
+diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
+--- a/bsd/dev/veux_gpu.c
++++ b/bsd/dev/veux_gpu.c
+@@ -332,12 +332,20 @@ static void gpu_cp_dump(vm_offset_t gpu, const char *when);
+  * k66; Linux gives the A619 ADRENO_QUIRK_4GB_VA (its GPU addresses below 4 GiB), and on k65 a compute shader's stores
+  * through a buffer at 0x40_xxxx_xxxx never landed, while the command processor's own copies there did.
+  */
+-#define GMMU_USER_VA	0x40000000ull
+-#define GMMU_L3_MAX	512			/* up to 512 level 3 tables (made on demand): 1 GiB of 4 KiB pages */
++/*
++ * (step 36) 1.75 GiB: from 256 MiB up to 2 GiB, the two level-1 slots below the identity blocks (each its own level 2
++ * table). With Metal in every app (metal_all=1) the 1 GiB from 1 GiB ran out (k126, YouTube in Safari: "GPU addresses
++ * full", WebKit's textures refused). The first 256 MiB stay unmapped: GMEM is routed at 0x100000 (UCHE_GMEM_RANGE).
++ * GMMU_USER_VA is now the tables' base (0): the level 3 tables are indexed by GPU address / 2 MiB.
++ */
++#define GMMU_USER_VA	0x0ull
++#define GMMU_USER_LO	0x10000000ull
++#define GMMU_USER_HI	0x80000000ull
++#define GMMU_L3_MAX	1024			/* up to 1024 level 3 tables (made on demand): 2 GiB of 4 KiB pages */
+ static struct {
+ 	bool on;
+-	uint64_t *l1, *l2, *l3[GMMU_L3_MAX];
+-	uint64_t l1_pa, l2_pa, l3_pa[GMMU_L3_MAX];
++	uint64_t *l1, *l2x[2], *l3[GMMU_L3_MAX];
++	uint64_t l1_pa, l2x_pa[2], l3_pa[GMMU_L3_MAX];
+ 	vm_offset_t cb;
+ 	bool ib_ok;	/* the CP fetched a command buffer through the tables (mmu test 2) */
+ } gmmu;
+@@ -367,20 +375,24 @@ gpu_mmu_enable(vm_offset_t cb)
+ 	gmmu_step("tables");
+ 	gmmu.cb = cb;
+ 	gmmu.l1 = (uint64_t *)gpu_contig(0x1000, &gmmu.l1_pa);
+-	gmmu.l2 = (uint64_t *)gpu_contig(0x1000, &gmmu.l2_pa);
+-	if (!gmmu.l1 || !gmmu.l2) {
++	gmmu.l2x[0] = (uint64_t *)gpu_contig(0x1000, &gmmu.l2x_pa[0]);
++	gmmu.l2x[1] = (uint64_t *)gpu_contig(0x1000, &gmmu.l2x_pa[1]);
++	if (!gmmu.l1 || !gmmu.l2x[0] || !gmmu.l2x[1]) {
+ 		printf("VEUX GPU: mmu: no memory for tables\n");
+ 		return false;
+ 	}
+ 	bzero(gmmu.l1, 0x1000);
+-	bzero(gmmu.l2, 0x1000);
++	bzero(gmmu.l2x[0], 0x1000);
++	bzero(gmmu.l2x[1], 0x1000);
+ 	/* Block: AF (10), SH outer (2 << 8), AP[1:0] = 01 RW at any level (1 << 6), AttrIndx 0, type 01. */
+ 	for (uint64_t gb = 2; gb < 16; gb++) {
+ 		gmmu.l1[gb] = (gb << 30) | (1ull << 10) | (2ull << 8) | (1ull << 6) | 1ull;
+ 	}
+-	gmmu.l1[GMMU_USER_VA >> 30] = gmmu.l2_pa | 3ull;	/* table */
++	gmmu.l1[0] = gmmu.l2x_pa[0] | 3ull;	/* tables: 0-1 GiB, 1-2 GiB */
++	gmmu.l1[1] = gmmu.l2x_pa[1] | 3ull;
+ 	flush_dcache((vm_offset_t)gmmu.l1, 0x1000, 0);
+-	flush_dcache((vm_offset_t)gmmu.l2, 0x1000, 0);
++	flush_dcache((vm_offset_t)gmmu.l2x[0], 0x1000, 0);
++	flush_dcache((vm_offset_t)gmmu.l2x[1], 0x1000, 0);
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	gmmu_step("registers (translation still off)");
+ 	gpu_wr(cb, 0x0, 0);					/* SCTLR: off while programming */
+@@ -429,8 +441,7 @@ bool veux_gpu_unmap(uint64_t va, uint64_t size);
+ bool
+ veux_gpu_map(uint64_t va, uint64_t pa, uint64_t size, bool read_only)
+ {
+-	if (!gmmu.on || (va & 0xfffu) || (pa & 0xfffu) || va < GMMU_USER_VA ||
+-	    va + size > GMMU_USER_VA + (uint64_t)GMMU_L3_MAX * (2ull << 20)) {
++	if (!gmmu.on || (va & 0xfffu) || (pa & 0xfffu) || va < GMMU_USER_LO || va + size > GMMU_USER_HI) {
+ 		return false;
+ 	}
+ 	for (uint64_t o = 0; o < size; o += 0x1000) {
+@@ -443,8 +454,8 @@ veux_gpu_map(uint64_t va, uint64_t pa, uint64_t size, bool read_only)
+ 			}
+ 			bzero(gmmu.l3[i2], 0x1000);
+ 			flush_dcache((vm_offset_t)gmmu.l3[i2], 0x1000, 0);
+-			gmmu.l2[i2] = gmmu.l3_pa[i2] | 3ull;
+-			flush_dcache((vm_offset_t)&gmmu.l2[i2], 8, 0);
++			gmmu.l2x[i2 >> 9][i2 & 511u] = gmmu.l3_pa[i2] | 3ull;
++			flush_dcache((vm_offset_t)&gmmu.l2x[i2 >> 9][i2 & 511u], 8, 0);
+ 		}
+ 		/* Page: AF, SH outer, AP 01 (RW) or 11 (RO), AttrIndx 0, type 11. */
+ 		gmmu.l3[i2][i3] = (pa + o) | (1ull << 10) | (2ull << 8) | ((read_only ? 3ull : 1ull) << 6) | 3ull;
+@@ -458,7 +469,7 @@ veux_gpu_map(uint64_t va, uint64_t pa, uint64_t size, bool read_only)
+ bool
+ veux_gpu_unmap(uint64_t va, uint64_t size)
+ {
+-	if (!gmmu.on || va < GMMU_USER_VA) {
++	if (!gmmu.on || va < GMMU_USER_LO || va >= GMMU_USER_HI) {
+ 		return false;
+ 	}
+ 	for (uint64_t o = 0; o < size; o += 0x1000) {
+@@ -482,7 +493,7 @@ gpu_va_to_pa(uint64_t va)
+ 	if (va >= 0x80000000ull && va < 0x400000000ull) {
+ 		return va;
+ 	}
+-	if (!gmmu.on || va < GMMU_USER_VA) {
++	if (!gmmu.on || va < GMMU_USER_LO || va >= GMMU_USER_HI) {
+ 		return 0;
+ 	}
+ 	uint64_t off = va - GMMU_USER_VA;
+@@ -500,7 +511,7 @@ gpu_va_page(uint64_t va)
+ 	if (va >= 0x80000000ull && va < 0x400000000ull) {
+ 		return 1;
+ 	}
+-	if (!gmmu.on || va < GMMU_USER_VA) {
++	if (!gmmu.on || va < GMMU_USER_LO || va >= GMMU_USER_HI) {
+ 		return 0;
+ 	}
+ 	uint64_t off = va - GMMU_USER_VA;
+diff --git a/iokit/Kernel/arm/VeuxHakiosGPU.cpp b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+--- a/iokit/Kernel/arm/VeuxHakiosGPU.cpp
++++ b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+@@ -109,8 +109,8 @@ struct drm_gem_close { uint32_t handle, pad; };
+ struct hakios_surface { uint32_t surface, handle; uint64_t size; uint32_t offset, rowBytes, width, height, pixelFormat, planes; };
+ #define HK_SURFACE_DESCRIBE 0xffffffffu         /* handle in: only describe the surface, no buffer */
+ 
+-#define HK_VA_START     0x40000000ull           /* veux_gpu.c GMMU_USER_VA: below 4 GiB (A619, ADRENO_QUIRK_4GB_VA) */
+-#define HK_VA_PAGES     (262144u)               /* 1 GiB of 4 KiB pages (one level 2 table) */
++#define HK_VA_START     0x10000000ull           /* veux_gpu.c GMMU_USER_LO: below 4 GiB (A619, ADRENO_QUIRK_4GB_VA) */
++#define HK_VA_PAGES     (458752u)               /* (step 36) 1.75 GiB of 4 KiB pages, up to 2 GiB (GMMU_USER_HI) */
+ #define HK_BUFFERS      4096u
+ #define HK_BUFFER_MAX   (64ull << 20)
+ #define HK_CMDS         64u
