@@ -85,8 +85,11 @@ The Pixel 3 plays through its speaker: a HakiOS audio HAL plug-in writes to a de
 the ADSP (ASM, ADM, AFE over quaternary TDM) and the two amplifiers (patches 0185, 0187, 0190). Here:
 
 - the ADSP already runs and opens `apr_audio_svc` (k101 log), the channel those commands go over;
-- the two AW88261 amplifiers answer on I2C (component 0020); which TDM/MI2S port feeds them is still to find in the
-  vendor device tree.
+- the two AW88261 amplifiers answer on I2C (component 0020). The vendor device tree ties them (`aw882xx_smartpa`
+  at 0x34 and 0x35, channels 0 and 1) to AFE port **0x1002, SECONDARY_MI2S_RX**, with their feedback on 0x1003
+  (SECONDARY_MI2S_TX). The sound card enables MI2S (`qcom,mi2s-audio-intf`), as master, with the `sec-mi2s` pins.
+  So it is the Pixel 3's route with secondary MI2S in place of quaternary TDM: ASM stream, ADM copp, AFE port
+  0x1002 started with the MI2S clocks, then the amplifiers.
 
 ## Sensors
 
