@@ -1,0 +1,132 @@
+diff --git a/iokit/Kernel/arm/VeuxHakiosGPU.cpp b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+--- a/iokit/Kernel/arm/VeuxHakiosGPU.cpp
++++ b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+@@ -247,6 +247,8 @@ HakiosGPU::start(IOService *provider)
+ 
+ /* (xnu 0042) a minute's cache maintenance and waits, on the log: where a frame's time goes */
+ static uint32_t hk_clean_all;           /* veuxgpucleanall=1: every used buffer after every wait, as before 0042 */
++static uint32_t hk_seed_skip = 1;       /* (xnu 0046) veuxgpuseedskip=0: clean surfaces on every submit, as before */
++static uint64_t hk_stat_skip_bytes;
+ static uint64_t hk_stat_t0, hk_stat_submits, hk_stat_waits, hk_stat_submit_bytes, hk_stat_wait_bytes;
+ static uint64_t hk_stat_submit_abs, hk_stat_wait_abs, hk_stat_clean_abs;
+ static uint32_t hk_stat_lines;
+@@ -266,6 +268,7 @@ hk_stat_report(void)
+ 	if (hk_stat_t0 == 0) {
+ 		hk_stat_t0 = now;
+ 		(void)PE_parse_boot_argn("veuxgpucleanall", &hk_clean_all, sizeof(hk_clean_all));
++		(void)PE_parse_boot_argn("veuxgpuseedskip", &hk_seed_skip, sizeof(hk_seed_skip));
+ 		return;
+ 	}
+ 	if (hk_us(now - hk_stat_t0) < 60000000ull) {
+@@ -274,12 +277,12 @@ hk_stat_report(void)
+ 	if (hk_stat_lines < 30 && hk_stat_waits != 0 && hk_stat_submits != 0) {
+ 		hk_stat_lines++;
+ 		IOLog("VEUX HKGPU: last 60 s: %llu submits, caches %llu MB, %llu us each; %llu waits, %llu us waiting each, "
+-		    "then caches %llu MB, %llu us each\n", hk_stat_submits, hk_stat_submit_bytes >> 20,
++		    "then caches %llu MB, %llu us each; %llu MB of unchanged surfaces not cleaned\n", hk_stat_submits, hk_stat_submit_bytes >> 20,
+ 		    hk_us(hk_stat_submit_abs) / hk_stat_submits, hk_stat_waits, hk_us(hk_stat_wait_abs) / hk_stat_waits,
+-		    hk_stat_wait_bytes >> 20, hk_us(hk_stat_clean_abs) / hk_stat_waits);
++		    hk_stat_wait_bytes >> 20, hk_us(hk_stat_clean_abs) / hk_stat_waits, hk_stat_skip_bytes >> 20);
+ 	}
+ 	hk_stat_t0 = now;
+-	hk_stat_submits = hk_stat_waits = hk_stat_submit_bytes = hk_stat_wait_bytes = 0;
++	hk_stat_submits = hk_stat_waits = hk_stat_submit_bytes = hk_stat_wait_bytes = hk_stat_skip_bytes = 0;
+ 	hk_stat_submit_abs = hk_stat_wait_abs = hk_stat_clean_abs = 0;
+ }
+ 
+@@ -290,6 +293,8 @@ class HakiosGPUUserClient : public IOUserClient {
+ 		uint64_t va, size;
+ 		uint32_t flags, fence;
+ 		uint32_t cleanFence;    /* (xnu 0042) the fence this buffer's caches were last made good after (0: never) */
++		uint32_t cleanSeed;     /* (xnu 0046) a surface's seed when its caches were last made good */
++		bool seedValid;         /* (xnu 0046) cleanSeed is set */
+ 		uintptr_t kva;          /* the kernel's view, for cache maintenance (0: none) */
+ 		VeuxSurface *surf;      /* held while the buffer lives (a surface's buffer) */
+ 		bool stale;             /* let go by reclaim(): the handle stays taken until the client closes it */
+@@ -353,6 +358,7 @@ HakiosGPUUserClient::drop(Buffer *b)
+ 	b->kva = 0;
+ 	b->va = b->size = 0;
+ 	b->fence = b->flags = 0;
++	b->seedValid = false;
+ 	fCount--;
+ }
+ 
+@@ -468,6 +474,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new *r)
+ 	fBuf[slot].size = size;
+ 	fBuf[slot].flags = r->flags;
+ 	fBuf[slot].fence = 0;
++	fBuf[slot].seedValid = false;
+ 	fCount++;
+ 	IOLockUnlock(gHkLock);
+ 	r->handle = slot + 1;
+@@ -582,6 +589,7 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface *r)
+ 	fBuf[slot].size = size;
+ 	fBuf[slot].flags = 0;
+ 	fBuf[slot].fence = 0;
++	fBuf[slot].seedValid = false;
+ 	fCount++;
+ 	IOLockUnlock(gHkLock);
+ 	r->handle = slot + 1;
+@@ -663,8 +671,20 @@ HakiosGPUUserClient::submit(struct msm_gem_submit *r)
+ 		if (b == NULL) {
+ 			ret = kIOReturnBadArgument;
+ 		} else if (b->kva) {
+-			flush_dcache((vm_offset_t)b->kva, (unsigned)b->size, 0);
+-			hk_stat_submit_bytes += b->size;
++			/*
++			 * (xnu 0046) A surface the CPU has not written since its caches were last made good (its seed, which
++			 * moves on each unlock after a write, unchanged): nothing of the CPU's to push out. k99: 48 MB cleaned
++			 * a submit, 2 ms, mostly the window server's surfaces the GPU only reads again.
++			 */
++			uint32_t seed = b->surf != NULL ? veux_surface_seed_now(b->surf) : 0;
++			if (hk_seed_skip && b->surf != NULL && b->seedValid && seed == b->cleanSeed) {
++				hk_stat_skip_bytes += b->size;
++			} else {
++				flush_dcache((vm_offset_t)b->kva, (unsigned)b->size, 0);
++				hk_stat_submit_bytes += b->size;
++				b->cleanSeed = seed;
++				b->seedValid = b->surf != NULL;
++			}
+ 		}
+ 	}
+ 	hk_stat_submit_abs += mach_absolute_time() - tf0;
+@@ -769,7 +789,11 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 				Buffer *b = &fBuf[i];
+ 				if (b->md != NULL && b->kva != 0 && b->fence != 0 && (int32_t)(r->fence - b->fence) >= 0 &&
+ 				    (hk_clean_all || b->cleanFence != b->fence)) {
++					uint32_t seed = b->surf != NULL ? veux_surface_seed_now(b->surf) : 0;
+ 					flush_dcache((vm_offset_t)b->kva, (unsigned)b->size, 0);
++					if (b->surf != NULL && b->seedValid) {
++						b->cleanSeed = seed;    /* (a write before this clean is out now too) */
++					}
+ 					b->cleanFence = b->fence;
+ 					hk_stat_wait_bytes += b->size;
+ 				}
+diff --git a/iokit/Kernel/arm/VeuxSurface.cpp b/iokit/Kernel/arm/VeuxSurface.cpp
+--- a/iokit/Kernel/arm/VeuxSurface.cpp
++++ b/iokit/Kernel/arm/VeuxSurface.cpp
+@@ -111,6 +111,13 @@ veux_surface_seed(VeuxSurface *s)
+ 	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + VEUX_SURFACE_STATE_SEED);
+ }
+ 
++/* (xnu 0046) the seed now: it moves on each unlock after a write by the CPU */
++uint32_t
++veux_surface_seed_now(VeuxSurface *s)
++{
++	return *(volatile uint32_t *)veux_surface_seed(s);
++}
++
+ /*
+  * Give the surface an id and a table slot; the table holds one retain and a
+  * user count (creators, client mappings, kernel holders). Lock held.
+diff --git a/iokit/Kernel/arm/VeuxSurface.h b/iokit/Kernel/arm/VeuxSurface.h
+--- a/iokit/Kernel/arm/VeuxSurface.h
++++ b/iokit/Kernel/arm/VeuxSurface.h
+@@ -52,6 +52,7 @@ VeuxSurface *veux_surface_copy(uint32_t id);
+ 
+ /* Whether the surface is still in the id table (someone still has it), not only held by a reference. */
+ bool veux_surface_alive(VeuxSurface *s);
++uint32_t veux_surface_seed_now(VeuxSurface *s);
+ 
+ /*
+  * Publish physical memory (the panel framebuffer) as a surface. Returns a
