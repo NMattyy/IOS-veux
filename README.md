@@ -162,7 +162,8 @@ Run it as your normal user, **not** with `sudo` in front; it asks for the passwo
 1. builds an HFS+ image of `SIZE` (default 20 GB) from the three DMGs;
 2. applies the veux tweaks (with `SYSTEM_APPS=1`, also moves the removable system apps into `/Applications`) and
    installs the VeuxAudio plug-in, which gives iOS its vibrations (built with LLVM clang against the public iOS 16.5
-   SDK from theos/sdks, set as `SDK`; `AUDIO=0` leaves it out);
+   SDK from theos/sdks, set as `SDK`; `AUDIO=0` leaves it out) and ArcturusEngine, the GPU's Metal plug-in (used only
+   with boot-args `veuxmetal=1 metal_ws=1`; `ARCTURUS=0` leaves it out; its build fetches HakiOS's Arcturus with git);
 3. checks for empty files;
 4. runs fsck;
 5. writes the sparse image.

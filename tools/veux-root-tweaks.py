@@ -2,7 +2,7 @@
 """Apply the VEUX bring-up changes to an iOS root made by tools/mkiosroot.sh.
 
   sudo veux-root-tweaks.py [--system-apps] [--veuxsh VEUXSH] [--audio VEUXAUDIO_DRIVER]
-                          [--bluetool VEUXBLUETOOL] MOUNTED_ROOT
+                          [--bluetool VEUXBLUETOOL] [--arcturus ARCTURUSENGINE_BUNDLE] MOUNTED_ROOT
 
 MOUNTED_ROOT is the HFS+ image mounted read-write (Linux: run
 `fsck.hfsplus -fy` on the image, then `mount -t hfsplus -o loop,force`).
@@ -37,6 +37,9 @@ screen (image versions v8-v14 in abujcec/ios-port-veux NOTES.md):
   bluetool        only with --bluetool FILE: veuxbluetool (userland/veuxbluetool) as /usr/sbin/BlueTool,
                   Apple's kept as /usr/sbin/BlueTool.apple: bluetoothd's boot/init scripts answered as
                   done (Apple's are for Broadcom chips; the kernel has already started the WCN3990)
+  arcturus        only with --arcturus DIR: ArcturusEngine.bundle (userland/veuxarcturus), the Adreno 619's
+                  Metal plug-in, in /System/Library/Extensions; iOS loads it only when the kernel has
+                  boot-arg veuxmetal=1 (without it iOS draws in software, as before)
   activation      mobileactivationd data ark seeded; the actual Activated state
                   comes from its Hactivation branch, selected by the /chosen
                   security-status properties in tools/mkadt.py
@@ -204,6 +207,20 @@ def bluetool(root, binary):
     print('BlueTool replaced by veuxbluetool (Apple\'s kept as BlueTool.apple)')
 
 
+def arcturus(root, bundle):
+    dst = os.path.join(root, 'System/Library/Extensions', os.path.basename(bundle.rstrip('/')))
+    if os.path.exists(dst):
+        shutil.rmtree(dst)
+    shutil.copytree(bundle, dst)
+    for d, dirs, files in os.walk(dst):
+        os.chown(d, 0, 0)
+        os.chmod(d, 0o755)
+        for f in files:
+            os.chown(os.path.join(d, f), 0, 0)
+            os.chmod(os.path.join(d, f), 0o755 if f == 'ArcturusEngine' else 0o644)
+    print(f'arcturus: {os.path.basename(dst)} installed (used with boot-arg veuxmetal=1)')
+
+
 def main():
     args = sys.argv[1:]
     system_apps = '--system-apps' in args
@@ -223,6 +240,11 @@ def main():
         i = args.index('--bluetool')
         bluetool_bin = args[i + 1]
         del args[i:i + 2]
+    arcturus_bundle = None
+    if '--arcturus' in args:
+        i = args.index('--arcturus')
+        arcturus_bundle = args[i + 1]
+        del args[i:i + 2]
     if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')):
         sys.exit(__doc__)
     root = args[0]
@@ -236,6 +258,8 @@ def main():
         veuxsh(root, veuxsh_bin)
     if bluetool_bin:
         bluetool(root, bluetool_bin)
+    if arcturus_bundle:
+        arcturus(root, arcturus_bundle)
     merge_pref(root, 'com.apple.migration', {
         'LastSystemVersion': BUILD,
         'DMUserDataDisposition': {'SyntheticDidUpgrade': False, 'buildVersion': BUILD}})

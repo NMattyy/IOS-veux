@@ -63,6 +63,14 @@ if [[ ${AUDIO:-1} == 1 ]]; then
   "$(dirname "$T")/userland/veuxaudio/build.sh" >/dev/null
   tweak_args+=(--audio "$(dirname "$T")/userland/veuxaudio/out/VeuxAudio.driver")
 fi
+# ARCTURUS=1 (default): ArcturusEngine.bundle (userland/veuxarcturus), the Metal plug-in for the Adreno 619, in
+# /System/Library/Extensions. iOS uses it only with boot-arg veuxmetal=1 (metal_ws=1 for the interface); without
+# them it draws in software as before. Needs SDK= and git (it fetches HakiOS's Arcturus at a pinned commit).
+# ARCTURUS=0 to leave out.
+if [[ ${ARCTURUS:-1} == 1 ]]; then
+  "$(dirname "$T")/userland/veuxarcturus/build.sh" >/dev/null
+  tweak_args+=(--arcturus "$(dirname "$T")/userland/veuxarcturus/out/ArcturusEngine.bundle")
+fi
 sudo python3 -I "$T/veux-root-tweaks.py" ${SYSTEM_APPS:+$([[ $SYSTEM_APPS == 1 ]] && echo --system-apps)} "${tweak_args[@]}" "$MNT"
 
 echo "== 3/5 empty-file check (Apple's own empty files plus hard links: a few hundred)"
