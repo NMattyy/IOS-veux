@@ -89,11 +89,15 @@ def launchd(root):
         del jobs[k]
     # lskdd (FairPlay key services) exits with -42660 about once a second here once the network is up, and launchd
     # restarts it at once (ThrottleInterval 0): two processes spawned a second for good (k117, 13/12/2026).
+    # fairplayd.H2 and wifip2pd exit every 10 s here (no Secure Enclave; no AWDL interface), and launchd starts them
+    # again each time (k121, 13/12/2026). The Pixel 3 port dropped fairplayd too: with it, Photos hung on checkpointd.
     lskdd = '/System/Library/LaunchDaemons/com.apple.lskdd.plist'
     dropped = jobs.pop(lskdd, None) is not None
+    for extra in ('com.apple.fairplayd.H2', 'com.apple.wifip2pd'):
+        jobs.pop(f'/System/Library/LaunchDaemons/{extra}.plist', None)
     save(path, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
     print(f'launchd.plist: {renamed} _PanicOnCrash renamed, {len(removed)} CommCenter jobs removed'
-          f'{", lskdd removed" if dropped else ""}')
+          f'{", lskdd, fairplayd.H2 and wifip2pd removed" if dropped else ""}')
 
 
 def containers(root):
