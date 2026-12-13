@@ -2,7 +2,7 @@ diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/veux_smem.c
-@@ -0,0 +1,1800 @@
+@@ -0,0 +1,2221 @@
 +/*
 + * veux SMEM, step 1: READ-ONLY look at the memory the processors share (vendor DT smem@80900000,
 + * 0x200000; layout as Linux drivers/soc/qcom/smem.c and smp2p.c). The partition table "$TOC" is in
@@ -16,6 +16,7 @@ new file mode 100644
 +#include <sys/systm.h>
 +#include <machine/machine_routines.h>
 +#include <kern/thread.h>
++#include <pexpert/pexpert.h>
 +
 +extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 +void veux_smem_dump(const char *when);
@@ -342,12 +343,114 @@ new file mode 100644
 +	}
 +}
 +
++/*
++ * An item of SMEM's global heap (not in a host's partition): the global partition (both hosts 0xfffe, SMEM v12),
++ * else the old table of contents at offset 160 (allocated, offset, size, aux_base). Its data offset, or 0.
++ */
++static uint32_t
++smem_global(uint16_t item, uint32_t *size)
++{
++	uint32_t pt = SMEM_SIZE - 0x1000u;
++	uint32_t n = rd32(pt + 8);
++	for (uint32_t i = 0; i < n && i < 32; i++) {
++		uint32_t e = pt + 32 + i * 48;
++		if (rd16(e + 12) == 0xfffeu && rd16(e + 14) == 0xfffeu) {
++			uint32_t off = rd32(e);
++			return rd32(off) == 0x54525024u ? smem_find(off, item, size) : 0;
++		}
++	}
++	if (item >= 512) {
++		return 0;
++	}
++	uint32_t t = 160u + item * 16u;
++	if (rd32(t) != 1u || rd32(t + 4) == 0 || rd32(t + 4) >= SMEM_SIZE) {
++		return 0;
++	}
++	*size = rd32(t + 8);
++	return rd32(t + 4);
++}
++
++/*
++ * The modem's crash reason: SMEM item 421, a text the modem writes before it stops (Linux's qcom_q6v5_mss
++ * prints it as "fatal error received: ..."). Printable characters only, at most 240.
++ */
++static void
++modem_reason(const char *when)
++{
++	uint32_t size = 0, off = smem_global(421, &size);
++	if (!off || size == 0) {
++		printf("VEUX MODEM: %s: no crash reason in SMEM (item 421 not there)\n", when);
++		return;
++	}
++	char r[241];
++	unsigned k = 0;
++	for (uint32_t i = 0; i < size && k < 240; i++) {
++		uint8_t c = *(volatile uint8_t *)(smem + off + i);
++		if (c == 0) {
++			break;
++		}
++		r[k++] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
++	}
++	r[k] = 0;
++	printf("VEUX MODEM: %s: crash reason (%u bytes): \"%s\"\n", when, size, r);
++}
++
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++
++/*
++ * After the modem is ready nobody looked at its SMP2P bits any more, so on k76-k83 it stopped with no reason
++ * logged. This watches its "slave-kernel" entry for 30 minutes: every change is logged (bit 0 fatal, 1 ready,
++ * 2 handover, 3 stop-ack), and on the fatal bit the crash reason. Read only.
++ */
++static uint32_t modem_part;
++
++static void
++modem_watch(void *arg __unused, wait_result_t wr __unused)
++{
++	uint32_t last = 0xffffffffu;
++	bool told = false;
++	for (unsigned t = 0; t < 30u * 60u * 4u; t++) {
++		uint32_t isize = 0, in = smem_find(modem_part, 435, &isize), v = 0;
++		for (unsigned e = 0; in && e < rd16(in + 14) && e < 16; e++) {
++			char n[13];
++			for (unsigned c = 0; c < 12; c++) {
++				n[c] = (char)*(volatile uint8_t *)(smem + in + 20 + e * 20 + c);
++			}
++			n[12] = 0;
++			if (strcmp(n, "slave-kernel") == 0) {
++				v = rd32(in + 20 + e * 20 + 16);
++			}
++		}
++		if (v != last) {
++			printf("VEUX MODEM: t=%u s: slave-kernel bits %#x -> %#x%s\n", t / 4u, last, v,
++			    (v & 1u) ? " (FATAL)" : "");
++			if ((v & 1u) && !told) {
++				modem_reason("fatal bit");
++				told = true;
++			}
++			last = v;
++		}
++		if (!told && (t == 4u * 60u || t == 4u * 600u)) {
++			modem_reason(t == 4u * 60u ? "60 s after ready" : "600 s after ready");
++		}
++		IOSleep(250);
++	}
++	printf("VEUX MODEM: watch ends after 30 min\n");
++}
++
 +void
 +veux_smp2p_modem(void)
 +{
 +	uint32_t part = veux_smp2p("modem", 1, 435, 428, 2, 120);
 +	if (part) {
 +		veux_glink_add(1, "modem", part, 2);
++		modem_part = part;
++		modem_reason("at ready");
++		thread_t th;
++		if (kernel_thread_start(modem_watch, NULL, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++		}
 +	}
 +}
 +
@@ -600,6 +703,7 @@ new file mode 100644
 +extern void *veux_gpu_alloc(uint32_t size, uint64_t *gpu_addr);
 +extern void flush_dcache(vm_offset_t addr, unsigned count, int phys);
 +extern void *IOMallocData(vm_size_t size);
++extern void IOFreeData(void *address, vm_size_t size);
 +uint64_t veux_scm_assign(uint64_t pa, uint64_t size, const uint32_t *dst, unsigned n);
 +
 +static struct {
@@ -607,12 +711,88 @@ new file mode 100644
 +	bool fat_ok, fat_tried, x_final;
 +	uint8_t q[4][32 + 32 + MS_BLK_MAX];	/* packets the modem had no buffer for yet, in order */
 +	uint32_t q_len[4], q_head, q_count, q_lost;
-+	/* the one transfer at a time */
-+	bool xfer;
-+	uint32_t x_node, x_port, x_cl, x_size, x_seek, x_end, x_blk, x_last;
-+	char x_name[64];
-+	unsigned files, blocks;
++	unsigned files, blocks, x_next;
++	/* (xnu 0045) the one write at a time, into ms_rw[w_file] */
++	bool wx;
++	uint32_t w_node, w_port, w_blk, w_next;
++	int w_file;
 +} ms;
++
++/*
++ * (xnu 0047) Reads, several at a time (k100: a new request took the place of one not finished), each sending up to
++ * a window of blocks per ACK (the modem asks for wsize 10 and acknowledges only a window's last block: k100 waited
++ * forever on a two-block read, and the modem's watchdog stopped it 65 s later, "DOG detects stalled initialization").
++ */
++#define MS_XFERS	4
++#define MS_WIN_MAX	4	/* the window we give: ms_send keeps at most 4 packets the modem has no buffer for */
++struct ms_xfer {
++	bool on, final;
++	uint32_t node, port, cl, size, seek, end, blk, last, win;
++	int ram;		/* (xnu 0045) the file is ms_rw[ram] (RAM), not modem_a's; -1: modem_a */
++	char name[64];
++};
++static struct ms_xfer ms_xs[MS_XFERS];
++
++/* the transfer for this port: its own, else a free one, else the oldest given out */
++static struct ms_xfer *
++ms_xfer_for(uint32_t node, uint32_t port, bool make)
++{
++	for (int i = 0; i < MS_XFERS; i++) {
++		if (ms_xs[i].on && ms_xs[i].node == node && ms_xs[i].port == port) {
++			return &ms_xs[i];
++		}
++	}
++	if (!make) {
++		return NULL;
++	}
++	for (int i = 0; i < MS_XFERS; i++) {
++		if (!ms_xs[i].on) {
++			return &ms_xs[i];
++		}
++	}
++	struct ms_xfer *x = &ms_xs[ms.x_next++ % MS_XFERS];
++	printf("VEUX MPSS: tftp: %s: dropped for a new request (%u at once)\n", x->name, MS_XFERS);
++	return x;
++}
++
++/*
++ * (xnu 0045) /readwrite/ files the modem writes over TFTP, kept in RAM only (as tqftpserv keeps them in a directory of
++ * its own): never written to any partition, gone at the next boot. k98: with the EFS read, the modem wrote
++ * /readwrite/server_check.txt again and again (27 times), each refused ("read only"): it checks the server before it
++ * uses it.
++ */
++#define MS_RW_FILES	16
++#define MS_RW_MAX	(64u << 10)
++static struct {
++	char name[96];
++	uint8_t *data;
++	uint32_t size;
++} ms_rw[MS_RW_FILES];
++
++static int
++ms_rw_find(const char *name, bool make)
++{
++	int free_slot = -1;
++	for (int i = 0; i < MS_RW_FILES; i++) {
++		if (ms_rw[i].data != NULL && strcmp(ms_rw[i].name, name) == 0) {
++			return i;
++		}
++		if (ms_rw[i].data == NULL && free_slot < 0) {
++			free_slot = i;
++		}
++	}
++	if (!make || free_slot < 0 || strlen(name) >= sizeof(ms_rw[0].name)) {
++		return -1;
++	}
++	extern void *IOMallocData(vm_size_t size);
++	ms_rw[free_slot].data = (uint8_t *)IOMallocData(MS_RW_MAX);
++	if (ms_rw[free_slot].data == NULL) {
++		return -1;
++	}
++	strlcpy(ms_rw[free_slot].name, name, sizeof(ms_rw[0].name));
++	ms_rw[free_slot].size = 0;
++	return free_slot;
++}
 +
 +/* A QRTR packet to the modem now, or kept and sent again from the poll until the modem has room for it. */
 +static bool
@@ -621,6 +801,20 @@ new file mode 100644
 +	static uint8_t buf[32 + 32 + MS_BLK_MAX];
 +	if (len > MS_BLK_MAX + 32) {
 +		return false;
++	}
++	/*
++	 * veuxmsslow=1 (with ufslogsecs=1, the default with veuxdebug=1): 1.5 s before every packet to the modem, so the
++	 * lines about the request it answers are on disk before the modem goes on. k89: the whole SoC went to crash dump
++	 * within a second of the modem's two EFS reads, and the lines after them never reached the disk.
++	 */
++	static int slow = -1;
++	if (slow < 0) {
++		uint32_t v = 0;
++		PE_parse_boot_argn("veuxmsslow", &v, sizeof(v));
++		slow = v ? 1 : 0;
++	}
++	if (slow) {
++		IOSleep(1500);
 +	}
 +	bzero(buf, 32);
 +	uint32_t *h = (uint32_t *)buf;
@@ -750,25 +944,39 @@ new file mode 100644
 +	ms_send(1, MS_XFER_PORT, node, port, e, 5 + l);
 +}
 +
-+/* the next block of the transfer, from ms.x_seek + (block - 1) * blksize */
-+static void
-+ms_tftp_block(uint32_t blk)
++/* block blk of the transfer, from seek + (blk - 1) * blksize; false when it cannot be read */
++static bool
++ms_tftp_block(struct ms_xfer *x, uint32_t blk)
 +{
 +	static uint8_t d[4 + MS_BLK_MAX];
-+	uint32_t from = ms.x_seek + (blk - 1) * ms.x_blk;
-+	uint32_t n = from >= ms.x_end ? 0 : (ms.x_end - from < ms.x_blk ? ms.x_end - from : ms.x_blk);
++	uint32_t from = x->seek + (blk - 1) * x->blk;
++	uint32_t n = from >= x->end ? 0 : (x->end - from < x->blk ? x->end - from : x->blk);
 +	d[0] = 0; d[1] = 3; d[2] = (uint8_t)(blk >> 8); d[3] = (uint8_t)blk;
-+	if (n && veux_fat_read(ms.x_cl, ms.x_size, from, d + 4, n)) {
-+		ms_tftp_error(ms.x_node, ms.x_port, 0, "read error");
-+		ms.xfer = false;
-+		return;
++	if (n && x->ram >= 0) {
++		memcpy(d + 4, ms_rw[x->ram].data + from, n);
++	} else if (n && veux_fat_read(x->cl, x->size, from, d + 4, n)) {
++		ms_tftp_error(x->node, x->port, 0, "read error");
++		x->on = false;
++		return false;
 +	}
-+	ms.x_last = blk;
-+	ms.x_final = n < ms.x_blk;
++	x->last = blk;
++	x->final = n < x->blk;
 +	ms.blocks++;
-+	ms_send(1, MS_XFER_PORT, ms.x_node, ms.x_port, d, 4 + n);
-+	if (n < ms.x_blk) {
-+		printf("VEUX MPSS: tftp: %s: %u bytes sent (from %u) in %u blocks\n", ms.x_name, ms.x_end - ms.x_seek, ms.x_seek, blk);
++	ms_send(1, MS_XFER_PORT, x->node, x->port, d, 4 + n);
++	if (x->final) {
++		printf("VEUX MPSS: tftp: %s: %u bytes sent (from %u) in %u blocks\n", x->name, x->end - x->seek, x->seek, blk);
++	}
++	return true;
++}
++
++/* a window of blocks from blk on, to the short last one at most */
++static void
++ms_tftp_window(struct ms_xfer *x, uint32_t blk)
++{
++	for (uint32_t i = 0; i < x->win; i++) {
++		if (!ms_tftp_block(x, blk + i) || x->final) {
++			return;
++		}
 +	}
 +}
 +
@@ -810,8 +1018,84 @@ new file mode 100644
 +	}
 +	printf("VEUX MPSS: tftp: %s \"%s\" from %u:%#x (blksize %u tsize %u rsize %u seek %u wsize %u)\n",
 +	    op == 1 ? "read" : op == 2 ? "write" : "op?", file, node, port, blk, tsize, rsize, seek, wsize);
++	bool rw = strncmp(file, "/readwrite/", 11) == 0;
++	if (op == 2 && rw) {
++		int f = ms_rw_find(file, true);
++		if (f < 0) {
++			ms_tftp_error(node, port, 3, "no room");
++			return;
++		}
++		ms_rw[f].size = has_seek && seek <= ms_rw[f].size ? seek : 0;
++		ms.wx = true;
++		ms.w_node = node;
++		ms.w_port = port;
++		ms.w_file = f;
++		ms.w_blk = blk > MS_BLK_MAX ? MS_BLK_MAX : (blk ? blk : 512);
++		ms.w_next = 1;
++		char oack[160];
++		uint32_t o = 2;
++		oack[0] = 0; oack[1] = 6;
++#define WOPT(k, v) do { o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%s", k) + 1; \
++	o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%u", (unsigned)(v)) + 1; } while (0)
++		if (has_blk) WOPT("blksize", ms.w_blk);
++		if (has_tsize) WOPT("tsize", tsize);
++		if (has_seek) WOPT("seek", ms_rw[f].size);
++		if (has_to) WOPT("timeoutms", timeout);
++#undef WOPT
++		if (o > 2) {
++			ms_send(1, MS_XFER_PORT, node, port, oack, o);
++		} else {
++			uint8_t ack[4] = { 0, 4, 0, 0 };
++			ms_send(1, MS_XFER_PORT, node, port, ack, 4);
++		}
++		return;
++	}
 +	if (op != 1) {
-+		ms_tftp_error(node, port, 2, "read only");
++		ms_tftp_error(node, port, 2, rw ? "bad request" : "read only");
++		return;
++	}
++	if (rw) {
++		int f = ms_rw_find(file, false);
++		if (f < 0) {
++			printf("VEUX MPSS: tftp: \"%s\" not written yet\n", file);
++			ms_tftp_error(node, port, 1, "file not found");
++			return;
++		}
++		if (seek > ms_rw[f].size) {
++			seek = ms_rw[f].size;
++		}
++		struct ms_xfer *x = ms_xfer_for(node, port, true);
++		x->on = true;
++		x->final = false;
++		ms.files++;
++		x->node = node;
++		x->port = port;
++		x->ram = f;
++		x->cl = 0;
++		x->size = ms_rw[f].size;
++		x->seek = seek;
++		x->end = has_rsize && rsize < ms_rw[f].size - seek ? seek + rsize : ms_rw[f].size;
++		x->blk = blk > MS_BLK_MAX ? MS_BLK_MAX : (blk ? blk : 512);
++		x->win = has_wsize && wsize ? (wsize < MS_WIN_MAX ? wsize : MS_WIN_MAX) : 1;
++		x->last = 0;
++		strlcpy(x->name, file, sizeof(x->name));
++		char oack[160];
++		uint32_t o = 2;
++		oack[0] = 0; oack[1] = 6;
++#define ROPT(k, v) do { o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%s", k) + 1; \
++	o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%u", (unsigned)(v)) + 1; } while (0)
++		if (has_blk) ROPT("blksize", x->blk);
++		if (has_tsize) ROPT("tsize", ms_rw[f].size);
++		if (has_rsize) ROPT("rsize", x->end - x->seek);
++		if (has_seek) ROPT("seek", seek);
++		if (has_to) ROPT("timeoutms", timeout);
++		if (has_wsize && wsize) ROPT("wsize", x->win);
++#undef ROPT
++		if (o > 2) {
++			ms_send(1, MS_XFER_PORT, node, port, oack, o);
++		} else {
++			ms_tftp_window(x, 1);
++		}
 +		return;
 +	}
 +	const char *rel = file;
@@ -838,60 +1122,96 @@ new file mode 100644
 +	if (seek > size) {
 +		seek = size;
 +	}
-+	ms.xfer = true;
++	struct ms_xfer *x = ms_xfer_for(node, port, true);
++	x->on = true;
++	x->final = false;
 +	ms.files++;
-+	ms.x_node = node;
-+	ms.x_port = port;
-+	ms.x_cl = cl;
-+	ms.x_size = size;
-+	ms.x_seek = seek;
-+	ms.x_end = has_rsize && rsize < size - seek ? seek + rsize : size;
-+	ms.x_blk = blk > MS_BLK_MAX ? MS_BLK_MAX : (blk ? blk : 512);
-+	ms.x_last = 0;
-+	strlcpy(ms.x_name, rel, sizeof(ms.x_name));
++	x->node = node;
++	x->port = port;
++	x->ram = -1;
++	x->cl = cl;
++	x->size = size;
++	x->seek = seek;
++	x->end = has_rsize && rsize < size - seek ? seek + rsize : size;
++	x->blk = blk > MS_BLK_MAX ? MS_BLK_MAX : (blk ? blk : 512);
++	x->win = has_wsize && wsize ? (wsize < MS_WIN_MAX ? wsize : MS_WIN_MAX) : 1;
++	x->last = 0;
++	strlcpy(x->name, rel, sizeof(x->name));
 +	/* OACK with the options asked for, blksize as we take it, tsize the file's */
 +	char oack[256];
 +	uint32_t o = 2;
 +	oack[0] = 0; oack[1] = 6;
 +#define OPT(k, v) do { o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%s", k) + 1; \
 +	o += (uint32_t)snprintf(oack + o, sizeof(oack) - o, "%u", (unsigned)(v)) + 1; } while (0)
-+	if (has_blk) OPT("blksize", ms.x_blk);
++	if (has_blk) OPT("blksize", x->blk);
 +	if (has_tsize) OPT("tsize", size);
-+	if (has_rsize) OPT("rsize", ms.x_end - ms.x_seek);
++	if (has_rsize) OPT("rsize", x->end - x->seek);
 +	if (has_seek) OPT("seek", seek);
 +	if (has_to) OPT("timeoutms", timeout);
++	if (has_wsize && wsize) OPT("wsize", x->win);
 +#undef OPT
-+	(void)has_wsize;	/* no window: one block per ACK */
 +	if (o > 2) {
 +		ms_send(1, MS_XFER_PORT, node, port, oack, o);
 +	} else {
-+		ms_tftp_block(1);
++		ms_tftp_window(x, 1);
 +	}
 +}
 +
 +static void
 +ms_tftp_xfer(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
 +{
-+	if (len < 4 || !ms.xfer || node != ms.x_node || port != ms.x_port) {
++	if (len >= 4 && ms.wx && node == ms.w_node && port == ms.w_port) {
++		uint16_t wop = (uint16_t)(p[0] << 8 | p[1]), wblk = (uint16_t)(p[2] << 8 | p[3]);
++		if (wop == 5) {
++			printf("VEUX MPSS: tftp: write %s: the modem ended it (error %u)\n", ms_rw[ms.w_file].name, wblk);
++			ms.wx = false;
++			return;
++		}
++		if (wop == 3) {
++			uint32_t n = len - 4;
++			uint8_t ack[4] = { 0, 4, p[2], p[3] };
++			if (wblk == (uint16_t)ms.w_next) {
++				uint32_t at = ms_rw[ms.w_file].size;
++				if (at + n > MS_RW_MAX) {
++					ms_tftp_error(node, port, 3, "disk full");
++					ms.wx = false;
++					return;
++				}
++				memcpy(ms_rw[ms.w_file].data + at, p + 4, n);
++				ms_rw[ms.w_file].size = at + n;
++				ms.w_next++;
++			}
++			ms_send(1, MS_XFER_PORT, node, port, ack, 4);       /* (an old block again: acknowledged again) */
++			if (n < ms.w_blk && wblk == (uint16_t)(ms.w_next - 1)) {
++				printf("VEUX MPSS: tftp: write %s: %u bytes, in RAM\n", ms_rw[ms.w_file].name, ms_rw[ms.w_file].size);
++				ms.wx = false;
++			}
++			return;
++		}
++	}
++	struct ms_xfer *x = len >= 4 ? ms_xfer_for(node, port, false) : NULL;
++	if (x == NULL) {
 +		return;
 +	}
 +	uint16_t op = (uint16_t)(p[0] << 8 | p[1]), blk = (uint16_t)(p[2] << 8 | p[3]);
 +	if (op == 5) {
-+		printf("VEUX MPSS: tftp: %s: the modem ended it (error %u)\n", ms.x_name, blk);
-+		ms.xfer = false;
++		printf("VEUX MPSS: tftp: %s: the modem ended it (error %u)\n", x->name, blk);
++		x->on = false;
 +		return;
 +	}
 +	if (op != 4) {
 +		return;
 +	}
-+	if (blk != (uint16_t)ms.x_last) {
++	/* blocks acknowledged up to blk: on from the next (a window's last, or one lost in it: sent again from there) */
++	uint16_t behind = (uint16_t)((uint16_t)x->last - blk);
++	if (behind > x->win) {
 +		return;		/* an old ACK again */
 +	}
-+	if (ms.x_last && ms.x_final) {
-+		ms.xfer = false;	/* the short last block acknowledged: done */
++	if (behind == 0 && x->last && x->final) {
++		x->on = false;	/* the short last block acknowledged: done */
 +		return;
 +	}
-+	ms_tftp_block((uint32_t)blk + 1);
++	ms_tftp_window(x, x->last - behind + 1);
 +}
 +
 +/*
@@ -911,7 +1231,7 @@ new file mode 100644
 +	uint8_t *file[RM_FILES];
 +	uint32_t opens, reads, writes, sectors;
 +} rm;
-+#define RM_FILE_MAX	(4u << 20)
++#define RM_FILE_MAX	(8u << 20)	/* modemst1/2 are 8 MiB (k92) */
 +
 +static void
 +rm_reply(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, uint16_t err, const void *extra, uint8_t extra_type,
@@ -930,6 +1250,45 @@ new file mode 100644
 +	uint16_t body = (uint16_t)(off - 7);
 +	memcpy(r + 5, &body, 2);
 +	ms_send(1, MS_RMTFS_PORT, node, port, r, off);
++}
++
++/*
++ * modem_fs1 and modem_fs2 from the phone's own modemst1 and modemst2, read once into RAM, as Android's rmt_storage
++ * gives them (the user's permission, 13/12/2026). k89, k91: with both blank the modem read one sector of each, asked
++ * nothing more, and the whole SoC went to crash dump. Read-only: the partitions are never written (the modem's
++ * writes stay in RAM until the phone restarts), and nothing of what is in them is logged, only how much was read.
++ * modem_fsg and modem_fsc stay blank. veuxefs=0: both blank, as before. Read before the modem starts
++ * (veux_rmtfs_prepare): k92 read them at the modem's OPEN, the first one took long (the LUNs' tables searched, 4 MiB
++ * in 64 KiB pieces), the modem sent its OPEN again and then took the whole SoC to crash dump before the answer.
++ */
++int veux_ufs_read_part(const char *part, uint64_t off, void *dst, uint32_t len);
++static const char *
++rm_load_efs(uint32_t id)
++{
++	static const char *const parts[2] = { "modemst1", "modemst2" };
++	uint32_t on = 1;
++	PE_parse_boot_argn("veuxefs", &on, sizeof(on));
++	if (!on) {
++		return "blank, in RAM (veuxefs=0)";
++	}
++	uint8_t *f = IOMallocData(RM_FILE_MAX);
++	if (f == NULL) {
++		return "blank, in RAM (no memory for the partition)";
++	}
++	bzero(f, RM_FILE_MAX);
++	uint32_t got = 0;
++	const uint32_t step = 64u << 10;
++	while (got < RM_FILE_MAX && veux_ufs_read_part(parts[id], got, f + got, step) == 0) {
++		got += step;
++	}
++	if (got == 0) {
++		IOFreeData(f, RM_FILE_MAX);
++		printf("VEUX RMTFS: %s: not read, blank\n", parts[id]);
++		return "blank, in RAM (partition not read)";
++	}
++	rm.file[id] = f;
++	printf("VEUX RMTFS: %s: %u KiB read into RAM (read-only: never written back)\n", parts[id], got >> 10);
++	return parts[id][8] == '1' ? "from modemst1, in RAM" : "from modemst2, in RAM";
 +}
 +
 +static void
@@ -980,7 +1339,11 @@ new file mode 100644
 +			}
 +		}
 +		rm.opens++;
-+		printf("VEUX RMTFS: open \"%s\" from %u:%#x: %s\n", path, node, port, id == ~0u ? "unknown, refused" : "blank, in RAM");
++		const char *from = id == ~0u ? "unknown, refused" : "blank, in RAM";
++		if (id < 2) {
++			from = rm.file[id] != NULL ? (id == 0 ? "from modemst1, in RAM" : "from modemst2, in RAM") : "blank, in RAM";
++		}
++		printf("VEUX RMTFS: open \"%s\" from %u:%#x: %s\n", path, node, port, from);
 +		rm_reply(node, port, txn, msg, id == ~0u ? 0x2e : 0, &id, 0x10, 4);
 +		break;
 +	}
@@ -1007,11 +1370,20 @@ new file mode 100644
 +			memcpy(&sec, iov + 12 * i, 4);
 +			memcpy(&off, iov + 12 * i + 4, 4);
 +			memcpy(&cnt, iov + 12 * i + 8, 4);
++			/*
++			 * phys_offset is the buffer piece's physical address, not an offset into it: Linux's rmtfs subtracts
++			 * the buffer's start (rmtfs_mem_ptr). k88 took it as an offset and refused the modem's first read
++			 * ("fs_rmts_pm.c:996:[5, 6] rmts_read_iovec failed").
++			 */
 +			uint64_t from = (uint64_t)sec * 512, n = (uint64_t)cnt * 512;
-+			if (from + n > RM_FILE_MAX || (uint64_t)off + n > RM_BUF_SIZE) {
++			uint64_t rel = (uint64_t)off - rm.pa;     /* (xnu 0043) the whole address: the buffer is below 4 GiB */
++			if ((uint64_t)off < rm.pa || from + n > RM_FILE_MAX || rel + n > RM_BUF_SIZE) {
++				printf("VEUX RMTFS: piece %u: sector %u, address %#x, %u sectors: outside (buffer at %#llx)\n", i, sec,
++				    off, cnt, rm.pa);
 +				err = 0x30;
 +				break;
 +			}
++			off = (uint32_t)rel;
 +			uint8_t *f = rm.file[caller];
 +			if (dir == 1 && f == NULL && (f = rm.file[caller] = IOMallocData(RM_FILE_MAX)) != NULL) {
 +				bzero(f, RM_FILE_MAX);
@@ -1048,14 +1420,21 @@ new file mode 100644
 +		rm_reply(node, port, txn, msg, 0, &status, 0x10, 1);
 +		break;
 +	}
-+	case 7:
++	case 7: {
 +		/*
-+		 * Not in Linux's rmtfs (requests 1 to 5); one 4-byte TLV, the caller, after ALLOC_BUFF. k76: an error stopped
-+		 * the modem; k77: no answer stopped it too. Plain success, with no data.
++		 * Xiaomi's own request (not in Linux's rmtfs): the single-SIM tag. k86 (0022) read the modem's crash reason
++		 * after our plain success: "rmts_api.c:1579:get single sim tag on RMTS succeeded but single sim tag invalid".
++		 * The phone's vendor rmt_storage (rmt_storage_odm_get_single_sim_tag_cb) answers success and one byte,
++		 * single_sim_tag: 1 when the property ro.miui.singlesim starts with "1", else 2 (its initial value too).
++		 * The veux is dual-SIM and nothing sets that property: 2. Boot-arg veuxsimtag=N sends N instead.
 +		 */
-+		printf("VEUX RMTFS: request 0x7 from %u:%#x (caller %u): answered success\n", node, port, caller);
-+		rm_reply(node, port, txn, msg, 0, NULL, 0, 0);
++		uint32_t tag = 2;
++		(void)PE_parse_boot_argn("veuxsimtag", &tag, sizeof(tag));
++		uint8_t t8 = (uint8_t)tag;
++		printf("VEUX RMTFS: request 0x7 (single-SIM tag) from %u:%#x (caller %u): answered %u\n", node, port, caller, t8);
++		rm_reply(node, port, txn, msg, 0, &t8, 0x10, 1);
 +		break;
++	}
 +	default:
 +		/*
 +		 * Linux's rmtfs (linux-msm/rmtfs) handles 1 to 5 and logs anything else without an answer. k76: the modem sent
@@ -1069,15 +1448,56 @@ new file mode 100644
 +
 +/* The rmtfs buffer, made and given to the modem from the modem's start thread (k75: the poll thread stopped for
 + * good right after offering rmtfs, with no rmtfs line: making it there is suspected). */
-+void veux_rmtfs_prepare(void);
-+void
++bool veux_rmtfs_prepare(void);
++extern void *IOMallocContiguous(vm_size_t size, vm_size_t alignment, uint64_t *physicalAddress);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++
++/*
++ * (xnu 0043) The shared buffer below 4 GiB. The modem gives its pieces' addresses (RW_IOVEC phys_offset) in 32 bits:
++ * k89-k96 had the buffer from veux_gpu_alloc, at 0x1_079x_xxxx, the modem's addresses were its low 32 bits, our check
++ * compared only those, and the modem read and wrote at 0x079x_xxxx -- elsewhere -- right after its first reads: the SoC
++ * in crash dump with the EFS blank (k89, k91) or real (k93, k96) alike. IOMallocContiguous with a physical address
++ * gives memory under 4 GiB; if it has none, a fixed piece of the low bank that the kernel does not use (Linux's
++ * System RAM c5100000-f5bfffff; our kernel's RAM starts at 0xd0400000): veuxrmtfspa=ADDR, default 0xc6000000, 0: none.
++ */
++static uint8_t *
++rm_low_buffer(uint64_t *pa)
++{
++	uint64_t p = 0;
++	uint8_t *v = (uint8_t *)IOMallocContiguous(RM_BUF_SIZE, 0x1000, &p);
++	if (v != NULL && p != 0 && p + RM_BUF_SIZE <= 0x100000000ull) {
++		*pa = p;
++		printf("VEUX RMTFS: buffer from IOMallocContiguous, below 4 GiB\n");
++		return v;
++	}
++	printf("VEUX RMTFS: IOMallocContiguous: %s\n", v == NULL ? "no memory below 4 GiB" : "above 4 GiB");
++	uint64_t fixed = 0xc6000000ull;
++	(void)PE_parse_boot_argn("veuxrmtfspa", &fixed, sizeof(fixed));
++	if (fixed == 0 || (fixed & 0xfffull) || fixed + RM_BUF_SIZE > 0x100000000ull) {
++		return NULL;
++	}
++	v = (uint8_t *)ml_io_map_wcomb((vm_offset_t)fixed, RM_BUF_SIZE);
++	if (v == NULL) {
++		return NULL;
++	}
++	*pa = fixed;
++	printf("VEUX RMTFS: buffer at the fixed %#llx (write-combined)\n", (unsigned long long)fixed);
++	return v;
++}
++
++bool
 +veux_rmtfs_prepare(void)
 +{
++	for (uint32_t i = 0; i < 2; i++) {
++		if (rm.file[i] == NULL) {
++			(void)rm_load_efs(i);
++		}
++	}
 +	printf("VEUX RMTFS: allocating the %u-byte shared buffer\n", RM_BUF_SIZE);
-+	rm.buf = veux_gpu_alloc(RM_BUF_SIZE, &rm.pa);
++	rm.buf = rm_low_buffer(&rm.pa);
 +	if (rm.buf == NULL) {
-+		printf("VEUX RMTFS: no contiguous buffer\n");
-+		return;
++		printf("VEUX RMTFS: no contiguous buffer below 4 GiB\n");
++		return false;
 +	}
 +	bzero(rm.buf, RM_BUF_SIZE);
 +	flush_dcache((vm_offset_t)rm.buf, RM_BUF_SIZE, 0);
@@ -1085,6 +1505,7 @@ new file mode 100644
 +	static const uint32_t vms[3] = { 3, 15, 43 };
 +	rm.assigned = veux_scm_assign(rm.pa, RM_BUF_SIZE, vms, 3) == 0;
 +	printf("VEUX RMTFS: buffer %s\n", rm.assigned ? "shared" : "NOT shared");
++	return true;
 +}
 +
 +/* DATA from the modem to one of our ports */

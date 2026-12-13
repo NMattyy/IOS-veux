@@ -202,7 +202,7 @@ diff --git a/bsd/dev/veux_touch.c b/bsd/dev/veux_touch.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/veux_touch.c
-@@ -0,0 +1,1482 @@
+@@ -0,0 +1,1483 @@
 +/*
 + * VEUX SE8 FIFO or GPI-DMA I2C / GT9896 Yellowstone / Focaltech 54:52 bring-up.
 + * Call once after the scheduler is running; all work runs on one thread.
@@ -1553,12 +1553,13 @@ new file mode 100644
 +static void
 +touch_thread(void *arg, wait_result_t result)
 +{
-+	unsigned delay_s = 45;
++	unsigned delay_s = 3;
 +	(void)arg;
 +	(void)result;
 +	/*
-+	 * Start late (boot-arg veuxtouchdelay, seconds): if the bus access
-+	 * below hangs the SoC, the persistent log and the GUI got there first.
++	 * Start after veuxtouchdelay seconds (default 3). It was 45 while the bus access below could hang the
++	 * SoC (the persistent log and the GUI got there first); the touch has started reliably since, and 45 s
++	 * left the screen dead for the first minute. veuxtouchdelay=45 is the old timing.
 +	 */
 +	(void)PE_parse_boot_argn("veuxtouchdelay", &delay_s, sizeof(delay_s));
 +	printf("VEUX TOUCH: starting in %u s\n", delay_s);
@@ -22311,7 +22312,7 @@ diff --git a/iokit/Kernel/arm/hid/VeuxHID.cpp b/iokit/Kernel/arm/hid/VeuxHID.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/hid/VeuxHID.cpp
-@@ -0,0 +1,590 @@
+@@ -0,0 +1,601 @@
 +/*
 + * VEUX: HID event services for the iOS userland (backboardd's HID event
 + * system).
@@ -22778,6 +22779,17 @@ new file mode 100644
 +	}
 +	/* The digitizer covers the main display (backboardd maps it 1:1). */
 +	setProperty("DisplayIntegrated", kOSBooleanTrue);
++	/*
++	 * The display this digitizer belongs to: the same UUID as AppleCLCD's IOMFBUUID (VeuxFramebuffer.cpp, xnu 0027).
++	 * k89: with the display's UUID alone, backboardd read "displayUUID" here, found none, and no touch reached iOS
++	 * (the kernel still saw them).
++	 * k90: still no touch with both UUIDs: off unless veuxfbuuid=1.
++	 */
++	uint32_t uuid = 0;
++	PE_parse_boot_argn("veuxfbuuid", &uuid, sizeof(uuid));
++	if (uuid) {
++		setProperty("displayUUID", "5645555E-0000-4000-8000-564555584642");
++	}
 +	setProperty("SurfaceWidth", (unsigned long long)(68 << 16), 32);	/* mm, 16.16 */
 +	setProperty("SurfaceHeight", (unsigned long long)(151 << 16), 32);
 +	gVeuxTouch = this;

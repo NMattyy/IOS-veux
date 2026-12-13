@@ -2,7 +2,7 @@ diff --git a/bsd/dev/veux_gpu.c b/bsd/dev/veux_gpu.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/veux_gpu.c
-@@ -0,0 +1,1647 @@
+@@ -0,0 +1,1682 @@
 +/*
 + * veux Adreno 619 (holi, chip id 0x06010901), GPU bring-up step 1: a
 + * READ-ONLY probe of the GPU's clocks and power domains as the bootloader
@@ -704,7 +704,7 @@ new file mode 100644
 +			printf("VEUX GPU: smmu writes not taken; CP not started\n");
 +			return;
 +		}
-+		uint32_t mmu_on = 0;
++		uint32_t mmu_on = 1;	/* veuxgpummu=0: bypass */
 +		PE_parse_boot_argn("veuxgpummu", &mmu_on, sizeof(mmu_on));
 +		if (mmu_on == 1) {
 +			IOSleep(1500);
@@ -927,9 +927,27 @@ new file mode 100644
 +	if (!gpu_stage(8, "gpu pll0 configure and enable")) {
 +		return;
 +	}
-+	gpu_wr(cc, 0x04, 0x1bu);			/* L_VAL */
++	/*
++	 * (xnu 0044) The GPU's clock: veuxgpumhz=N, default 532. As Linux's gpucc-sm6375 freq table, the gfx3d RCG stays on
++	 * PLL0_OUT_EVEN / 2 and the PLL runs at twice the clock: L = 2N MHz / 19.2, alpha its 16-bit fraction (266 gives
++	 * the L 0x1b, alpha 0xb555 used until 0044). k97: 266 MHz, 13-19 ms of GPU per frame, 18 frames a second. The GX rail
++	 * stays at the bootloader's 800 mV (no SPMI channel to it): at most 650 MHz here, a corner Linux's table runs below
++	 * that voltage.
++	 */
++	uint32_t mhz = 532;
++	(void)PE_parse_boot_argn("veuxgpumhz", &mhz, sizeof(mhz));
++	if (mhz < 266) {
++		mhz = 266;
++	}
++	if (mhz > 650) {
++		mhz = 650;
++	}
++	uint32_t pll_khz = 2u * mhz * 1000u;
++	uint32_t l_val = pll_khz / 19200u, alpha = (uint32_t)(((uint64_t)(pll_khz % 19200u) << 16) / 19200u);
++	printf("VEUX GPU: gfx3d at %u MHz: pll0 %u kHz, L %#x alpha %#x\n", mhz, pll_khz, l_val, alpha);
++	gpu_wr(cc, 0x04, l_val);			/* L_VAL */
 +	gpu_wr(cc, 0x08, 0x44u);			/* CAL_L_VAL (TRION_PLL_CAL_VAL) */
-+	gpu_wr(cc, 0x40, 0xb555u);			/* ALPHA_VAL */
++	gpu_wr(cc, 0x40, alpha);			/* ALPHA_VAL */
 +	gpu_wr(cc, 0x18, 0x20485699u);			/* CONFIG_CTL */
 +	gpu_wr(cc, 0x1c, 0x00002261u);			/* CONFIG_CTL_U */
 +	gpu_wr(cc, 0x20, 0x329a299cu);			/* CONFIG_CTL_U1 */
@@ -950,7 +968,7 @@ new file mode 100644
 +	printf("VEUX GPU: pll0 %s: mode=%#x l=%#x alpha=%#x user=%#x opmode=%#x status=%#x\n", ok ? "locked" : "NO LOCK",
 +	    gpu_rd(cc, 0x0), gpu_rd(cc, 0x4), gpu_rd(cc, 0x40), gpu_rd(cc, 0x0c), gpu_rd(cc, 0x38), gpu_rd(cc, 0x30));
 +	(void)mode;
-+	if (!ok || !gpu_stage(9, "gfx3d on pll0 even / 2 (266 MHz)")) {
++	if (!ok || !gpu_stage(9, "gfx3d on pll0 even / 2")) {
 +		return;
 +	}
 +	gpu_wr(cc, 0x1020, (1u << 8) | 3u);		/* RCG cfg: source 1, divider 2 (2*2-1) */
@@ -1156,6 +1174,13 @@ new file mode 100644
 +	return *gs.fence;
 +}
 +
++/* The latest submission number given out (0: none): the display waits for it before copying a frame (xnu 0039). */
++uint32_t
++veux_gpu_submitted(void)
++{
++	return gs.ready ? gs.seq : 0;
++}
++
 +bool
 +veux_gpu_done(uint32_t seq)
 +{
@@ -1312,7 +1337,7 @@ new file mode 100644
 +	DTEntry chosen;
 +	void const *fw = NULL;
 +	unsigned int fwsize = 0;
-+	int zap = 0;
++	int zap = 1;	/* used when mkpayload.py --zapfw put it in /chosen; veuxzap=0 skips */
 +	(void)PE_parse_boot_argn("veuxzap", &zap, sizeof(zap));
 +	if (!zap) {
 +		return;
@@ -1483,15 +1508,25 @@ new file mode 100644
 +void
 +veux_gpu_init(void)
 +{
++	/* Default: 4 (started) when mkpayload.py --gpufw put the SQE firmware in /chosen, else 2. */
 +	int on = 2;
++	{
++		DTEntry ch;
++		void const *sqe = NULL;
++		unsigned int sqesize = 0;
++		if (SecureDTLookupEntry(NULL, "/chosen", &ch) == kSuccess &&
++		    SecureDTGetProperty(ch, "veux-gpu-sqe", &sqe, &sqesize) == kSuccess && sqesize >= 8) {
++			on = 4;
++		}
++	}
 +	(void)PE_parse_boot_argn("veuxgpu", &on, sizeof(on));
 +	gpu_mode = on;
 +	veux_scm_probe();	/* TrustZone's PAS: zap shader, ADSP, modem (read-only questions) */
-+	veux_haptic_start();	/* veuxvib=1: AW8624 id and one 300 ms buzz, 25 s after boot */
++	veux_haptic_start();	/* AW8624 (veuxvib=0 off): id and one 300 ms buzz, 25 s after boot */
 +	veux_speaker_start();	/* veuxspk=1: speaker amplifiers' I2C bus, read only, 15 s after boot */
-+	veux_rpm_bt_start();	/* veuxrpmbt=1: the Bluetooth supplies through the RPM, 30 s after boot */
++	veux_rpm_bt_start();	/* the Bluetooth supplies through the RPM (veuxbt=0 off), 3 s after boot */
 +	veux_modem_start();	/* veuxmodem=1: the modem through TrustZone, 180 s after boot */
-+	veux_adsp_start();	/* veuxadsp=1: the ADSP through TrustZone, 30 s after boot */
++	veux_adsp_start();	/* the ADSP through TrustZone when mkpayload.py --adspfw gave it (veuxadsp=0 off), 30 s after boot */
 +	veux_rpm_probe();	/* the GX rail will be requested from the RPM */
 +	gpu_gx_rail_probe();
 +	if (!on) {
@@ -2004,7 +2039,7 @@ diff --git a/iokit/Kernel/arm/VeuxHakiosGPU.cpp b/iokit/Kernel/arm/VeuxHakiosGPU
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
-@@ -0,0 +1,740 @@
+@@ -0,0 +1,862 @@
 +/*
 + * HakiosGPU on veux: the Adreno 619 for programs, with the interface of Linux's msm DRM driver the
 + * way HakiOS's kernel offers it (oosexgang/hakios-xnu-kernel, drivers/iokit/BoardGPU.cpp), so that
@@ -2252,14 +2287,59 @@ new file mode 100644
 +	return true;
 +}
 +
++/* (xnu 0042) a minute's cache maintenance and waits, on the log: where a frame's time goes */
++static uint32_t hk_clean_all;           /* veuxgpucleanall=1: every used buffer after every wait, as before 0042 */
++static uint32_t hk_seed_skip = 1;       /* (xnu 0046) veuxgpuseedskip=0: clean surfaces on every submit, as before */
++static uint64_t hk_stat_skip_bytes;
++static uint64_t hk_stat_t0, hk_stat_submits, hk_stat_waits, hk_stat_submit_bytes, hk_stat_wait_bytes;
++static uint64_t hk_stat_submit_abs, hk_stat_wait_abs, hk_stat_clean_abs;
++static uint32_t hk_stat_lines;
++
++static uint64_t
++hk_us(uint64_t abs)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(abs, &ns);
++	return ns / 1000;
++}
++
++static void
++hk_stat_report(void)
++{
++	uint64_t now = mach_absolute_time();
++	if (hk_stat_t0 == 0) {
++		hk_stat_t0 = now;
++		(void)PE_parse_boot_argn("veuxgpucleanall", &hk_clean_all, sizeof(hk_clean_all));
++		(void)PE_parse_boot_argn("veuxgpuseedskip", &hk_seed_skip, sizeof(hk_seed_skip));
++		return;
++	}
++	if (hk_us(now - hk_stat_t0) < 60000000ull) {
++		return;
++	}
++	if (hk_stat_lines < 30 && hk_stat_waits != 0 && hk_stat_submits != 0) {
++		hk_stat_lines++;
++		IOLog("VEUX HKGPU: last 60 s: %llu submits, caches %llu MB, %llu us each; %llu waits, %llu us waiting each, "
++		    "then caches %llu MB, %llu us each; %llu MB of unchanged surfaces not cleaned\n", hk_stat_submits, hk_stat_submit_bytes >> 20,
++		    hk_us(hk_stat_submit_abs) / hk_stat_submits, hk_stat_waits, hk_us(hk_stat_wait_abs) / hk_stat_waits,
++		    hk_stat_wait_bytes >> 20, hk_us(hk_stat_clean_abs) / hk_stat_waits, hk_stat_skip_bytes >> 20);
++	}
++	hk_stat_t0 = now;
++	hk_stat_submits = hk_stat_waits = hk_stat_submit_bytes = hk_stat_wait_bytes = hk_stat_skip_bytes = 0;
++	hk_stat_submit_abs = hk_stat_wait_abs = hk_stat_clean_abs = 0;
++}
++
 +class HakiosGPUUserClient : public IOUserClient {
 +	OSDeclareDefaultStructors(HakiosGPUUserClient);
 +	struct Buffer {
 +		IOMemoryDescriptor *md;
 +		uint64_t va, size;
 +		uint32_t flags, fence;
++		uint32_t cleanFence;    /* (xnu 0042) the fence this buffer's caches were last made good after (0: never) */
++		uint32_t cleanSeed;     /* (xnu 0046) a surface's seed when its caches were last made good */
++		bool seedValid;         /* (xnu 0046) cleanSeed is set */
 +		uintptr_t kva;          /* the kernel's view, for cache maintenance (0: none) */
 +		VeuxSurface *surf;      /* held while the buffer lives (a surface's buffer) */
++		bool stale;             /* let go by reclaim(): the handle stays taken until the client closes it */
 +	};
 +	Buffer *fBuf;
 +	uint32_t fLastFence, fNextQueue, fCount;
@@ -2267,6 +2347,7 @@ new file mode 100644
 +
 +	Buffer *find(uint32_t handle);
 +	void drop(Buffer *b);
++	uint32_t reclaim(void);
 +	IOReturn gemNew(struct msm_gem_new *r);
 +	IOReturn surfaceBuffer(struct hakios_surface *r);
 +	bool mapPages(IOMemoryDescriptor *md, uint64_t size, bool ro, uint32_t *slot, uint64_t *va);
@@ -2319,7 +2400,30 @@ new file mode 100644
 +	b->kva = 0;
 +	b->va = b->size = 0;
 +	b->fence = b->flags = 0;
++	b->seedValid = false;
 +	fCount--;
++}
++
++/*
++ * With gHkLock held: let go of the buffers of IOSurfaces no one has any more. A surface's buffer holds the surface
++ * while it lives, and Arcturus keeps the handle for as long as it caches the texture, which outlives the surface:
++ * CoreAnimation makes and frees full-screen surfaces (11 MiB each) all the time, the 1 GiB of GPU addresses filled,
++ * and request 0x7e answered kIOReturnNoResources; Arcturus then refused the texture and backboardd aborted
++ * (k91, three times in an hour). Called when an address range cannot be found; the handles stay taken (stale) until
++ * the client closes them, so a later close never reaches another buffer.
++ */
++uint32_t
++HakiosGPUUserClient::reclaim(void)
++{
++	uint32_t n = 0;
++	for (uint32_t i = 0; i < HK_BUFFERS; i++) {
++		if (fBuf[i].md != NULL && fBuf[i].surf != NULL && !veux_surface_alive(fBuf[i].surf)) {
++			drop(&fBuf[i]);
++			fBuf[i].stale = true;
++			n++;
++		}
++	}
++	return n;
 +}
 +
 +IOReturn
@@ -2396,7 +2500,11 @@ new file mode 100644
 +	IOLockLock(gHkLock);
 +	uint32_t slot;
 +	uint64_t va;
-+	if (!mapPages(md, size, (r->flags & MSM_BO_GPU_READONLY) != 0, &slot, &va)) {
++	bool mapped = mapPages(md, size, (r->flags & MSM_BO_GPU_READONLY) != 0, &slot, &va);
++	if (!mapped && slot < HK_BUFFERS && reclaim() > 0) {
++		mapped = mapPages(md, size, (r->flags & MSM_BO_GPU_READONLY) != 0, &slot, &va);
++	}
++	if (!mapped) {
 +		IOLockUnlock(gHkLock);
 +		md->release();
 +		return slot < HK_BUFFERS ? kIOReturnNoResources : kIOReturnNoSpace;
@@ -2408,6 +2516,7 @@ new file mode 100644
 +	fBuf[slot].size = size;
 +	fBuf[slot].flags = r->flags;
 +	fBuf[slot].fence = 0;
++	fBuf[slot].seedValid = false;
 +	fCount++;
 +	IOLockUnlock(gHkLock);
 +	r->handle = slot + 1;
@@ -2420,7 +2529,7 @@ new file mode 100644
 +{
 +	uint32_t slot = HK_BUFFERS;
 +	for (uint32_t i = 0; i < HK_BUFFERS && !fClosed; i++) {
-+		if (fBuf[i].md == NULL) {
++		if (fBuf[i].md == NULL && !fBuf[i].stale) {
 +			slot = i;
 +			break;
 +		}
@@ -2500,7 +2609,16 @@ new file mode 100644
 +	}
 +	uint32_t slot;
 +	uint64_t va;
-+	if (!mapPages(surf->memory, size, false, &slot, &va)) {
++	bool mapped = mapPages(surf->memory, size, false, &slot, &va);
++	if (!mapped && slot < HK_BUFFERS) {
++		uint32_t n = reclaim();
++		if (n > 0) {
++			mapped = mapPages(surf->memory, size, false, &slot, &va);
++		}
++		IOLog("VEUX HKGPU: GPU addresses full: %u buffer(s) of freed surfaces let go, %s\n", n,
++		    mapped ? "mapped" : "still no room");
++	}
++	if (!mapped) {
 +		IOLockUnlock(gHkLock);
 +		surf->release();
 +		return slot < HK_BUFFERS ? kIOReturnNoResources : kIOReturnNoSpace;
@@ -2513,6 +2631,7 @@ new file mode 100644
 +	fBuf[slot].size = size;
 +	fBuf[slot].flags = 0;
 +	fBuf[slot].fence = 0;
++	fBuf[slot].seedValid = false;
 +	fCount++;
 +	IOLockUnlock(gHkLock);
 +	r->handle = slot + 1;
@@ -2588,14 +2707,30 @@ new file mode 100644
 +	 * error: the program's view is not reliably write-combined. Clean and invalidate, by the kernel's view (same
 +	 * physical lines).
 +	 */
++	uint64_t tf0 = mach_absolute_time();
 +	for (uint32_t i = 0; i < nbos && ret == kIOReturnSuccess; i++) {
 +		Buffer *b = find(bos[i].handle);
 +		if (b == NULL) {
 +			ret = kIOReturnBadArgument;
 +		} else if (b->kva) {
-+			flush_dcache((vm_offset_t)b->kva, (unsigned)b->size, 0);
++			/*
++			 * (xnu 0046) A surface the CPU has not written since its caches were last made good (its seed, which
++			 * moves on each unlock after a write, unchanged): nothing of the CPU's to push out. k99: 48 MB cleaned
++			 * a submit, 2 ms, mostly the window server's surfaces the GPU only reads again.
++			 */
++			uint32_t seed = b->surf != NULL ? veux_surface_seed_now(b->surf) : 0;
++			if (hk_seed_skip && b->surf != NULL && b->seedValid && seed == b->cleanSeed) {
++				hk_stat_skip_bytes += b->size;
++			} else {
++				flush_dcache((vm_offset_t)b->kva, (unsigned)b->size, 0);
++				hk_stat_submit_bytes += b->size;
++				b->cleanSeed = seed;
++				b->seedValid = b->surf != NULL;
++			}
 +		}
 +	}
++	hk_stat_submit_abs += mach_absolute_time() - tf0;
++	hk_stat_submits++;
 +	uint32_t fence = 0;
 +	if (ret == kIOReturnSuccess && n) {
 +		__asm__ volatile("dsb sy" ::: "memory");
@@ -2682,17 +2817,35 @@ new file mode 100644
 +		break;
 +	case kMsmWaitFence: {
 +		struct msm_wait_fence *r = (struct msm_wait_fence *)req;
++		uint64_t tw0 = mach_absolute_time();
 +		ret = hkWait(r->fence, hkUntil(&r->timeout)) ? kIOReturnSuccess : kIOReturnTimeout;
++		uint64_t tw1 = mach_absolute_time();
 +		if (ret == kIOReturnSuccess) {
-+			/* the buffers this submission (or an earlier one) used: the GPU's writes visible to the CPU */
++			/*
++			 * The buffers this submission (or an earlier one) used: the GPU's writes visible to the CPU. (xnu 0042)
++			 * Once per submission that used a buffer: this made good every buffer ever used, on every wait (fence
++			 * stays set), hundreds of MB of cache lines a frame with the window server's 11 MB surfaces.
++			 */
 +			IOLockLock(gHkLock);
 +			for (uint32_t i = 0; fBuf && i < HK_BUFFERS; i++) {
-+				if (fBuf[i].md != NULL && fBuf[i].kva != 0 && fBuf[i].fence != 0 && (int32_t)(r->fence - fBuf[i].fence) >= 0) {
-+					flush_dcache((vm_offset_t)fBuf[i].kva, (unsigned)fBuf[i].size, 0);
++				Buffer *b = &fBuf[i];
++				if (b->md != NULL && b->kva != 0 && b->fence != 0 && (int32_t)(r->fence - b->fence) >= 0 &&
++				    (hk_clean_all || b->cleanFence != b->fence)) {
++					uint32_t seed = b->surf != NULL ? veux_surface_seed_now(b->surf) : 0;
++					flush_dcache((vm_offset_t)b->kva, (unsigned)b->size, 0);
++					if (b->surf != NULL && b->seedValid) {
++						b->cleanSeed = seed;    /* (a write before this clean is out now too) */
++					}
++					b->cleanFence = b->fence;
++					hk_stat_wait_bytes += b->size;
 +				}
 +			}
 +			IOLockUnlock(gHkLock);
 +		}
++		hk_stat_wait_abs += tw1 - tw0;
++		hk_stat_clean_abs += mach_absolute_time() - tw1;
++		hk_stat_waits++;
++		hk_stat_report();
 +		break;
 +	}
 +	case kMsmGemMadvise:
@@ -2708,12 +2861,16 @@ new file mode 100644
 +		break;
 +	case kDrmGemClose: {
 +		IOLockLock(gHkLock);
-+		Buffer *b = find(((struct drm_gem_close *)req)->handle);
++		uint32_t h = ((struct drm_gem_close *)req)->handle;
++		Buffer *b = find(h);
++		bool stale = b == NULL && h != 0 && h <= HK_BUFFERS && fBuf[h - 1].stale;
 +		if (b) {
 +			drop(b);
++		} else if (stale) {
++			fBuf[h - 1].stale = false;      /* (reclaim() let it go already) */
 +		}
 +		IOLockUnlock(gHkLock);
-+		ret = b ? kIOReturnSuccess : kIOReturnNotFound;
++		ret = b || stale ? kIOReturnSuccess : kIOReturnNotFound;
 +		break;
 +	}
 +	default:

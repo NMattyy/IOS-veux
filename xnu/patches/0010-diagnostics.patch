@@ -1,7 +1,7 @@
 diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
 --- a/bsd/dev/mem.c
 +++ b/bsd/dev/mem.c
-@@ -153,6 +153,44 @@ mmioctl(dev_t dev, u_long cmd, __unused caddr_t data,
+@@ -153,6 +153,45 @@ mmioctl(dev_t dev, u_long cmd, __unused caddr_t data,
  	return 0;
  }
  
@@ -10,10 +10,11 @@ diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
 + * VEUX: daemons started by launchd write stdout/stderr to /dev/null, and
 + * pointing a launchd job at /dev/console stops it from launching at all
 + * (backboardd, v8 image). Instead, what the processes named in boot-arg
-+ * veuxnull (comma separated, default "backboardd,SpringBoard") write to
++ * veuxnull (comma separated; with veuxdebug=1 default "backboardd,SpringBoard") write to
 + * /dev/null goes to the console (and so to the persistent log) as
 + * "|name| text". veuxnull=- turns it off.
 + */
++int veux_verbose(void);	/* osfmk/console/serial_console.c: veuxdebug=1 */
 +static char veux_null_names[128];
 +static int veux_null_parsed;
 +
@@ -22,7 +23,7 @@ diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
 +{
 +	if (!veux_null_parsed) {
 +		if (!PE_parse_boot_argn("veuxnull", veux_null_names, sizeof(veux_null_names))) {
-+			strlcpy(veux_null_names, "backboardd,SpringBoard", sizeof(veux_null_names));
++			strlcpy(veux_null_names, veux_verbose() ? "backboardd,SpringBoard" : "-", sizeof(veux_null_names));
 +		}
 +		veux_null_parsed = 1;
 +	}
@@ -46,7 +47,7 @@ diff --git a/bsd/dev/mem.c b/bsd/dev/mem.c
  int
  mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
  {
-@@ -216,6 +254,35 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
+@@ -216,6 +255,35 @@ mmrw(dev_t dev, struct uio *uio, enum uio_rw rw)
  			if (rw == UIO_READ) {
  				return 0;
  			}
@@ -86,13 +87,13 @@ diff --git a/bsd/dev/veux_sample.c b/bsd/dev/veux_sample.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/veux_sample.c
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,149 @@
 +/*
 + * VEUX process sampler: where is a daemon stuck?
 + *
 + * The phone has no debugger and daemons log nowhere readable. Every
 + * interval a kernel thread prints, for each process named in boot-arg
-+ * veuxsample (comma separated, default "SpringBoard,backboardd"; "-" = off)
++ * veuxsample (comma separated; with veuxdebug=1 default "SpringBoard,backboardd"; "-" = off)
 + * and for each of its threads, the user pc/lr/sp and a frame-pointer
 + * backtrace as "SMP name[pid] tN pc ... lr ... bt ..." (header line with the
 + * shared region slide and the main binary's mach header, to symbolicate
@@ -110,10 +111,13 @@ new file mode 100644
 +#include <kern/thread.h>
 +#include <pexpert/pexpert.h>
 +
++extern void IOSleep(unsigned int milliseconds);
++
 +extern task_t proc_task(proc_t);
 +extern int hz;
 +extern void veux_sample_start(void);
 +
++int veux_verbose(void);	/* osfmk/console/serial_console.c: veuxdebug=1 */
 +static char veux_sample_names[128];
 +
 +static bool
@@ -155,7 +159,7 @@ new file mode 100644
 +{
 +	static int chan;
 +	if (!PE_parse_boot_argn("veuxsample", veux_sample_names, sizeof(veux_sample_names))) {
-+		strlcpy(veux_sample_names, "SpringBoard,backboardd", sizeof(veux_sample_names));
++		strlcpy(veux_sample_names, veux_verbose() ? "SpringBoard,backboardd" : "-", sizeof(veux_sample_names));
 +	}
 +	if (veux_sample_names[0] == '-') {
 +		return;
@@ -202,6 +206,37 @@ new file mode 100644
 +	proc_iterate(PROC_ALLPROCLIST, veux_restart_proc, arg, NULL, NULL);
 +	return count;
 +}
++
++/*
++ * backboardd ended on a signal: SpringBoard goes too, so the two start again together. SpringBoard registers its
++ * system-gesture touch streams with the backboardd it finds at start; when only backboardd starts again, the new one
++ * has none, and taps work but no edge gesture does (unlock, Control Center). k87, k91 with Metal: the first
++ * backboardd crashed early and SpringBoard stayed; after a later crash of both, the gestures worked. From a thread
++ * of its own, not from the exit path. veuxbbpair=0: off.
++ */
++static void
++veux_bb_pair_thread(void *arg __unused, wait_result_t w __unused)
++{
++	IOSleep(200);
++	int n = veux_restart_named("SpringBoard");
++	printf("VEUX: backboardd ended on a signal: SpringBoard restarted with it (%d)\n", n);
++}
++
++void veux_backboardd_signalled(void);
++void
++veux_backboardd_signalled(void)
++{
++	static int on = -1;
++	if (on < 0) {
++		uint32_t v = 1;
++		PE_parse_boot_argn("veuxbbpair", &v, sizeof(v));
++		on = v ? 1 : 0;
++	}
++	thread_t thread;
++	if (on && kernel_thread_start(veux_bb_pair_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
 diff --git a/bsd/kern/kern_core.c b/bsd/kern/kern_core.c
 --- a/bsd/kern/kern_core.c
 +++ b/bsd/kern/kern_core.c
@@ -240,14 +275,17 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  
  /*
   * execargs_alloc
-@@ -7411,9 +7414,16 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -7411,9 +7414,19 @@ process_signature(proc_t p, struct image_params *imgp)
  				error = EACCES;
  				goto done;
  			}
 +#if defined(ARM64_BOARD_CONFIG_VEUX)
 +			/* VEUX runs every iOS binary this way: one short line per exec. */
 +			if (veux_verbose()) {
-+				printf("exec %s\n", p->p_name);
++				/* with the time since boot (xnu 0037): the boot's timeline, to see where boot time goes */
++				uint64_t ns;
++				absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++				printf("exec %s @%llu.%01llus\n", p->p_name, ns / NSEC_PER_SEC, (ns / (NSEC_PER_SEC / 10)) % 10);
 +			}
 +#else
  			printf("Allowing spawn of iOS binary %s since it has "
@@ -319,7 +357,7 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
  		/* Defualt to EXC_CRASH if the exception is not an EXC_RESOURCE or EXC_GUARD */
  		if (etype != EXC_RESOURCE || etype != EXC_GUARD) {
  			etype = EXC_CRASH;
-@@ -2138,6 +2183,19 @@ proc_exit(proc_t p)
+@@ -2138,6 +2183,26 @@ proc_exit(proc_t p)
  	proc_unlock(p);
  	pid = proc_getpid(p);
  	exitval = p->p_xstat;
@@ -327,11 +365,18 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 +	/* VEUX: the other half of the exec log (kern_exec.c): how each process ended. */
 +	{
 +		extern int veux_verbose(void);
++		extern void veux_backboardd_signalled(void);
++		if (WIFSIGNALED(exitval) && strncmp(p->p_comm, "backboardd", MAXCOMLEN) == 0) {
++			veux_backboardd_signalled();
++		}
 +		if (veux_verbose()) {
++			uint64_t ns;
++			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++			unsigned long long sec = ns / NSEC_PER_SEC, ds = (ns / (NSEC_PER_SEC / 10)) % 10;
 +			if (WIFSIGNALED(exitval)) {
-+				printf("exit %s[%d] signal %d\n", p->p_comm, proc_getpid(p), WTERMSIG(exitval));
++				printf("exit %s[%d] signal %d @%llu.%01llus\n", p->p_comm, proc_getpid(p), WTERMSIG(exitval), sec, ds);
 +			} else {
-+				printf("exit %s[%d] status %d\n", p->p_comm, proc_getpid(p), WEXITSTATUS(exitval));
++				printf("exit %s[%d] status %d @%llu.%01llus\n", p->p_comm, proc_getpid(p), WEXITSTATUS(exitval), sec, ds);
 +			}
 +		}
 +	}
@@ -625,7 +670,7 @@ diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
 diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
 --- a/osfmk/kern/exception.c
 +++ b/osfmk/kern/exception.c
-@@ -820,6 +820,228 @@ exception_triage(
+@@ -820,6 +820,281 @@ exception_triage(
  	return exception_triage_thread(exception, code, codeCnt, thread);
  }
  
@@ -643,6 +688,57 @@ diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
 + */
 +void veux_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode);
 +static void veux_crash_strings(const char *name);
++
++/*
++ * The image an address is in, when it is not the shared cache's (whose offsets the slide gives) nor the main
++ * binary's: back from the address 16 KiB at a time to a Mach-O header (at most 64 MiB), then its LC_ID_DYLIB name
++ * (a dylib) or its first LC_LOAD_DYLINKER/none (a bundle: "bundle"). k87-k92: the first backboardd crashed early,
++ * every boot, in an image outside the shared cache at the same offsets; which one was not known.
++ */
++static void
++veux_crash_image(const char *name, const char *what, uint64_t addr, uint64_t slide)
++{
++	if (addr < 0x100000000ull || (slide != 0 && addr >= 0x180000000ull + slide && addr < 0x280000000ull + slide)) {
++		return;
++	}
++	uint64_t a = addr & ~0x3fffull;
++	for (int i = 0; i < 4096; i++, a -= 0x4000) {
++		uint32_t hdr[8];
++		if (copyin((user_addr_t)a, hdr, sizeof(hdr)) != 0) {
++			continue;
++		}
++		if (hdr[0] != 0xfeedfacf) {
++			continue;
++		}
++		uint32_t ncmds = hdr[4], filetype = hdr[3];
++		uint64_t lc = a + 32;
++		char id[96] = "";
++		uint8_t uuid[16] = {0};
++		for (uint32_t c = 0; c < ncmds && c < 256; c++) {
++			uint32_t cmd[2];
++			if (copyin((user_addr_t)lc, cmd, sizeof(cmd)) != 0 || cmd[1] < 8) {
++				break;
++			}
++			if (cmd[0] == 0xd /* LC_ID_DYLIB */) {
++				uint32_t off;
++				if (copyin((user_addr_t)(lc + 8), &off, sizeof(off)) == 0 && off < cmd[1]) {
++					size_t done = 0;
++					(void)copyinstr((user_addr_t)(lc + off), id, sizeof(id), &done);
++				}
++			}
++			if (cmd[0] == 0x1b /* LC_UUID */) {
++				(void)copyin((user_addr_t)(lc + 8), uuid, sizeof(uuid));
++			}
++			lc += cmd[1];
++		}
++		printf("CRASH %s %s 0x%llx is in the image at 0x%llx (+0x%llx), filetype %u, uuid "
++		    "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X: %s\n", name, what, addr, a, addr - a,
++		    filetype, uuid[0], uuid[1], uuid[2], uuid[3], uuid[4], uuid[5], uuid[6], uuid[7], uuid[8], uuid[9], uuid[10],
++		    uuid[11], uuid[12], uuid[13], uuid[14], uuid[15], id[0] ? id : "(no id: a bundle or the main binary)");
++		return;
++	}
++	printf("CRASH %s %s 0x%llx: no Mach-O header within 64 MiB before it\n", name, what, addr);
++}
 +
 +void
 +veux_crash_log(const char *name, int pid, int sig, uint64_t code, uint64_t subcode)
@@ -681,6 +777,8 @@ diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
 +		fp = frame[0];
 +	}
 +	printf("%s\n", line);
++	veux_crash_image(name, "pc", get_saved_state_pc(ss), slide);
++	veux_crash_image(name, "lr", get_saved_state_lr(ss), slide);
 +
 +	if (sig == 11 || sig == 10) {
 +		/* Which mapping the faulting address is in, or which two it falls between. */

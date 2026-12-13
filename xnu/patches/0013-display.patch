@@ -2,7 +2,7 @@ diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebu
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
-@@ -0,0 +1,1195 @@
+@@ -0,0 +1,1504 @@
 +/*
 + * Built-in IOMobileFramebuffer for VEUX: the ABL's continuous-splash
 + * framebuffer (1080x2400 a8r8g8b8 in RAM, the panel scans it out by
@@ -55,6 +55,57 @@ new file mode 100644
 +#include <IOKit/system.h>
 +#include <pexpert/pexpert.h>
 +#include <kern/clock.h>
++#include <kern/thread.h>
++
++extern "C" uint32_t veux_gpu_submitted(void);
++extern "C" void flush_dcache(vm_offset_t addr, unsigned count, int phys);
++static uint32_t veux_fb_inval = 1;      /* (xnu 0042) veuxfbinval=0: read the surface without making its lines good */
++extern "C" bool veux_gpu_done(uint32_t seq);
++
++/*
++ * (xnu 0039) Has the GPU finished what was submitted up to now? A swap comes as soon as CoreAnimation has handed
++ * its frame to the GPU, not when the GPU has drawn it (the display on an iPhone waits for that; ours did not). With
++ * the copy right after the swap (0038), k94 showed frames half drawn, worse than with the copy on the timer's tick.
++ * Waits up to ms milliseconds; returns false if the GPU is still busy then (the copy goes on: a late frame beats a
++ * frozen screen). veuxfbgpuwait=0: no wait.
++ */
++static uint32_t veux_fb_gpuwait = 1;
++static uint64_t veux_fb_gpu_waits, veux_fb_gpu_wait_us, veux_fb_gpu_late;
++static uint64_t veux_fb_sw_calls, veux_fb_sw_us, veux_fb_sw_late;     /* (xnu 0042) SwapWait over a minute */
++
++static bool
++veux_fb_gpu_idle(unsigned ms)
++{
++	if (!veux_fb_gpuwait) {
++		return true;
++	}
++	uint32_t seq = veux_gpu_submitted();
++	if (seq == 0 || veux_gpu_done(seq)) {
++		return true;
++	}
++	uint64_t t0 = mach_absolute_time(), ns;
++	for (unsigned i = 0; i < ms * 4u; i++) {
++		IODelay(250);
++		if (veux_gpu_done(seq)) {
++			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++			veux_fb_gpu_waits++;
++			veux_fb_gpu_wait_us += ns / 1000;
++			return true;
++		}
++	}
++	veux_fb_gpu_late++;
++	return false;
++}
++
++struct VeuxScaleJob {
++	VeuxSurface *s;
++	uintptr_t src;
++	uint64_t len;
++	int32_t sx, sy, dx, w, h;
++	uint32_t px0, px1;
++	int32_t dy;
++	uint32_t py0, py1;
++};
 +#include <sys/proc.h>
 +extern "C" int veux_verbose(void);  /* osfmk/console/serial_console.c */
 +
@@ -133,7 +184,19 @@ new file mode 100644
 +	bool          fConsolePaused;
 +	uint8_t       fPending[VEUX_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
 +	bool          fDirty;
++	uint32_t      fShownSwap;     /* the latest swap id copied to the panel (SwapWait) */
 +	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
++	bool          fThreaded;      /* the panel copy on its own thread, at each swap (veuxfbthread, xnu 0038) */
++	uint64_t      fCopyGapAbs;    /* fThreaded: the least time from one copy's start to the next (1/veuxfb_hz) */
++	static void presenterMain(void *arg, wait_result_t w);
++	/* (xnu 0040) the scaled copy shared between threads: fHelpers helper threads, each given a slice of the rows */
++	void scaleRows(const struct VeuxScaleJob *j, uint32_t pyA, uint32_t pyB);
++	void scaleSplit(const struct VeuxScaleJob *j);
++	static void helperMain(void *arg, wait_result_t w);
++	IOLock       *fCopyLock;
++	uint32_t      fHelpers, fHelpersStarted, fSliceGen, fSlicesLeft;
++	const struct VeuxScaleJob *fSliceJob;
++	uint32_t      fSliceA[8], fSliceB[8];
 +	bool          fPowerOff;      /* RequestPowerChange(0) */
 +	uint32_t      fFadeStep;      /* fade-out steps done while off */
 +
@@ -631,11 +694,73 @@ new file mode 100644
 +	uint32_t hz = 10;
 +	PE_parse_boot_argn("veuxfb_hz", &hz, sizeof(hz));
 +	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
++	/*
++	 * (xnu 0038) The copy used to run in the vsync timer, on every fFlushTicks-th tick: 16 ms of copy held vsync back,
++	 * and SwapWait (0032) holds CoreAnimation until its frame is copied, so a frame waited for the right tick and then
++	 * the copy: k93, Metal, 10 frames a second with the GPU busy 25%. Now a thread copies each swap as it comes, at most
++	 * veuxfb_hz times a second, and the timer only ticks vsync. veuxfbthread=0: the old way.
++	 */
++	PE_parse_boot_argn("veuxfbgpuwait", &veux_fb_gpuwait, sizeof(veux_fb_gpuwait));
++	PE_parse_boot_argn("veuxfbinval", &veux_fb_inval, sizeof(veux_fb_inval));
++	uint32_t threaded = 1;
++	PE_parse_boot_argn("veuxfbthread", &threaded, sizeof(threaded));
++	fThreaded = threaded != 0;
++	fCopyGapAbs = 0;
++	if (hz != 0) {
++		nanoseconds_to_absolutetime(1000000000ull / hz, &fCopyGapAbs);
++	}
++	if (fThreaded) {
++		thread_t th;
++		if (kernel_thread_start(&AppleCLCD::presenterMain, this, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++			IOLog("VEUX FB: panel copies on their own thread, at most %u a second\n", hz);
++		} else {
++			fThreaded = false;
++		}
++	}
++	/* (xnu 0040) helpers for the scaled copy: veuxfbcopythreads=N threads in all (default 4, 1: this thread alone) */
++	{
++		uint32_t n = 4;
++		PE_parse_boot_argn("veuxfbcopythreads", &n, sizeof(n));
++		if (n < 1) {
++			n = 1;
++		}
++		if (n > 8) {
++			n = 8;
++		}
++		fHelpers = 0;
++		fHelpersStarted = 0;
++		fSliceGen = 0;
++		fSlicesLeft = 0;
++		fSliceJob = NULL;
++		fCopyLock = IOLockAlloc();
++		for (uint32_t i = 1; fCopyLock != NULL && i < n; i++) {
++			thread_t th;
++			if (kernel_thread_start(&AppleCLCD::helperMain, this, &th) != KERN_SUCCESS) {
++				break;
++			}
++			thread_deallocate(th);
++			fHelpers++;
++		}
++		IOLog("VEUX FB: the scaled copy on %u threads\n", fHelpers + 1);
++	}
 +	fVsync->setTimeoutUS(VEUX_FB_VSYNC_US);
 +
 +	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 +	setProperty("external", false);
 +	setProperty("DisplayPipePlaneBaseAlignment", 64ULL, 32);
++	/*
++	 * The display's UUID. With Metal (metal_ws=1) backboardd builds the IOMFB display and reads IOMFBUUID (QuartzCore
++	 * reads it too); system gestures come through touch streams named by display UUID (BKSTouchStream
++	 * initWithContextID:displayUUID:). k87: taps worked but no edge gesture (unlock, Control Center), and IOMFBUUID
++	 * was missing. A fixed, made-up value: the same on every boot.
++	 * k90: with both UUIDs (0027, 0028) iOS still got no touch: off unless veuxfbuuid=1.
++	 */
++	uint32_t uuid = 0;
++	PE_parse_boot_argn("veuxfbuuid", &uuid, sizeof(uuid));
++	if (uuid) {
++		setProperty("IOMFBUUID", "5645555E-0000-4000-8000-564555584642");
++	}
 +	if (blStart()) {
 +		uint32_t svc = 1;
 +		PE_parse_boot_argn("veuxbl_svc", &svc, sizeof(svc));
@@ -685,11 +810,17 @@ new file mode 100644
 +	if (el >= 60000000000ULL) {
 +		if (veux_fb_stat_lines < 30) {
 +			veux_fb_stat_lines++;
-+			IOLog("VEUX FB: last %llu s: %llu frames shown (%llu.%llu/s), copy avg %llu us max %llu us, %llu swaps\n",
++			IOLog("VEUX FB: last %llu s: %llu frames shown (%llu.%llu/s), copy avg %llu us max %llu us, %llu swaps; "
++			    "waited for the GPU %llu times, avg %llu us, still busy after 100 ms %llu; SwapWait %llu calls, avg %llu us, "
++			    "%llu ended at 100 ms\n",
 +			    el / 1000000000ULL, veux_fb_stat_n, veux_fb_stat_n * 10 / (el / 1000000000ULL) / 10,
 +			    veux_fb_stat_n * 10 / (el / 1000000000ULL) % 10, veux_fb_stat_sum / veux_fb_stat_n / 1000,
-+			    veux_fb_stat_max / 1000, veux_fb_swap_count - veux_fb_stat_swaps0);
++			    veux_fb_stat_max / 1000, veux_fb_swap_count - veux_fb_stat_swaps0, veux_fb_gpu_waits,
++			    veux_fb_gpu_waits ? veux_fb_gpu_wait_us / veux_fb_gpu_waits : 0, veux_fb_gpu_late, veux_fb_sw_calls,
++			    veux_fb_sw_calls ? veux_fb_sw_us / veux_fb_sw_calls : 0, veux_fb_sw_late);
 +		}
++		veux_fb_gpu_waits = veux_fb_gpu_wait_us = veux_fb_gpu_late = 0;
++		veux_fb_sw_calls = veux_fb_sw_us = veux_fb_sw_late = 0;
 +		veux_fb_stat_t0 = 0;
 +		veux_fb_stat_n = veux_fb_stat_sum = veux_fb_stat_max = 0;
 +	}
@@ -760,7 +891,7 @@ new file mode 100644
 +		sender->setTimeoutUS(VEUX_FB_VSYNC_US);
 +		return;
 +	}
-+	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
++	bool flush = !fb->fThreaded && fb->fDirty && (count % fb->fFlushTicks) == 0 && veux_fb_gpu_idle(0);
 +	uint8_t *rec = NULL;
 +	if (flush) {
 +		rec = (uint8_t *)IOMallocData(VEUX_FB_SWAP_REC_SIZE);
@@ -776,6 +907,14 @@ new file mode 100644
 +		uint64_t ns;
 +		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 +		veux_fb_stat_present(ns);
++		uint32_t id;
++		memcpy(&id, rec + 0x50, sizeof(id));
++		IOLockLock(fb->fLock);
++		if (id > fb->fShownSwap) {
++			fb->fShownSwap = id;
++		}
++		IOLockWakeup(fb->fLock, &fb->fShownSwap, false);
++		IOLockUnlock(fb->fLock);
 +		IOFreeData(rec, VEUX_FB_SWAP_REC_SIZE);
 +	}
 +	sender->setTimeoutUS(VEUX_FB_VSYNC_US);
@@ -810,6 +949,109 @@ new file mode 100644
 +
 +static uint32_t veux_fb_swaps_logged;
 +/* Copy each enabled layer's surface into the panel memory (no scaling). */
++/* (xnu 0040) A copy helper: waits for a new slice generation, takes its slice (by its number), copies it, reports. */
++void
++AppleCLCD::helperMain(void *arg, wait_result_t w)
++{
++	(void)w;
++	AppleCLCD *fb = (AppleCLCD *)arg;
++	IOLockLock(fb->fCopyLock);
++	uint32_t me = ++fb->fHelpersStarted;     /* slice 1..fHelpers; slice 0 is the copying thread's */
++	uint32_t seen = fb->fSliceGen;
++	for (;;) {
++		while (fb->fSliceGen == seen) {
++			IOLockSleep(fb->fCopyLock, &fb->fSliceGen, THREAD_UNINT);
++		}
++		seen = fb->fSliceGen;
++		const VeuxScaleJob *j = fb->fSliceJob;
++		uint32_t a = fb->fSliceA[me], b = fb->fSliceB[me];
++		IOLockUnlock(fb->fCopyLock);
++		if (j != NULL && a < b) {
++			fb->scaleRows(j, a, b);
++		}
++		IOLockLock(fb->fCopyLock);
++		if (--fb->fSlicesLeft == 0) {
++			IOLockWakeup(fb->fCopyLock, &fb->fSlicesLeft, false);
++		}
++	}
++}
++
++void
++AppleCLCD::scaleSplit(const VeuxScaleJob *j)
++{
++	uint32_t rows = j->py1 > j->py0 ? j->py1 - j->py0 : 0;
++	uint32_t n = fHelpers + 1;
++	if (fCopyLock == NULL || fHelpers == 0 || rows < 64) {
++		scaleRows(j, j->py0, j->py1);
++		return;
++	}
++	IOLockLock(fCopyLock);
++	if (fHelpersStarted < fHelpers) {        /* not all waiting yet: alone this time */
++		IOLockUnlock(fCopyLock);
++		scaleRows(j, j->py0, j->py1);
++		return;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		fSliceA[i] = j->py0 + (uint32_t)((uint64_t)rows * i / n);
++		fSliceB[i] = j->py0 + (uint32_t)((uint64_t)rows * (i + 1) / n);
++	}
++	fSliceJob = j;
++	fSlicesLeft = fHelpers;
++	fSliceGen++;
++	IOLockWakeup(fCopyLock, &fSliceGen, false);
++	IOLockUnlock(fCopyLock);
++	scaleRows(j, fSliceA[0], fSliceB[0]);
++	IOLockLock(fCopyLock);
++	while (fSlicesLeft != 0) {
++		IOLockSleep(fCopyLock, &fSlicesLeft, THREAD_UNINT);
++	}
++	fSliceJob = NULL;
++	IOLockUnlock(fCopyLock);
++}
++
++/* (xnu 0038) The panel copy's thread: each swap as it comes, no closer than fCopyGapAbs, nothing while the display is off. */
++void
++AppleCLCD::presenterMain(void *arg, wait_result_t w)
++{
++	(void)w;
++	AppleCLCD *fb = (AppleCLCD *)arg;
++	uint8_t *rec = (uint8_t *)IOMallocData(VEUX_FB_SWAP_REC_SIZE);
++	if (rec == NULL) {
++		fb->fThreaded = false;
++		return;
++	}
++	for (;;) {
++		IOLockLock(fb->fLock);
++		while (!fb->fDirty || fb->fPowerOff) {
++			IOLockSleep(fb->fLock, &fb->fDirty, THREAD_UNINT);
++		}
++		IOLockUnlock(fb->fLock);
++		/* the GPU's work up to now (this frame's drawing) done before the copy; then the latest swap */
++		(void)veux_fb_gpu_idle(100);
++		IOLockLock(fb->fLock);
++		memcpy(rec, fb->fPending, VEUX_FB_SWAP_REC_SIZE);
++		fb->fDirty = false;
++		IOLockUnlock(fb->fLock);
++
++		uint64_t t0 = mach_absolute_time();
++		fb->present(rec);
++		uint64_t ns;
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		veux_fb_stat_present(ns);
++		uint32_t id;
++		memcpy(&id, rec + 0x50, sizeof(id));
++		IOLockLock(fb->fLock);
++		if (id > fb->fShownSwap) {
++			fb->fShownSwap = id;
++		}
++		IOLockWakeup(fb->fLock, &fb->fShownSwap, false);
++		IOLockUnlock(fb->fLock);
++		if (fb->fCopyGapAbs != 0 && mach_absolute_time() < t0 + fb->fCopyGapAbs) {
++			clock_delay_until(t0 + fb->fCopyGapAbs);
++		}
++	}
++}
++
 +/*
 + * A swap only records the frame: copying 10 MB into the panel on every
 + * swap (backboardd presents at 60 Hz) took the whole CPU. The vsync timer
@@ -822,6 +1064,9 @@ new file mode 100644
 +	IOLockLock(fLock);
 +	memcpy(fPending, rec, VEUX_FB_SWAP_REC_SIZE);
 +	fDirty = true;
++	if (fThreaded) {
++		IOLockWakeup(fLock, &fDirty, false);
++	}
 +	IOLockUnlock(fLock);
 +	if ((++veux_fb_swap_count % 1000) == 0) {
 +		IOLog("VEUX FB: %llu swaps\n", veux_fb_swap_count);
@@ -888,7 +1133,21 @@ new file mode 100644
 +	if (px1 > fScaledW) {
 +		px1 = fScaledW;
 +	}
-+	for (uint32_t py = py0; py < py1; py++) {
++	struct VeuxScaleJob job = {s, src, len, sx, sy, dx, w, h, px0, px1, dy, py0, py1};
++	scaleSplit(&job);
++}
++
++/* (xnu 0040) Rows pyA..pyB of a scaled copy; scaleSplit shares a copy's rows between this thread and the helpers. */
++void
++AppleCLCD::scaleRows(const VeuxScaleJob *j, uint32_t pyA, uint32_t pyB)
++{
++	VeuxSurface *s = j->s;
++	uintptr_t src = j->src;
++	uint64_t len = j->len;
++	int32_t sx = j->sx, sy = j->sy, dx = j->dx, dy = j->dy, w = j->w, h = j->h;
++	uint32_t px0 = j->px0, px1 = j->px1;
++	int32_t cleanTo = -1;       /* (xnu 0042) source rows up to here made good (rows only go down): the GPU wrote them */
++	for (uint32_t py = pyA; py < pyB; py++) {
 +		uint32_t ry = py - fScaledY;
 +		int32_t ly;
 +		uint32_t wy = 0;
@@ -911,6 +1170,16 @@ new file mode 100644
 +		}
 +		const uint32_t *in = (const uint32_t *)(src + row);
 +		const uint32_t *in2 = (const uint32_t *)(src + row2);
++		if (veux_fb_inval) {
++			if (ly > cleanTo) {
++				flush_dcache((vm_offset_t)(src + row + (uint64_t)sx * 4), (unsigned)w * 4, 0);
++				cleanTo = ly;
++			}
++			if (ly2 > cleanTo) {
++				flush_dcache((vm_offset_t)(src + row2 + (uint64_t)sx * 4), (unsigned)w * 4, 0);
++				cleanTo = ly2;
++			}
++		}
 +		uint32_t *out = (uint32_t *)(fPixels + (uint64_t)py * fRowBytes);
 +		for (uint32_t px = px0; px < px1; px++) {
 +			int32_t lx = (int32_t)fColMap[px] - dx;
@@ -937,9 +1206,10 @@ new file mode 100644
 +
 +
 +	if (!fConsolePaused) {
-+		int quiet = 0;
++		int quiet = 1;	/* veuxfb_noconsole=0 keeps kernel text over iOS's screen */
 +		fConsolePaused = true;
-+		if (PE_parse_boot_argn("veuxfb_noconsole", &quiet, sizeof(quiet)) && quiet != 0) {
++		(void)PE_parse_boot_argn("veuxfb_noconsole", &quiet, sizeof(quiet));
++		if (quiet != 0) {
 +			/* Not PE_initialize_console(kPEDisableScreen): its console switch
 +			 * writes the read-only-late cons_ops_index and panics. */
 +			veux_console_muted = 1;
@@ -1167,12 +1437,51 @@ new file mode 100644
 +				fFB->fPowerOff = off;
 +				fFB->fFadeStep = 0;
 +				fFB->fDirty = true;     /* on: redraw the latest frame */
++				IOLockWakeup(fFB->fLock, &fFB->fDirty, false);
 +			}
 +			IOLockUnlock(fFB->fLock);
 +			IOLog("VEUX FB: display %s\n", off ? "off" : "on");
 +		}
 +		break;
-+	case kVeuxFBSwapWait:
++	case kVeuxFBSwapWait: {
++		/*
++		 * IOMobileFramebufferSwapWait: back once the swap is on the screen. CoreAnimation waits here before drawing
++		 * into a buffer it swapped; this answered at once, and the panel copy (the vsync timer, up to 1/veuxfb_hz s
++		 * later) caught buffers CoreAnimation had already cleared and was drawing again: k87-k91 with Metal, black
++		 * frames and black bands (the user's video). Now: until the timer has copied that swap or a later one, at
++		 * most 100 ms. veuxfbwait=0: at once, as before.
++		 */
++		static int wait = -1;
++		static uint32_t told;
++		if (wait < 0) {
++			uint32_t v = 1;
++			PE_parse_boot_argn("veuxfbwait", &v, sizeof(v));
++			wait = v ? 1 : 0;
++		}
++		uint64_t id = args->scalarInputCount >= 1 ? args->scalarInput[0] : 0;
++		if (veux_verbose() && told < 12) {
++			told++;
++			IOLog("VEUX FB: SwapWait %llu %llu %llu (latest swap %u, shown %u)\n", id,
++			    args->scalarInputCount >= 2 ? args->scalarInput[1] : 0, args->scalarInputCount >= 3 ? args->scalarInput[2] : 0,
++			    fFB->fSwapID, fFB->fShownSwap);
++		}
++		if (!wait || id == 0) {
++			break;
++		}
++		uint64_t deadline, t0 = mach_absolute_time(), ns;
++		clock_interval_to_deadline(100, kMillisecondScale, &deadline);
++		IOLockLock(fFB->fLock);
++		while (fFB->fShownSwap < id && id <= fFB->fSwapID && !fFB->fPowerOff && mach_absolute_time() < deadline) {
++			IOLockSleepDeadline(fFB->fLock, &fFB->fShownSwap, deadline, THREAD_UNINT);
++		}
++		bool late = fFB->fShownSwap < id && id <= fFB->fSwapID && !fFB->fPowerOff;
++		IOLockUnlock(fFB->fLock);
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		veux_fb_sw_calls++;
++		veux_fb_sw_us += ns / 1000;
++		veux_fb_sw_late += late;
++		break;
++	}
 +	default:
 +		break;
 +	}
@@ -1202,7 +1511,7 @@ diff --git a/iokit/Kernel/arm/VeuxSurface.cpp b/iokit/Kernel/arm/VeuxSurface.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/VeuxSurface.cpp
-@@ -0,0 +1,885 @@
+@@ -0,0 +1,921 @@
 +/*
 + * Built-in IOSurface for VEUX.
 + *
@@ -1316,6 +1625,13 @@ new file mode 100644
 +	return (uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + VEUX_SURFACE_STATE_SEED);
 +}
 +
++/* (xnu 0046) the seed now: it moves on each unlock after a write by the CPU */
++uint32_t
++veux_surface_seed_now(VeuxSurface *s)
++{
++	return *(volatile uint32_t *)veux_surface_seed(s);
++}
++
 +/*
 + * Give the surface an id and a table slot; the table holds one retain and a
 + * user count (creators, client mappings, kernel holders). Lock held.
@@ -1387,6 +1703,19 @@ new file mode 100644
 +	}
 +	IOLockUnlock(veux_surface_lock);
 +	return s;
++}
++
++bool
++veux_surface_alive(VeuxSurface *s)
++{
++	bool alive = false;
++	if (s == NULL || s->id == 0 || s->id >= VEUX_SURFACE_MAX_ID || veux_surface_lock == NULL) {
++		return false;
++	}
++	IOLockLock(veux_surface_lock);
++	alive = veux_surface_table[s->id] == s;
++	IOLockUnlock(veux_surface_lock);
++	return alive;
 +}
 +
 +/* The table lock; the framebuffer may publish a surface before the root starts. */
@@ -1494,6 +1823,22 @@ new file mode 100644
 +	s->elementWidth = (uint8_t)veux_dict_u32(props, "IOSurfaceElementWidth", 1);
 +	s->elementHeight = (uint8_t)veux_dict_u32(props, "IOSurfaceElementHeight", 1);
 +	s->pixelFormat = veux_dict_u32(props, "IOSurfacePixelFormat", 0);
++	/*
++	 * Ten bits a colour (what a wide-gamut iPhone X asks for): made as plain BGRA of the same geometry, as HakiOS's
++	 * MiniIOSurface does, since there is no wide gamut on this panel, the framebuffer copies BGRA only and the Metal
++	 * plug-in (Arcturus, texture.hpp) keeps the 32-bit XR formats as BGRA. 'b3a8' (XR colour with alpha in a second
++	 * plane) is what CoreAnimation makes the screen's surfaces of once it draws with Metal: k85 (13/12/2026), backboardd
++	 * on Metal swapped two such surfaces at 19 frames a second and drew nothing into them; one plane of BGRA here.
++	 * The surface reports the format it has: whoever uses it reads it back.
++	 */
++	bool one_plane = false;
++	if (s->pixelFormat == 0x77333072u /* 'w30r' */ || s->pixelFormat == 0x77333052u /* 'w30R' */ ||
++	    s->pixelFormat == 0x6c313072u /* 'l10r' */) {
++		s->pixelFormat = 0x42475241u;   /* 'BGRA' */
++	} else if (s->pixelFormat == 0x62336138u /* 'b3a8' */) {
++		s->pixelFormat = 0x42475241u;
++		one_plane = true;
++	}
 +	s->cacheMode = veux_dict_u32(props, "IOSurfaceCacheMode", 0);
 +	s->offset = veux_dict_u32(props, "IOSurfaceOffset", 0);
 +	if (s->width > VEUX_SURFACE_MAX_DIM || s->height > VEUX_SURFACE_MAX_DIM ||
@@ -1507,7 +1852,7 @@ new file mode 100644
 +	}
 +	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * veux_div_up(s->height, s->elementHeight);
 +
-+	OSArray *planes = OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
++	OSArray *planes = one_plane ? NULL : OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
 +	s->planeCount = 0;
 +	if (planes != NULL) {
 +		uint64_t next = s->offset;
@@ -2092,7 +2437,7 @@ diff --git a/iokit/Kernel/arm/VeuxSurface.h b/iokit/Kernel/arm/VeuxSurface.h
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/VeuxSurface.h
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,69 @@
 +/*
 + * Built-in IOSurface for VEUX (see VeuxSurface.cpp).
 + *
@@ -2144,6 +2489,10 @@ new file mode 100644
 +
 +/* Retained surface for an id, or NULL. */
 +VeuxSurface *veux_surface_copy(uint32_t id);
++
++/* Whether the surface is still in the id table (someone still has it), not only held by a reference. */
++bool veux_surface_alive(VeuxSurface *s);
++uint32_t veux_surface_seed_now(VeuxSurface *s);
 +
 +/*
 + * Publish physical memory (the panel framebuffer) as a surface. Returns a

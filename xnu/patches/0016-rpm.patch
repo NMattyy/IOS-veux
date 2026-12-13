@@ -131,7 +131,7 @@ new file mode 100644
 @@ -0,0 +1,343 @@
 +/*
 + * veux: requests to the RPM (resource power manager) over GLINK in its message RAM (vendor DT
-+ * memory@045f0000, 0x7000; rpm-glink doorbell IPCC client 0 signal 0), boot-arg veuxrpmbt=1.
++ * memory@045f0000, 0x7000; rpm-glink doorbell IPCC client 0 signal 0), on unless veuxbt=0.
 + *
 + * On this phone any access to the message RAM from offset 0x1000 up, by the CPU or the GPU, switches
 + * the phone off a minute later (notes.md, 10/12/2026); offsets 0x0-0xffc read fine. Linux finds the
@@ -461,8 +461,8 @@ new file mode 100644
 +void
 +veux_rpm_bt_start(void)
 +{
-+	int on = 0;
-+	(void)PE_parse_boot_argn("veuxrpmbt", &on, sizeof(on));
++	int on = 1;	/* veuxbt=0: no Bluetooth, so no supplies either */
++	(void)PE_parse_boot_argn("veuxbt", &on, sizeof(on));
 +	if (!on) {
 +		return;
 +	}

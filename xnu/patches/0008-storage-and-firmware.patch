@@ -234,7 +234,7 @@ diff --git a/bsd/dev/veux_scm.c b/bsd/dev/veux_scm.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/veux_scm.c
-@@ -0,0 +1,602 @@
+@@ -0,0 +1,606 @@
 +/*
 + * veux SCM, step 1: READ-ONLY questions to TrustZone over Qualcomm's SCM calls, as Linux
 + * drivers/firmware/qcom/qcom_scm.c and qcom_scm-smc.c make them (SMCCC, owner SIP: function id
@@ -507,7 +507,7 @@ new file mode 100644
 +}
 +
 +/*
-+ * The ADSP (boot-arg veuxadsp=1): it owns the motion sensors' I3C bus and answers for them (the
++ * The ADSP (started when mkpayload --adspfw gave its firmware; veuxadsp=0 off): it owns the motion sensors' I3C bus and answers for them (the
 + * sensors service over QMI). Its firmware is the phone's own image/adsp.mdt/.bNN from the modem
 + * partition (never committed), joined by mkpayload --adspfw into ADT /chosen veux-adsp-fw; vendor
 + * DT: PAS id 1, reserved region adsp 0x86700000, 0x2c00000. Linux also votes the LPI CX/MX rails
@@ -548,7 +548,7 @@ new file mode 100644
 +void
 +veux_adsp_start(void)
 +{
-+	int on = 0;
++	int on = 1;	/* the thread itself stops when mkpayload.py --adspfw gave no firmware; veuxadsp=0 off */
 +	(void)PE_parse_boot_argn("veuxadsp", &on, sizeof(on));
 +	if (!on) {
 +		return;
@@ -766,13 +766,17 @@ new file mode 100644
 +}
 +
 +void veux_modem_start(void);
-+void veux_rmtfs_prepare(void);
++bool veux_rmtfs_prepare(void);
 +
 +static void
 +modem_thread(void *arg __unused, wait_result_t wr __unused)
 +{
 +	IOSleep(180000);	/* after the ADSP (120 s) */
-+	veux_rmtfs_prepare();
++	if (!veux_rmtfs_prepare()) {
++		/* (xnu 0043) without a shared buffer the modem can reach, it takes the whole SoC down: not started */
++		printf("VEUX PAS: modem NOT started: no rmtfs buffer below 4 GiB\n");
++		return;
++	}
 +	printf("VEUX PAS: modem: loading from modem_a\n");
 +	bool ok = veux_pas_load_fat("modem", 4, "modem_a", 0x8b800000ull, 0x10000000u);
 +	printf("VEUX PAS: modem %s\n", ok ? "started by TrustZone" : "NOT started");
@@ -841,7 +845,7 @@ diff --git a/bsd/dev/veux_ufs.c b/bsd/dev/veux_ufs.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/veux_ufs.c
-@@ -0,0 +1,903 @@
+@@ -0,0 +1,907 @@
 +/*
 + * VEUX internal UFS root device.
 + *
@@ -1519,7 +1523,7 @@ new file mode 100644
 +		return ENXIO;
 +	}
 +	PE_parse_boot_argn("ufsroot", want, sizeof(want));
-+	uint32_t rw = 0;
++	uint32_t rw = 1;	/* iOS needs writes; ufsrw=0 for a read-only disk */
 +	PE_parse_boot_argn("ufsrw", &rw, sizeof(rw));
 +	uint32_t cache = 0, wait = 0;
 +	PE_parse_boot_argn("ufscache", &cache, sizeof(cache));
@@ -1607,6 +1611,7 @@ new file mode 100644
 +static char veux_log_ring[VEUX_LOG_SIZE];
 +static uint64_t _Atomic veux_log_total;
 +static int veux_log_chan;
++int veux_verbose(void);	/* osfmk/console/serial_console.c: veuxdebug=1 */
 +static uint32_t veux_log_secs = VEUX_LOG_SECS;
 +
 +/* Called for all console output, any context: never blocks. */
@@ -1719,6 +1724,9 @@ new file mode 100644
 +	PE_parse_boot_argn("veuxlog", &on, sizeof(on));
 +	if (!on || !su.writable || su.nblocks < 2 * VEUX_LOG_BLOCKS) {
 +		return;
++	}
++	if (veux_verbose()) {
++		veux_log_secs = 1;	/* veuxdebug=1: the last line before a freeze is on the disk */
 +	}
 +	PE_parse_boot_argn("ufslogsecs", &veux_log_secs, sizeof(veux_log_secs));
 +	if (veux_log_secs == 0 || veux_log_secs > 60) {

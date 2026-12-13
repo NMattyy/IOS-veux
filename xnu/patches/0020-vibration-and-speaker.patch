@@ -432,7 +432,7 @@ new file mode 100644
 +void
 +veux_haptic_start(void)
 +{
-+	int on = 0;
++	int on = 1;	/* veuxvib=0: no vibration */
 +	(void)PE_parse_boot_argn("veuxvib", &on, sizeof(on));
 +	if (!on) {
 +		return;

@@ -2,7 +2,7 @@ diff --git a/bsd/dev/veux_bt.c b/bsd/dev/veux_bt.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/veux_bt.c
-@@ -0,0 +1,1238 @@
+@@ -0,0 +1,1239 @@
 +/*
 + * VEUX WCN3990 Bluetooth bring-up, step 1 - UART, power pulses, EDL version.
 + *
@@ -266,12 +266,23 @@ new file mode 100644
 +	bt_wr(st.gpio, off, cfg);
 +}
 +
-+/* Each step logged, then 3 s, so the log on disk (ufslogsecs=1) shows the last step reached. */
++/*
++ * Each step logged. With veuxbtstep=1, then 3 s, so the log on disk (ufslogsecs=1) shows the last step reached: a
++ * bring-up aid that was always on until xnu 0040, 6 steps = 18 s of every boot, the Bluetooth address (and the
++ * SpringBoard restart it brings) at 28 s instead of about 10.
++ */
 +static void
 +bt_step(const char *what)
 +{
++	static int slow = -1;
++	if (slow < 0) {
++		slow = 0;
++		(void)PE_parse_boot_argn("veuxbtstep", &slow, sizeof(slow));
++	}
 +	printf("VEUX BT: step %s\n", what);
-+	bt_wait(3000);
++	if (slow) {
++		bt_wait(3000);
++	}
 +}
 +
 +static bool
@@ -611,7 +622,7 @@ new file mode 100644
 +
 +
 +/*
-+ * Firmware download (boot-arg veuxbtfw=1), as Qualcomm's controllers take it over the UART in their
++ * Firmware download (part of veuxbt, on by default), as Qualcomm's controllers take it over the UART in their
 + * download mode ("EDL"), the way Linux's btqca sends it; written from that behaviour, not its code.
 + * The phone's own files, read only from its bluetooth_a partition (FAT16): the ROM patch
 + * apbtfwNN.tlv, then the configuration apnvNN.bin (both in /image), NN = (soc >> 4 & 0xf0) | (soc & 0xf) from the
@@ -899,11 +910,6 @@ new file mode 100644
 +static void
 +bt_firmware(void)
 +{
-+	int on = 0;
-+	(void)PE_parse_boot_argn("veuxbtfw", &on, sizeof(on));
-+	if (!on) {
-+		return;
-+	}
 +	if (!st.edl_ok) {
 +		printf("VEUX BT: firmware: no version reply, not downloading\n");
 +		return;
@@ -973,7 +979,7 @@ new file mode 100644
 +}
 +
 +/*
-+ * The hand-over to iOS (boot-arg veuxbthost=1, after the firmware runs): the bridge (veux_bt_host.c, from HakiOS) makes
++ * The hand-over to iOS (part of veuxbt, after the firmware runs): the bridge (veux_bt_host.c, from HakiOS) makes
 + * the service "bluetooth", com.apple.uart.sk.bluetooth, the Skywalk pipe and /dev/btwake for bluetoothd, and carries
 + * whole H4 packets; these are the controller's side, both called only from the bridge's thread. Polled (kick NULL):
 + * the UART at 115200, its RX FIFO read every 5 ms at most.
@@ -1081,11 +1087,6 @@ new file mode 100644
 +static bool
 +bt_handover(void)
 +{
-+	int on = 0;
-+	(void)PE_parse_boot_argn("veuxbthost", &on, sizeof(on));
-+	if (!on) {
-+		return false;
-+	}
 +	if (!st.fw_runs) {
 +		printf("VEUX BT: not handed to iOS: the firmware does not run\n");
 +		return false;
@@ -1119,7 +1120,7 @@ new file mode 100644
 +	}
 +
 +	/*
-+	 * The supplies first: the RPM thread (veux_rpmglink.c, veuxrpmbt=1) switches them on. This waited a fixed 60 s
++	 * The supplies first: the RPM thread (veux_rpmglink.c, unless veuxbt=0) switches them on. This waited a fixed 60 s
 +	 * until k83, so the controller came after SpringBoard. Now it waits for the RPM's acks, up to 90 s (veuxbtdelay=N:
 +	 * N more seconds after that, default 0).
 +	 */

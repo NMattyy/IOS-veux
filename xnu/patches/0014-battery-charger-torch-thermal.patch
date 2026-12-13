@@ -613,7 +613,7 @@ new file mode 100644
 +static const unsigned freq_cores[2] = {6, 2};
 +static vm_offset_t freq_base[2];
 +static unsigned freq_top[2], freq_mid[2], freq_vote[2] = {~0u, ~0u};
-+static int freq_mode;
++static int freq_mode = 1;	/* veuxcpufreq=0: the bootloader's speeds */
 +
 +#define FREQ_RD(d, o) (*(volatile uint32_t *)(freq_base[d] + (o)))
 +

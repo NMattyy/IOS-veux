@@ -2103,7 +2103,7 @@ new file mode 100644
 diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -266,11 +266,67 @@ _cnputc(char c, bool poll)
+@@ -266,11 +266,70 @@ _cnputc(char c, bool poll)
   *             waiting for an interrupt when the hardware device isn't ready
   * @param size The number of characters to print to the console.
   */
@@ -2148,8 +2148,11 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 +{
 +	static int v = -1;
 +	if (v < 0) {
++		/* veuxdebug=1: one line per event, the process traces (veuxsample, veuxnull, veuxiolog) on their default
++		 * lists, the disk log every second. veuxverbose=1 is the old name. */
 +		int on = 0;
 +		(void)PE_parse_boot_argn("veuxverbose", &on, sizeof(on));
++		(void)PE_parse_boot_argn("veuxdebug", &on, sizeof(on));
 +		v = on ? 1 : 0;
 +	}
 +	return v;

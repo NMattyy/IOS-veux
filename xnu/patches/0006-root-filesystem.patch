@@ -435,18 +435,19 @@ diff --git a/bsd/vfs/kpi_vfs.c b/bsd/vfs/kpi_vfs.c
 diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
 --- a/bsd/vfs/vfs_subr.c
 +++ b/bsd/vfs/vfs_subr.c
-@@ -1257,6 +1257,18 @@ vfs_mountroot(void)
+@@ -1257,6 +1257,19 @@ vfs_mountroot(void)
  
  		mp = vfs_rootmountalloc_internal(vfsp, "root_device");
  		mp->mnt_devvp = rootvp;
 +#if defined(ARM64_BOARD_CONFIG_VEUX)
 +		/*
 +		 * VEUX has no data volume: /private/var lives on the root, so
-+		 * boot-arg rootrw=1 mounts it read-write from the start.
++		 * it is mounted read-write from the start (boot-arg rootrw=0: read-only).
 +		 */
 +		{
-+			uint32_t rootrw = 0;
-+			if (PE_parse_boot_argn("rootrw", &rootrw, sizeof(rootrw)) && rootrw) {
++			uint32_t rootrw = 1;
++			(void)PE_parse_boot_argn("rootrw", &rootrw, sizeof(rootrw));
++			if (rootrw) {
 +				mp->mnt_flag &= ~MNT_RDONLY;
 +			}
 +		}
@@ -454,7 +455,7 @@ diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
  
  		if (vfsp->vfc_mountroot) {
  			error = (*vfsp->vfc_mountroot)(mp, rootvp, ctx);
-@@ -11021,7 +11033,7 @@ rmdir_remove_orphaned_appleDouble(vnode_t vp, vfs_context_t ctx, int * restart_f
+@@ -11021,7 +11034,7 @@ rmdir_remove_orphaned_appleDouble(vnode_t vp, vfs_context_t ctx, int * restart_f
  	uio_t auio = NULL;
  	int eofflag, siz = UIO_BUFF_SIZE, alloc_size = 0, nentries = 0;
  	int open_flag = 0, full_erase_flag = 0;

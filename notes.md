@@ -4,6 +4,13 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 13/12/2026 (k100-k101): the modem past the TFTP check; patches merged again
+
+- **k100 (0045):** with /readwrite writes kept in RAM, the modem passed its TFTP server check (server_check.txt, 5 bytes), wrote mcfg.tmp and read its MCFG files (mbn_hw.dig, mbn_sw.dig, 544_0_d.mbn). A first read of each file is ended by the modem itself (error 9) once it has the size; it then asks again with rsize. A two-block read (544_0_d.mbn, seek 4096, rsize 8192, wsize 10) never ended: the modem acknowledges only a window's last block, and we sent one block per ACK. 65 s later its watchdog stopped it: "dog_hal_common.c:173:DOG detects stalled initialization". The phone stayed on. 0047 sends windows and serves up to 4 reads at once; not yet seen.
+- GPU on k100: 20.0 frames a second in one minute (1201 frames), GPU wait 9-11 ms, still 48 MB of caches per submit.
+- **k101 (0046):** booted at 05:11 with only `veuxmetal=1 metal_ws=1` (the test script's BA2 was not defined: no veuxsh, no debug log). The screen was turned off from the power key soon after, so no frame statistics. Stable for the night, modem off.
+- The steps 0021-0047 went into the 20 component patches (same tree, checked by applying them to the base). The next test step is 0021 again.
+
 ## 13/12/2026 (k96-k99): 18 fps, the modem runs, GPU at 532 MHz
 
 - **k96 (0040, 0041):** Bluetooth no longer waits 3 s per step (6 steps were 18 s), so SpringBoard's restart moved from 28 s to 13 s. The panel copy, split over four threads, went from 15 ms to 4.6 ms.
