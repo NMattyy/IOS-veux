@@ -1,0 +1,29 @@
+diff --git a/bsd/dev/veux_bt.c b/bsd/dev/veux_bt.c
+--- a/bsd/dev/veux_bt.c
++++ b/bsd/dev/veux_bt.c
+@@ -261,12 +261,23 @@ bt_gpio(unsigned pin, unsigned mux, unsigned pull, bool out, bool high)
+ 	bt_wr(st.gpio, off, cfg);
+ }
+ 
+-/* Each step logged, then 3 s, so the log on disk (ufslogsecs=1) shows the last step reached. */
++/*
++ * Each step logged. With veuxbtstep=1, then 3 s, so the log on disk (ufslogsecs=1) shows the last step reached: a
++ * bring-up aid that was always on until xnu 0040, 6 steps = 18 s of every boot, the Bluetooth address (and the
++ * SpringBoard restart it brings) at 28 s instead of about 10.
++ */
+ static void
+ bt_step(const char *what)
+ {
++	static int slow = -1;
++	if (slow < 0) {
++		slow = 0;
++		(void)PE_parse_boot_argn("veuxbtstep", &slow, sizeof(slow));
++	}
+ 	printf("VEUX BT: step %s\n", what);
+-	bt_wait(3000);
++	if (slow) {
++		bt_wait(3000);
++	}
+ }
+ 
+ static bool
