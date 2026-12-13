@@ -29,7 +29,7 @@ diff --git a/bsd/conf/Makefile.template b/bsd/conf/Makefile.template
 diff --git a/bsd/conf/files b/bsd/conf/files
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -104,6 +104,25 @@ bsd/dev/dtrace/fasttrap.c		optional config_dtrace
+@@ -104,6 +104,30 @@ bsd/dev/dtrace/fasttrap.c		optional config_dtrace
  bsd/dev/random/randomdev.c		standard
  
  bsd/dev/memdev.c			standard
@@ -48,6 +48,11 @@ diff --git a/bsd/conf/files b/bsd/conf/files
 +bsd/dev/veux_rpm.c			standard
 +bsd/dev/veux_scm.c			standard
 +bsd/dev/veux_smem.c			standard
++bsd/dev/veux_wlan.c			standard
++bsd/dev/redwood_sta.c		standard
++bsd/dev/redwood_net.c		standard
++bsd/dev/redwood_apple80211.c	standard
++bsd/dev/topaz_sta.c		standard
 +bsd/dev/veux_fat.c			standard
 +bsd/dev/veux_haptic.c			standard
 +bsd/dev/veux_speaker.c			standard
@@ -55,7 +60,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/dev/mem.c				standard
  bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
-@@ -361,6 +380,9 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -361,6 +385,9 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -65,7 +70,7 @@ diff --git a/bsd/conf/files b/bsd/conf/files
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -378,6 +400,50 @@ bsd/kern/kern_core.c			optional config_coredump
+@@ -378,6 +405,50 @@ bsd/kern/kern_core.c			optional config_coredump
  bsd/kern/kern_credential.c		standard
  bsd/kern/kern_crossarch.c		standard
  bsd/kern/kern_cs.c			standard
@@ -386,7 +391,7 @@ diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
 diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
 --- a/iokit/conf/files.arm64
 +++ b/iokit/conf/files.arm64
-@@ -5,3 +5,21 @@ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
+@@ -5,3 +5,24 @@ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
  
  # SMP
  iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
@@ -400,6 +405,9 @@ diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
 +iokit/Kernel/arm/VeuxWatchdog.cpp                               optional iokitcpp
 +iokit/Kernel/arm/VeuxSurface.cpp                                optional iokitcpp
 +iokit/Kernel/arm/VeuxFramebuffer.cpp                            optional iokitcpp
++iokit/Kernel/arm/VeuxIPAppender.cpp                             optional iokitcpp
++iokit/Kernel/arm/RedwoodWLAN.cpp                                 optional iokitcpp
++iokit/Kernel/arm/MiniIONetworkStack.cpp                          optional iokitcpp
 +iokit/Kernel/arm/VeuxBattery.cpp                                optional iokitcpp
 +iokit/Kernel/arm/VeuxGPU.cpp                                    optional iokitcpp
 +iokit/Kernel/arm/VeuxHakiosGPU.cpp                              optional iokitcpp

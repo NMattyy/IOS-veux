@@ -2,7 +2,7 @@ diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebu
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
-@@ -0,0 +1,1504 @@
+@@ -0,0 +1,1940 @@
 +/*
 + * Built-in IOMobileFramebuffer for VEUX: the ABL's continuous-splash
 + * framebuffer (1080x2400 a8r8g8b8 in RAM, the panel scans it out by
@@ -59,6 +59,7 @@ new file mode 100644
 +
 +extern "C" uint32_t veux_gpu_submitted(void);
 +extern "C" void flush_dcache(vm_offset_t addr, unsigned count, int phys);
++extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);	/* (step 29) not in the headers iokit sees */
 +static uint32_t veux_fb_inval = 1;      /* (xnu 0042) veuxfbinval=0: read the surface without making its lines good */
 +extern "C" bool veux_gpu_done(uint32_t seq);
 +
@@ -71,7 +72,31 @@ new file mode 100644
 + */
 +static uint32_t veux_fb_gpuwait = 1;
 +static uint64_t veux_fb_gpu_waits, veux_fb_gpu_wait_us, veux_fb_gpu_late;
-+static uint64_t veux_fb_sw_calls, veux_fb_sw_us, veux_fb_sw_late;     /* (xnu 0042) SwapWait over a minute */
++static uint64_t veux_fb_sw_calls, veux_fb_sw_us, veux_fb_sw_late;
++static uint64_t veux_fb_poll[2];       /* (step 48) SwapWait polls answered free / busy */
++static uint64_t veux_fb_flips, veux_fb_unflips, veux_fb_latch_us, veux_fb_latch_max;      /* (step 31) over a minute */
++/* (step 32) the zero-copy state for the minute line: set up at start, and why the minute's frames were copied */
++static const char *veux_fb_flip_state = "not asked (veuxfbflip=0)";
++static const char *veux_fb_copy_why[4];
++static uint64_t veux_fb_copy_n[4];
++static void
++veux_fb_copy_note(const char *why)
++{
++	for (unsigned i = 0; i < 4; i++) {
++		if (veux_fb_copy_why[i] == NULL || veux_fb_copy_why[i] == why) {
++			veux_fb_copy_why[i] = why;
++			veux_fb_copy_n[i]++;
++			return;
++		}
++	}
++}
++extern void veux_surface_pool_stats(uint32_t *n, uint32_t *used, uint32_t *given, uint32_t *missed);
++extern uint32_t veux_surface_big_made, veux_surface_big_freed;
++extern uint64_t veux_surface_big_life_ms;      /* (step 40) */
++extern uint32_t veux_surface_big_short;
++/* (step 38) what clients asked of the display: notification types turned on, and selector use, over the boot */
++static uint32_t veux_fb_notify_on;      /* bit n: some client enabled notification type n */
++static uint32_t veux_fb_sel_count[96];     /* (xnu 0042) SwapWait over a minute */
 +
 +static bool
 +veux_fb_gpu_idle(unsigned ms)
@@ -208,6 +233,18 @@ new file mode 100644
 +	bool               fBlReq;
 +	bool               fBlService;  /* AppleARMBacklight published: it alone drives the panel */
 +	void presentScaled(VeuxSurface *s, int32_t sx, int32_t sy, int32_t dx, int32_t dy, int32_t w, int32_t h);
++	/* (step 31) zero-copy present: the display's VIG0 pipe scans out a scanout-pool surface, QSEED3 scales it */
++	bool          fFlip;          /* veuxfbflip=1 and the pipeline as expected */
++	bool          fFlipped;       /* VIG0 is on a pool surface now (not on the panel memory) */
++	bool          fFlipGeom;      /* the scaled geometry is written (only addresses change after) */
++	volatile uint8_t *fMdp;       /* MDSS 0x05e00000 */
++	IOLock       *fFlipLock;
++	VeuxSurface  *fFlipSurf;      /* held while the display fetches it */
++	uint32_t      fAbl[8];        /* VIG0's registers as the bootloader left them, for going back */
++	const char   *fUnflipWhy;     /* this frame is copied: unflip after the copy, for this reason */
++	bool flipTo(VeuxSurface *s, uint64_t pa);
++	void unflip(const char *why);
++	bool flipLatch(const char *what);
 +	bool blStart(void);
 +	bool dsiDcs(const uint8_t *payload, uint32_t len);
 +	void blSet(uint32_t level);
@@ -596,6 +633,10 @@ new file mode 100644
 +}
 +
 +static void veux_fb_dpu_dump(void);
++/* (step 29) the panel memory's kernel view, its size and address, for the scanout test */
++static uintptr_t *veux_fb_pixels_slot;
++static uint64_t veux_fb_panel_pa, veux_fb_panel_bytes;
++static void veux_fb_scan_test(void);
 +
 +bool
 +AppleCLCD::start(IOService *provider)
@@ -678,7 +719,60 @@ new file mode 100644
 +	fLock = IOLockAlloc();
 +	fClients = OSArray::withCapacity(4);
 +	fSurface = veux_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, VEUX_FB_FORMAT_BGRA);
++	{
++		/*
++		 * (step 31) veuxfbflip=1: zero-copy present, as the Pixel 3 port's 0145 (andyleenz/pixel3-ios, MIT). A swap
++		 * of one whole display-sized surface from the scanout pool is shown by pointing VIG0 at it, QSEED3 scaling the
++		 * shown columns (veuxfb_cols) onto the panel, bilinear; anything else is copied as before, with VIG0 back on
++		 * the panel memory. k108 (13/12/2026): VIG0 fetched a frame from 0xf0000000 with no visible difference.
++		 * Pool: veuxfbflipbufs (default 6) buffers of 16 MiB at veuxfbflippa (default 0xe0000000), in the low bank
++		 * XNU does not use (ADT --highmem).
++		 */
++		int flip = 0;
++		/*
++		 * (step 42) 22 buffers from 0xd0400000 (to 0xe6400000, under the Wi-Fi pool at 0xe8000000): k116, backboardd
++		 * keeps ~16 frame surfaces alive at once (each ~1.3 s, ~12 new a second), so 6 caught a quarter of the frames.
++		 */
++		uint32_t bufs = 22, pa = 0xd0400000u;
++		(void)PE_parse_boot_argn("veuxfbflip", &flip, sizeof(flip));
++		(void)PE_parse_boot_argn("veuxfbflipbufs", &bufs, sizeof(bufs));
++		(void)PE_parse_boot_argn("veuxfbflippa", &pa, sizeof(pa));
++		/* (step 35) 16 MiB: backboardd's frame surfaces ask for 13893632 bytes (k111), more than their pixels */
++		const uint64_t slot = 16ull << 20;
++		if (flip) {
++			veux_fb_flip_state = "off: not the default fit (veuxfb_fit=1) or a bad pool";
++		}
++		if (flip && fFit && fScaledW == fWidth && fScaledH == fHeight && fScaledY == 0 && bufs >= 2 && bufs <= 24 &&
++		    pa >= 0xd0400000u && (uint64_t)pa + bufs * slot <= 0xf3400000ull) {
++			fMdp = (volatile uint8_t *)ml_io_map(0x05e00000, 0x70000);
++			fFlipLock = IOLockAlloc();
++		}
++		if (fMdp != NULL && fFlipLock != NULL) {
++#define MR(o) (*(volatile uint32_t *)(fMdp + (o)))
++			/* as k104-k108 showed it: VIG0 alone on CTL0/LM0, linear 32-bit, unscaled, pixel extension override */
++			if (MR(0x5014) == (uint32_t)fPhys && MR(0x5000) == (fHeight << 16 | fWidth) && MR(0x5a04) == 0 &&
++			    (MR(0x5a00) >> 8) != 0 && (MR(0x5038) & 0x80000000u) && MR(0x2000) == 0x1000002u) {
++				static const uint32_t regs[8] = {0x5000, 0x5008, 0x500c, 0x5010, 0x5014, 0x5024, 0x5108, 0x5a04};
++				for (unsigned i = 0; i < 8; i++) {
++					fAbl[i] = MR(regs[i]);
++				}
++				veux_surface_pool_setup(pa, slot, bufs, fLogicalW, fLogicalH);
++				fFlip = true;
++				veux_fb_flip_state = "on";
++				IOLog("VEUX FB: zero-copy present on: %u scanout buffers at %#x, columns %u-%u scaled onto %ux%u\n", bufs,
++				    pa, fViewX, fViewX + fViewW - 1, fWidth, fHeight);
++			} else {
++				veux_fb_flip_state = "off: the display not as the bootloader usually leaves it";
++				IOLog("VEUX FB: zero-copy present off: the display is not as expected (vig0 addr %#x size %#x qseed op %#x "
++				    "src op %#x ctl0 %#x)\n", MR(0x5014), MR(0x5000), MR(0x5a04), MR(0x5038), MR(0x2000));
++			}
++#undef MR
++		}
++	}
 +	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
++	veux_fb_pixels_slot = &fPixels;
++	veux_fb_panel_pa = fPhys;
++	veux_fb_panel_bytes = (uint64_t)fRowBytes * fHeight;
 +	fWorkLoop = IOWorkLoop::workLoop();
 +	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
 +		IOLog("VEUX FB: setup failed\n");
@@ -809,18 +903,62 @@ new file mode 100644
 +	absolutetime_to_nanoseconds(now - veux_fb_stat_t0, &el);
 +	if (el >= 60000000000ULL) {
 +		if (veux_fb_stat_lines < 30) {
++			if (veux_fb_stat_lines == 0) {
++				veux_fb_dpu_dump();     /* (step 24) again: at boot it comes before the USB live log */
++				veux_fb_scan_test();    /* (step 29) */
++			}
 +			veux_fb_stat_lines++;
 +			IOLog("VEUX FB: last %llu s: %llu frames shown (%llu.%llu/s), copy avg %llu us max %llu us, %llu swaps; "
 +			    "waited for the GPU %llu times, avg %llu us, still busy after 100 ms %llu; SwapWait %llu calls, avg %llu us, "
-+			    "%llu ended at 100 ms\n",
++			    "%llu ended at 100 ms; polls %llu free, %llu busy\n",
 +			    el / 1000000000ULL, veux_fb_stat_n, veux_fb_stat_n * 10 / (el / 1000000000ULL) / 10,
 +			    veux_fb_stat_n * 10 / (el / 1000000000ULL) % 10, veux_fb_stat_sum / veux_fb_stat_n / 1000,
 +			    veux_fb_stat_max / 1000, veux_fb_swap_count - veux_fb_stat_swaps0, veux_fb_gpu_waits,
 +			    veux_fb_gpu_waits ? veux_fb_gpu_wait_us / veux_fb_gpu_waits : 0, veux_fb_gpu_late, veux_fb_sw_calls,
-+			    veux_fb_sw_calls ? veux_fb_sw_us / veux_fb_sw_calls : 0, veux_fb_sw_late);
++			    veux_fb_sw_calls ? veux_fb_sw_us / veux_fb_sw_calls : 0, veux_fb_sw_late, veux_fb_poll[0], veux_fb_poll[1]);
++			{
++				uint32_t pn = 0, pu = 0, pg = 0, pm = 0;
++				veux_surface_pool_stats(&pn, &pu, &pg, &pm);
++				IOLog("VEUX FB: zero-copy %s; pool %u buffers, %u in use, %u given, %u full; copied: %s %llu, %s %llu, %s %llu\n",
++				    veux_fb_flip_state, pn, __builtin_popcount(pu), pg, pm,
++				    veux_fb_copy_why[0] ? veux_fb_copy_why[0] : "-", veux_fb_copy_n[0],
++				    veux_fb_copy_why[1] ? veux_fb_copy_why[1] : "-", veux_fb_copy_n[1],
++				    veux_fb_copy_why[2] ? veux_fb_copy_why[2] : "-", veux_fb_copy_n[2]);
++				for (unsigned i = 0; i < 4; i++) {
++					veux_fb_copy_why[i] = NULL;
++					veux_fb_copy_n[i] = 0;
++				}
++				static uint32_t made0, freed0;
++				char sels[256];
++				size_t o = 0;
++				sels[0] = 0;
++				for (unsigned i = 0; i < 96 && o + 16 < sizeof(sels); i++) {
++					if (veux_fb_sel_count[i] != 0) {
++						o += (size_t)snprintf(sels + o, sizeof(sels) - o, " %u:%u", i, veux_fb_sel_count[i]);
++						veux_fb_sel_count[i] = 0;
++					}
++				}
++				static uint64_t life0;
++				static uint32_t short0;
++				uint32_t nf = veux_surface_big_freed - freed0;
++				IOLog("VEUX FB: display-sized surfaces made %u, freed %u this minute (lived avg %llu ms, %u under 200 ms); "
++				    "notifications on %#x; selectors%s\n", veux_surface_big_made - made0, nf,
++				    nf ? (veux_surface_big_life_ms - life0) / nf : 0ull, veux_surface_big_short - short0, veux_fb_notify_on, sels);
++				life0 = veux_surface_big_life_ms;
++				short0 = veux_surface_big_short;
++				made0 = veux_surface_big_made;
++				freed0 = veux_surface_big_freed;
++			}
++			if (veux_fb_flips != 0 || veux_fb_unflips != 0) {
++				IOLog("VEUX FB: zero-copy: %llu flips, %llu times back to copying; latch avg %llu us max %llu us\n",
++				    veux_fb_flips, veux_fb_unflips, veux_fb_latch_us / (veux_fb_flips + veux_fb_unflips),
++				    veux_fb_latch_max);
++			}
 +		}
++		veux_fb_flips = veux_fb_unflips = veux_fb_latch_us = veux_fb_latch_max = 0;
 +		veux_fb_gpu_waits = veux_fb_gpu_wait_us = veux_fb_gpu_late = 0;
 +		veux_fb_sw_calls = veux_fb_sw_us = veux_fb_sw_late = 0;
++		veux_fb_poll[0] = veux_fb_poll[1] = 0;
 +		veux_fb_stat_t0 = 0;
 +		veux_fb_stat_n = veux_fb_stat_sum = veux_fb_stat_max = 0;
 +	}
@@ -852,7 +990,87 @@ new file mode 100644
 +	}
 +	IOLog("VEUX FB: dpu ctl0 layer0 %#x top %#x flush %#x; lm0 op %#x out_size %#x; intf1 timing_en %#x\n",
 +	    R(0x2000), R(0x2014), R(0x2018), R(0x45000), R(0x45004), R(0x6b800));
++	/*
++	 * (step 23) What a scanout of iOS's own surfaces would program, as the bootloader left it: VIG0's fetch and
++	 * pixel-extension registers and its QSEED3 scaler (VIG0 + 0xa00; SM6375's is "qseed3 3.0", the Pixel 3 port's
++	 * SDM845 one 0x1003, whose phase fields are 21 bits). Read only.
++	 */
++	{
++		uint32_t v = 0x5000, q = v + 0xa00;
++		IOLog("VEUX FB: dpu vig0 fetch %#x qos %#x sw_status %#x multirect %#x pe c0 lr %#x tb %#x req %#x\n",
++		    R(v + 0x48), R(v + 0x6c), R(v + 0x70), R(v + 0x170), R(v + 0x100), R(v + 0x104), R(v + 0x108));
++		IOLog("VEUX FB: dpu vig0 qseed3 version %#x op %#x step y %#x/%#x uv %#x/%#x preload %#x src %#x/%#x dst %#x "
++		    "init y %#x/%#x uv %#x/%#x\n", R(q + 0x00), R(q + 0x04), R(q + 0x10), R(q + 0x14), R(q + 0x18), R(q + 0x1c),
++		    R(q + 0x20), R(q + 0x40), R(q + 0x44), R(q + 0x48), R(q + 0x90), R(q + 0x94), R(q + 0x98), R(q + 0x9c));
++		IOLog("VEUX FB: dpu ctl0 start %#x layer_ext %#x; lm0 border %#x/%#x\n", R(0x201c), R(0x2040), R(0x45008),
++		    R(0x45010));
++	}
 +#undef R
++}
++
++/*
++ * (step 29) Can the display read a frame from anywhere in RAM? The first step to the display showing iOS's own
++ * buffers (no CPU copy into the panel memory). veuxfbscan=1: at the first stats line (about a minute in), the frame
++ * is copied to a second buffer in the free low bank (veuxfbscanpa, default 0xf0000000), VIG0 is pointed at it and
++ * the driver draws there; 15 s later everything goes back to the bootloader's buffer. If the screen keeps moving
++ * for those 15 s, the display's fetch reaches that RAM (SMMU bypass or identity map); if it shows black or
++ * garbage, it does not, and it comes back by itself. VIG0's status is logged before, during and after.
++ */
++static void
++veux_fb_scan_thread(void *arg, wait_result_t wr)
++{
++#pragma unused(wr)
++	volatile uint8_t *m = (volatile uint8_t *)ml_io_map(0x05e00000, 0x70000);
++	uint64_t pa = (uint64_t)(uintptr_t)arg;
++	uintptr_t old = *veux_fb_pixels_slot;
++	vm_offset_t nb = ml_io_map_wcomb(pa, (vm_size_t)veux_fb_panel_bytes);
++	if (m == NULL || nb == 0) {
++		IOLog("VEUX FB: scanout test: mapping failed\n");
++		goto out;
++	}
++#define R(o) (*(volatile uint32_t *)(m + (o)))
++	IOLog("VEUX FB: scanout test: vig0 addr %#x status %#x; copying the frame to %#llx\n", R(0x5014), R(0x5070),
++	    (unsigned long long)pa);
++	memcpy((void *)nb, (const void *)old, (size_t)veux_fb_panel_bytes);
++	__asm__ volatile("dsb sy" ::: "memory");
++	*veux_fb_pixels_slot = (uintptr_t)nb;
++	R(0x5014) = (uint32_t)pa;
++	R(0x2018) = 1u;         /* CTL0 flush: VIG0 */
++	__asm__ volatile("dsb sy" ::: "memory");
++	for (unsigned i = 0; i < 3; i++) {
++		IOSleep(5000);
++		IOLog("VEUX FB: scanout test: +%u s: vig0 addr %#x status %#x, ctl0 flush %#x\n", 5 * (i + 1), R(0x5014),
++		    R(0x5070), R(0x2018));
++	}
++	memcpy((void *)old, (const void *)nb, (size_t)veux_fb_panel_bytes);
++	__asm__ volatile("dsb sy" ::: "memory");
++	R(0x5014) = (uint32_t)veux_fb_panel_pa;
++	R(0x2018) = 1u;
++	__asm__ volatile("dsb sy" ::: "memory");
++	IOSleep(100);
++	*veux_fb_pixels_slot = old;
++	IOLog("VEUX FB: scanout test: back to %#llx (vig0 addr %#x)\n", (unsigned long long)veux_fb_panel_pa, R(0x5014));
++#undef R
++out:
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++veux_fb_scan_test(void)
++{
++	int on = 0;
++	uint32_t pa = 0xf0000000u;
++	(void)PE_parse_boot_argn("veuxfbscan", &on, sizeof(on));
++	(void)PE_parse_boot_argn("veuxfbscanpa", &pa, sizeof(pa));
++	if (!on || veux_fb_pixels_slot == NULL || *veux_fb_pixels_slot == 0 || veux_fb_panel_bytes == 0 ||
++	    pa < 0xd0400000u || (uint64_t)pa + veux_fb_panel_bytes > 0xf3400000ull) {
++		return;
++	}
++	thread_t t;
++	if (kernel_thread_start(veux_fb_scan_thread, (void *)(uintptr_t)pa, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
 +}
 +
 +void
@@ -874,7 +1092,26 @@ new file mode 100644
 +		client->notify(VEUX_FB_NOTIFY_VSYNC, values, 6);
 +	}
 +	if (fb->fPowerOff) {
-+		/* Fade out: halve every channel each vsync, then black, then idle. */
++		/*
++		 * Fade out: halve every channel each vsync, then black, then idle. (step 47) Off by default: each step read
++		 * and rewrote the whole panel memory, uncached, through the CPU (hundreds of ms a step: the user saw the
++		 * screen go off at about 1 frame a second). Now black at once, written only; veuxfbfade=1: the old fade.
++		 */
++		static int fade = -1;
++		if (fade < 0) {
++			int v = 0;
++			(void)PE_parse_boot_argn("veuxfbfade", &v, sizeof(v));
++			fade = v ? 1 : 0;
++		}
++		if (!fade && fb->fFadeStep <= 6) {
++			fb->fFadeStep = 7;
++			IOLockUnlock(fb->fLock);
++			for (uint32_t y = 0; y < fb->fHeight; y++) {
++				bzero((void *)(fb->fPixels + (uint64_t)y * fb->fRowBytes), fb->fWidth * 4);
++			}
++			sender->setTimeoutUS(VEUX_FB_VSYNC_US);
++			return;
++		}
 +		uint32_t step = fb->fFadeStep;
 +		if (step <= 6) {
 +			fb->fFadeStep = step + 1;
@@ -1087,6 +1324,122 @@ new file mode 100644
 +	return rb | ga;
 +}
 +
++/* (step 31) CTL0 flush of VIG0, then wait (at most 50 ms) for the frame start that takes it. */
++bool
++AppleCLCD::flipLatch(const char *what)
++{
++#define MR(o) (*(volatile uint32_t *)(fMdp + (o)))
++	__asm__ volatile("dsb sy" ::: "memory");
++	uint64_t t0 = mach_absolute_time(), ns;
++	MR(0x2018) = 1u;
++	for (unsigned i = 0; i < 50 && (MR(0x2018) & 1u); i++) {
++		IOSleep(1);
++	}
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	veux_fb_latch_us += ns / 1000;
++	if (ns / 1000 > veux_fb_latch_max) {
++		veux_fb_latch_max = ns / 1000;
++	}
++	if (MR(0x2018) & 1u) {
++		IOLog("VEUX FB: zero-copy present: %s: the flush did not take in 50 ms: off for this boot\n", what);
++		veux_fb_flip_state = "off: a flush did not take";
++		fFlip = false;
++		return false;
++	}
++	return true;
++#undef MR
++}
++
++/* (step 31) VIG0 onto a pool surface at pa; with fFlipLock held. */
++bool
++AppleCLCD::flipTo(VeuxSurface *s, uint64_t pa)
++{
++#define MR(o) (*(volatile uint32_t *)(fMdp + (o)))
++	if (!fFlipGeom) {
++		uint32_t sw = fViewW, sh = fLogicalH;
++		uint32_t src = sh << 16 | sw, out = fHeight << 16 | fWidth;
++		MR(0x5000) = src;                       /* SRC_SIZE */
++		MR(0x5008) = fViewX;                    /* SRC_XY */
++		MR(0x500c) = out;                       /* OUT_SIZE */
++		MR(0x5010) = 0;                         /* OUT_XY */
++		for (unsigned c = 0; c < 3; c++) {      /* pixel extension (override): requested = source size */
++			MR(0x5100 + 0x10 * c) = 0;
++			MR(0x5104 + 0x10 * c) = 0;
++			MR(0x5108 + 0x10 * c) = src;
++		}
++		uint32_t q = 0x5a00;
++		uint32_t step_h = (uint32_t)(((uint64_t)sw << 21) / fWidth), step_v = (uint32_t)(((uint64_t)sh << 21) / fHeight);
++		MR(q + 0x90) = 0;
++		MR(q + 0x94) = 0;
++		MR(q + 0x98) = 0;
++		MR(q + 0x9c) = 0;
++		MR(q + 0x10) = step_h;
++		MR(q + 0x14) = step_v;
++		MR(q + 0x18) = step_h;
++		MR(q + 0x1c) = step_v;
++		MR(q + 0x20) = 4u << 0 | 3u << 8 | 4u << 16 | 3u << 24;       /* preload H 4, V 3 */
++		MR(q + 0x40) = src;
++		MR(q + 0x44) = src;
++		MR(q + 0x48) = out;
++		/* enable, y/rgb bilinear, alpha bilinear and enable, not DX, blend: as _dpu_plane_setup_scaler3 for RGB */
++		MR(q + 0x04) = 1u << 0 | 3u << 16 | 1u << 10 | 1u << 14 | 1u << 29 | 1u << 31;
++		IOLog("VEUX FB: zero-copy present: source x %u, %ux%u -> %ux%u, steps %#x/%#x, stride %u\n", fViewX, sw, sh,
++		    fWidth, fHeight, step_h, step_v, s->bytesPerRow);
++	}
++	MR(0x5024) = s->bytesPerRow;                    /* SRC_YSTRIDE0 */
++	MR(0x5014) = (uint32_t)(pa + s->offset);        /* SRC0_ADDR */
++	if (!flipLatch("flip")) {
++		fFlipGeom = true;
++		unflip(NULL);
++		return false;
++	}
++	fFlipGeom = true;
++	fFlipped = true;
++	veux_fb_flips++;
++	VeuxSurface *old = fFlipSurf;
++	s->retain();
++	fFlipSurf = s;
++	OSSafeReleaseNULL(old);         /* the display has left it (the flush took) */
++	return true;
++#undef MR
++}
++
++/* (step 31) VIG0 back on the panel memory, as the bootloader had it; with fFlipLock held. */
++void
++AppleCLCD::unflip(const char *why)
++{
++#define MR(o) (*(volatile uint32_t *)(fMdp + (o)))
++	static unsigned logged;
++	if (why != NULL && logged < 8) {
++		logged++;
++		IOLog("VEUX FB: zero-copy present: copying (%s)\n", why);
++	}
++	if (!fFlipped && !fFlipGeom) {
++		return;
++	}
++	static const uint32_t regs[8] = {0x5000, 0x5008, 0x500c, 0x5010, 0x5014, 0x5024, 0x5108, 0x5a04};
++	for (unsigned i = 0; i < 8; i++) {
++		MR(regs[i]) = fAbl[i];
++	}
++	MR(0x5118) = fAbl[6];
++	MR(0x5128) = fAbl[6];
++	uint32_t q = 0x5a00;
++	for (uint32_t o = 0x10; o <= 0x1c; o += 4) {
++		MR(q + o) = 1u << 21;           /* unity steps, as the bootloader left them */
++	}
++	MR(q + 0x40) = fAbl[0];
++	MR(q + 0x44) = fAbl[0];
++	MR(q + 0x48) = fAbl[0];
++	bool was = fFlip;
++	(void)flipLatch("back to the panel memory");
++	fFlip = was && fFlip;
++	fFlipped = false;
++	fFlipGeom = false;
++	veux_fb_unflips++;
++	OSSafeReleaseNULL(fFlipSurf);
++#undef MR
++}
++
 +void
 +AppleCLCD::presentScaled(VeuxSurface *s, int32_t sx, int32_t sy, int32_t dx, int32_t dy, int32_t w, int32_t h)
 +{
@@ -1216,6 +1569,36 @@ new file mode 100644
 +		}
 +	}
 +
++	if (fFlip) {
++		/* (step 31) one whole display-sized pool surface: show it where it is */
++		const char *why = NULL;
++		uint32_t id0 = get32(rec, 0x54);
++		const uint8_t *a0 = rec + 0x64, *b0 = rec + 0xc4;
++		VeuxSurface *fs = (mask == 1u && id0 != 0) ? veux_surface_copy(id0) : NULL;
++		uint64_t pa = veux_surface_pool_pa(fs);
++		if (mask != 1u) {
++			why = "more than one layer";
++		} else if (fs == NULL || pa == 0) {
++			why = "not a scanout-pool surface";
++		} else if (get32(a0, 0) != 0 || get32(a0, 4) != 0 || get32(b0, 0) != 0 || get32(b0, 4) != 0 ||
++		    (get32(b0, 8) != 0 && get32(b0, 8) != fLogicalW) || (get32(b0, 12) != 0 && get32(b0, 12) != fLogicalH) ||
++		    fs->width != fLogicalW || fs->height != fLogicalH || (fs->bytesPerRow & 15) || pa + fs->allocSize > 0x100000000ull) {
++			why = "not the whole display";
++		}
++		IOLockLock(fFlipLock);
++		bool done = why == NULL && fFlip && flipTo(fs, pa);
++		IOLockUnlock(fFlipLock);
++		OSSafeReleaseNULL(fs);
++		if (done) {
++			return;
++		}
++		if (why != NULL) {
++			/* copied below into the panel memory: VIG0 back on it once the copy is there */
++			fUnflipWhy = why;
++			veux_fb_copy_note(why);
++		}
++	}
++
 +	for (uint32_t layer = 0; layer < VEUX_FB_LAYERS; layer++) {
 +		uint32_t id = get32(rec, 0x54 + 4 * layer);
 +		const uint8_t *a = rec + 0x64 + 16 * layer;
@@ -1295,6 +1678,15 @@ new file mode 100644
 +			}
 +		}
 +		s->release();
++	}
++	if (fUnflipWhy != NULL) {
++		/* (step 31) the frame is in the panel memory now: the display back on it */
++		IOLockLock(fFlipLock);
++		if (fFlipped) {
++			unflip(fUnflipWhy);
++		}
++		IOLockUnlock(fFlipLock);
++		fUnflipWhy = NULL;
 +	}
 +}
 +
@@ -1377,6 +1769,12 @@ new file mode 100644
 +	uint64_t out[2] = { 0, 0 };
 +	uint32_t outCount = 0;
 +
++	if (selector < 96) {
++		veux_fb_sel_count[selector]++;  /* (step 38) */
++	}
++	if (selector == 72 && args->scalarInputCount >= 3 && args->scalarInput[0] != 0 && args->scalarInput[2] < 32) {
++		veux_fb_notify_on |= 1u << args->scalarInput[2];      /* (step 38) every type asked, known or not */
++	}
 +	switch (selector) {
 +	case kVeuxFBGetLayerDefaultSurface:
 +		out[0] = veux_surface_port_in_task(fFB->fSurface, fTask);
@@ -1434,6 +1832,20 @@ new file mode 100644
 +			bool off = args->scalarInput[0] == 0;
 +			IOLockLock(fFB->fLock);
 +			if (off != fFB->fPowerOff) {
++				if (off && fFB->fFlipLock != NULL) {
++					/*
++					 * (step 31) off while the display shows a pool surface: black panel memory under it, then the
++					 * display back on that (the fade halves the panel memory, which the display no longer showed)
++					 */
++					IOLockLock(fFB->fFlipLock);
++					if (fFB->fFlipped) {
++						for (uint32_t y = 0; y < fFB->fHeight; y++) {
++							bzero((void *)(fFB->fPixels + (uint64_t)y * fFB->fRowBytes), fFB->fWidth * 4);
++						}
++						fFB->unflip("display off");
++					}
++					IOLockUnlock(fFB->fFlipLock);
++				}
 +				fFB->fPowerOff = off;
 +				fFB->fFadeStep = 0;
 +				fFB->fDirty = true;     /* on: redraw the latest frame */
@@ -1466,6 +1878,30 @@ new file mode 100644
 +			    fFB->fSwapID, fFB->fShownSwap);
 +		}
 +		if (!wait || id == 0) {
++			break;
++		}
++		/*
++		 * (step 48) A poll (flags bit 31), as IOMFB answers it: at once, 0 when the swap's buffers are free (a later
++		 * swap is on the screen), else 0xe00002d5 and CoreAnimation draws into another buffer. k119: backboardd
++		 * polls twice a frame and each poll slept until the swap was shown (1935 calls a minute, 4 ms each: about
++		 * 8 ms of every frame, at 16 frames a second). The Pixel 3 port's 0159, which took it to 57-62 fps.
++		 * veuxfbpoll=0: polls wait, as before.
++		 */
++		static int poll = -1;
++		if (poll < 0) {
++			uint32_t v = 1;
++			PE_parse_boot_argn("veuxfbpoll", &v, sizeof(v));
++			poll = v ? 1 : 0;
++		}
++		uint32_t flags = args->scalarInputCount >= 2 ? (uint32_t)args->scalarInput[1] : 0;
++		if (poll && (flags & 0x80000000u)) {
++			IOLockLock(fFB->fLock);
++			bool free = fFB->fShownSwap > id || id > fFB->fSwapID || fFB->fPowerOff;
++			IOLockUnlock(fFB->fLock);
++			veux_fb_poll[free ? 0 : 1]++;
++			if (!free) {
++				ret = (IOReturn)0xe00002d5;
++			}
 +			break;
 +		}
 +		uint64_t deadline, t0 = mach_absolute_time(), ns;
@@ -1511,7 +1947,7 @@ diff --git a/iokit/Kernel/arm/VeuxSurface.cpp b/iokit/Kernel/arm/VeuxSurface.cpp
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/VeuxSurface.cpp
-@@ -0,0 +1,921 @@
+@@ -0,0 +1,1084 @@
 +/*
 + * Built-in IOSurface for VEUX.
 + *
@@ -1552,6 +1988,10 @@ new file mode 100644
 +#include <libkern/c++/OSDictionary.h>
 +#include <libkern/c++/OSNumber.h>
 +#include <libkern/c++/OSUnserialize.h>
++#include <libkern/c++/OSCollectionIterator.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
 +#include <sys/proc.h>
 +extern "C" int veux_verbose(void);  /* osfmk/console/serial_console.c */
 +
@@ -1592,9 +2032,142 @@ new file mode 100644
 +
 +OSDefineMetaClassAndStructors(VeuxSurface, OSObject);
 +
++/* (step 38) display-sized surfaces made and freed (k112: ~600 a minute made by backboardd, about one a frame) */
++uint32_t veux_surface_big_made, veux_surface_big_freed;
++/* (step 40) how long display-sized surfaces live, and who makes them */
++uint64_t veux_surface_big_life_ms;      /* summed over the freed */
++uint32_t veux_surface_big_short;        /* freed within 200 ms */
++static uint32_t veux_surface_big_logged;
++
++/* (step 31) the scanout pool */
++static struct {
++	uint64_t phys, slot;
++	uint32_t n, w, h;
++	uint32_t used;          /* bit i: buffer i taken */
++	uint32_t zeroed;        /* (step 42) bit i: buffer i cleared once */
++	uint32_t given, missed;
++} veux_pool;
++
++void
++veux_surface_pool_setup(uint64_t phys, uint64_t slot, uint32_t n, uint32_t w, uint32_t h)
++{
++	veux_pool.phys = phys;
++	veux_pool.slot = slot;
++	veux_pool.n = n > 24 ? 24 : n;     /* (step 42) up to 24: k116, ~16 of backboardd's frames alive at once */
++	veux_pool.w = w;
++	veux_pool.h = h;
++}
++
++void
++veux_surface_pool_stats(uint32_t *n, uint32_t *used, uint32_t *given, uint32_t *missed)
++{
++	*n = veux_pool.n;
++	*used = veux_pool.used;
++	*given = veux_pool.given;
++	*missed = veux_pool.missed;
++}
++
++uint64_t
++veux_surface_pool_pa(VeuxSurface *s)
++{
++	return s != NULL && s->poolSlot ? veux_pool.phys + (uint64_t)(s->poolSlot - 1) * veux_pool.slot : 0;
++}
++
++/* A free pool buffer for a surface the window server will show, or false (then it gets ordinary memory). */
++static bool
++veux_pool_take(VeuxSurface *s)
++{
++	if (veux_pool.n == 0 || s->width != veux_pool.w || s->height != veux_pool.h || s->pixelFormat != 0x42475241u ||
++	    s->planeCount > 1 || s->bytesPerElement != 4 || s->allocSize > veux_pool.slot) {
++		/* (step 33) k110: zero-copy on, but no surface ever came from the pool: say why for the big ones */
++		static uint32_t told;
++		if (veux_pool.n != 0 && s->width * s->height >= 1000000u && told < 12) {
++			told++;
++			IOLog("VEUX SURF: not for the scanout pool: %ux%u (want %ux%u) fmt %#x planes %u bpe %u bpr %u offset %u "
++			    "size %u (slot %llu)\n", s->width, s->height, veux_pool.w, veux_pool.h, s->pixelFormat, s->planeCount,
++			    s->bytesPerElement, s->bytesPerRow, s->offset, s->allocSize, (unsigned long long)veux_pool.slot);
++		}
++		return false;
++	}
++	{
++		/* (step 42) only backboardd's frames reach the display; a slot then only ever holds backboardd's pixels */
++		char who[32];
++		proc_selfname(who, sizeof(who));
++		if (strcmp(who, "backboardd") != 0) {
++			return false;
++		}
++	}
++	IOLockLock(veux_surface_lock);
++	uint32_t i = 0;
++	while (i < veux_pool.n && (veux_pool.used & (1u << i))) {
++		i++;
++	}
++	if (i < veux_pool.n) {
++		veux_pool.used |= 1u << i;
++	}
++	IOLockUnlock(veux_surface_lock);
++	if (i == veux_pool.n) {
++		if (veux_pool.missed++ < 4) {
++			IOLog("VEUX SURF: scanout pool full (%u buffers): a %ux%u surface gets ordinary memory\n", veux_pool.n, s->width,
++			    s->height);
++		}
++		return false;
++	}
++	s->memory = IOMemoryDescriptor::withPhysicalAddress(veux_pool.phys + (uint64_t)i * veux_pool.slot, s->allocSize,
++	    kIODirectionInOut);
++	if (s->memory == NULL) {
++		IOLockLock(veux_surface_lock);
++		veux_pool.used &= ~(1u << i);
++		IOLockUnlock(veux_surface_lock);
++		return false;
++	}
++	s->poolSlot = (uint8_t)(i + 1);
++	s->mapCache = kIOMapWriteCombineCache;
++	/*
++	 * (step 42) zeroed the first time only: afterwards a slot holds an older frame of backboardd's, the only taker,
++	 * and clearing 13.9 MB of write-combined memory per frame (k116: ~12 new surfaces a second) costs more than it
++	 * hides. veuxpoolzero=1: every time, as before.
++	 */
++	static int zero_always = -1;
++	if (zero_always < 0) {
++		int v = 0;
++		(void)PE_parse_boot_argn("veuxpoolzero", &v, sizeof(v));
++		zero_always = v ? 1 : 0;
++	}
++	if (zero_always || !(veux_pool.zeroed & (1u << i))) {
++		uintptr_t k = s->kernelAddress();
++		if (k != 0) {
++			bzero((void *)k, s->allocSize);
++			veux_pool.zeroed |= 1u << i;
++		}
++	}
++	if (veux_pool.given++ < 8) {
++		IOLog("VEUX SURF: a %ux%u surface in scanout buffer %u at %#llx\n", s->width, s->height, i,
++		    (unsigned long long)(veux_pool.phys + (uint64_t)i * veux_pool.slot));
++	}
++	return true;
++}
++
 +void
 +VeuxSurface::free()
 +{
++	if (width * height >= 1000000u) {
++		OSIncrementAtomic((volatile SInt32 *)&veux_surface_big_freed);
++		if (bornAt != 0) {
++			uint64_t ns;
++			absolutetime_to_nanoseconds(mach_absolute_time() - bornAt, &ns);
++			(void)OSAddAtomic64((SInt64)(ns / 1000000ull), (volatile SInt64 *)&veux_surface_big_life_ms);
++			if (ns < 200000000ull) {
++				OSIncrementAtomic((volatile SInt32 *)&veux_surface_big_short);
++			}
++		}
++	}
++	if (poolSlot) {
++		IOLockLock(veux_surface_lock);
++		veux_pool.used &= ~(1u << (poolSlot - 1));
++		IOLockUnlock(veux_surface_lock);
++		poolSlot = 0;
++	}
 +	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
 +		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&veux_surface_wired);
 +	}
@@ -2235,7 +2808,33 @@ new file mode 100644
 +	}
 +	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
 +	ret = veux_surface_layout(s, props);
-+	if (ret == kIOReturnSuccess) {
++	if (ret == kIOReturnSuccess && s->width * s->height >= 1000000u) {
++		OSIncrementAtomic((volatile SInt32 *)&veux_surface_big_made);
++		s->bornAt = mach_absolute_time();
++		if (veux_surface_big_logged < 6) {
++			/* (step 40) the creator and the names of the properties asked (names only) */
++			veux_surface_big_logged++;
++			char name[32], keys[400];
++			size_t o = 0;
++			keys[0] = 0;
++			proc_selfname(name, sizeof(name));
++			OSCollectionIterator *it = OSCollectionIterator::withCollection(props);
++			if (it != NULL) {
++				const OSSymbol *k;
++				while ((k = OSDynamicCast(OSSymbol, it->getNextObject())) != NULL && o + 40 < sizeof(keys)) {
++					o += (size_t)snprintf(keys + o, sizeof(keys) - o, " %s", k->getCStringNoCopy());
++				}
++				it->release();
++			}
++			IOLog("VEUX SURF: display-sized surface %u by %s (parent %u, cache mode %u):%s\n",
++			    veux_surface_big_made, name, s->parentID, s->cacheMode, keys);
++		}
++	}
++	if (ret == kIOReturnSuccess && veux_pool_take(s)) {
++		if (!veux_surface_publish(s)) {
++			ret = kIOReturnNoResources;
++		}
++	} else if (ret == kIOReturnSuccess) {
 +		IOBufferMemoryDescriptor *mem = NULL;
 +		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&veux_surface_wired) +
 +		    s->allocSize <= VEUX_SURFACE_WIRED_MAX) {
@@ -2437,7 +3036,7 @@ diff --git a/iokit/Kernel/arm/VeuxSurface.h b/iokit/Kernel/arm/VeuxSurface.h
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/VeuxSurface.h
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,79 @@
 +/*
 + * Built-in IOSurface for VEUX (see VeuxSurface.cpp).
 + *
@@ -2479,6 +3078,8 @@ new file mode 100644
 +	IOOptionBits              mapCache;     /* cache mode for user mappings */
 +	IOBufferMemoryDescriptor *state;        /* shared state page, read-only for users */
 +	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
++	uint8_t                   poolSlot;     /* (step 31) 1 + its scanout pool buffer, 0: none */
++	uint64_t                  bornAt;       /* (step 40) mach time of creation, display-sized surfaces */
 +
 +	bool init() APPLE_KEXT_OVERRIDE { return OSObject::init(); }
 +	void free() APPLE_KEXT_OVERRIDE;
@@ -2486,6 +3087,14 @@ new file mode 100644
 +	/* Kernel address of the pixels (mapped on first use), or 0. */
 +	uintptr_t kernelAddress();
 +};
++
++/*
++ * (step 31) Scanout pool: n buffers of slot bytes from phys up, physically contiguous, for the display-sized
++ * BGRA surfaces the window server creates (w x h), so the display can show them directly. The physical address of
++ * a pool surface's pixels, or 0.
++ */
++void veux_surface_pool_setup(uint64_t phys, uint64_t slot, uint32_t n, uint32_t w, uint32_t h);
++uint64_t veux_surface_pool_pa(VeuxSurface *s);
 +
 +/* Retained surface for an id, or NULL. */
 +VeuxSurface *veux_surface_copy(uint32_t id);

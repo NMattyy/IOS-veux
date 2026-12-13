@@ -1,22 +1,8 @@
-diff --git a/bsd/conf/files b/bsd/conf/files
---- a/bsd/conf/files
-+++ b/bsd/conf/files
-@@ -120,6 +120,10 @@ bsd/dev/veux_rpm.c			standard
- bsd/dev/veux_scm.c			standard
- bsd/dev/veux_smem.c			standard
- bsd/dev/veux_wlan.c			standard
-+bsd/dev/redwood_sta.c		standard
-+bsd/dev/redwood_net.c		standard
-+bsd/dev/redwood_apple80211.c	standard
-+bsd/dev/topaz_sta.c		standard
- bsd/dev/veux_fat.c			standard
- bsd/dev/veux_haptic.c			standard
- bsd/dev/veux_speaker.c			standard
 diff --git a/bsd/dev/redwood_apple80211.c b/bsd/dev/redwood_apple80211.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/redwood_apple80211.c
-@@ -0,0 +1,754 @@
+@@ -0,0 +1,778 @@
 +/*
 + * Darwin-on-redwood: Apple80211, answered in the kernel.
 + *
@@ -51,6 +37,7 @@ new file mode 100644
 + * 1 success, 21 "invalid PMK" (a wrong passphrase), 9 a timeout, 2 anything else.
 + */
 +#if defined(ARM64_BOARD_CONFIG_VEUX)  /* (step 41) */
++#include <pexpert/pexpert.h>
 +#include <kern/kalloc.h>
 +#include <kern/locks.h>
 +#include <libkern/libkern.h>
@@ -354,6 +341,17 @@ new file mode 100644
 +			uint32_t version;
 +			int32_t min, max, threshold;
 +		} answer = { .version = 1, .min = -100, .max = 0, .threshold = -80 };
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++		/*
++		 * (veux, step 49) veuxwlanfloor=-N: another floor. k119: the radio heard 7 networks and wifid read all 7
++		 * after each scan, but Settings listed none besides the joined one (-66 dBm); the others were at -78 to
++		 * -96 dBm, so this floor may be what hides them.
++		 */
++		int floor = 0;
++		if (PE_parse_boot_argn("veuxwlanfloor", &floor, sizeof(floor)) && floor < 0 && floor >= -100) {
++			answer.threshold = floor;
++		}
++#endif
 +
 +		return give(request, &answer, sizeof(answer));
 +	}
@@ -415,752 +413,18 @@ new file mode 100644
 +		lck_mtx_unlock(&apple80211_lock);
 +		there = redwood_sta_heard(index, bss);
 +		error = there ? give_network(request, bss) : EIO;
-+		kfree_data(bss, sizeof(*bss));
-+		return error;
-+	}
-+	default:
-+		break;
-+	}
-+
-+	/* the rest is about the network joined, and there is none unless the station says so */
-+	if ((state = kalloc_data(sizeof(*state), Z_WAITOK)) == NULL) {
-+		return ENOMEM;
-+	}
-+	redwood_sta_state(state);
-+	switch (request->req_type) {
-+	case 13:                                /* the state: APPLE80211_S_INIT 0, _SCAN 1, _AUTH 2, _ASSOC 3, _RUN 4 */
-+		request->req_val = state->phase == REDWOOD_STA_JOINED ? 4 : state->phase == REDWOOD_STA_JOINING ? 2 :
-+		    state->phase == REDWOOD_STA_SCANNING ? 1 : 0;
-+		break;
-+	case 1:                                 /* its name; the length goes back in the request */
-+		if (state->phase != REDWOOD_STA_JOINED) {
-+			error = ENXIO;
-+		} else if ((error = give(request, state->bss.ssid, state->bss.ssid_length)) == 0) {
-+			request->req_len = state->bss.ssid_length;
-+		}
-+		break;
-+	case 9:                                 /* its access point's address */
-+		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give(request, state->bss.bssid, 6);
-+		break;
-+	case 4: {                               /* its channel */
-+		struct {
-+			uint32_t version;
-+			struct apple80211_channel channel;
-+		} answer = { .version = 1 };
-+
-+		if (state->phase != REDWOOD_STA_JOINED) {
-+			error = ENXIO;
-+		} else {
-+			channel_fill(&answer.channel, state->bss.frequency, 0);
-+			error = give(request, &answer, sizeof(answer));
-+		}
-+		break;
-+	}
-+	case 16: {                              /* how strongly it is heard: dBm, per radio and all together, twice over */
-+		struct {
-+			uint32_t version, radios, unit;
-+			int32_t each[4], all, each_ext[4], all_ext;
-+		} answer = { .version = 1, .radios = 1, .each = { state->bss.rssi }, .all = state->bss.rssi,
-+			     .each_ext = { state->bss.rssi }, .all_ext = state->bss.rssi };
-+
-+		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
-+		break;
-+	}
-+	case 103:                               /* all of it, as a scan's result */
-+		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give_network(request, &state->bss);
-+		break;
-+	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase */
-+		struct {
-+			uint32_t version, lower, upper, extended;
-+		} answer = { .version = 1, .lower = 1, .upper = 8 };
-+
-+		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
-+		break;
-+	}
-+	default:
-+		error = EOPNOTSUPP;
-+		break;
-+	}
-+	kfree_data(state, sizeof(*state));
-+	return error;
-+}
-+
-+/* ---- set ---------------------------------------------------------------------------------------------- */
-+
-+static int
-+set_scan(const struct apple80211req *request, char *said, size_t said_size)
-+{
-+	struct apple80211_scan_request *asked;
-+	struct redwood_sta_scan *what;
-+	unsigned unknown = 0;
-+	int error;
-+
-+	if (request->req_len != sizeof(*asked)) {
-+		return EINVAL;
-+	}
-+	if (!redwood_sta_present()) {
-+		return EBUSY;                   /* (the radio is still being brought up: the framework tries again) */
-+	}
-+	asked = kalloc_data(sizeof(*asked), Z_WAITOK);
-+	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
-+	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, sizeof(*asked))) != 0) {
-+		error = asked == NULL || what == NULL ? ENOMEM : error;
-+		goto out;
-+	}
-+	if (asked->ssid_length <= sizeof(what->ssid)) {
-+		what->ssid_length = (uint8_t)asked->ssid_length;
-+		memcpy(what->ssid, asked->ssid, asked->ssid_length);
-+	}
-+	what->passive = asked->scan_type == 2;
-+	what->dwell_ms = asked->dwell_ms;
-+	/* (more channels than there is room to name: every channel) */
-+	for (unsigned i = 0; i < asked->channel_count && i < 400 && asked->channel_count <= 64; i++) {
-+		unsigned frequency = channel_frequency(&asked->channels[i]);
-+
-+		if (frequency != 0) {
-+			what->frequencies[what->frequency_count++] = (uint16_t)frequency;
-+		} else {
-+			unknown++;
-+		}
-+	}
-+	snprintf(said, said_size, " (a scan: type %u, %u channels of which %u are not the radio's, %u ms on each, a name of %u bytes, "
-+	    "%u more names, flags %#llx)", asked->scan_type, asked->channel_count, unknown, asked->dwell_ms, asked->ssid_length,
-+	    asked->name_count, asked->flags);
-+	if (asked->channel_count != 0 && asked->channel_count <= 64 && what->frequency_count == 0) {
-+		error = EINVAL;                 /* (nothing of what is asked for is a channel of this radio's) */
-+	} else {
-+		lck_mtx_lock(&apple80211_lock);
-+		result_next = 0;
-+		lck_mtx_unlock(&apple80211_lock);
-+		error = redwood_sta_ask_scan(what);
-+	}
-+out:
-+	if (asked != NULL) {
-+		kfree_data(asked, sizeof(*asked));
-+	}
-+	if (what != NULL) {
-+		kfree_data(what, sizeof(*what));
-+	}
-+	return error;
-+}
-+
-+static int
-+set_join(const struct apple80211req *request, char *said, size_t said_size)
-+{
-+	struct apple80211_assoc *asked;
-+	struct redwood_sta_join *what;
-+	int error;
-+
-+	if (request->req_len < offsetof(struct apple80211_assoc, rest)) {
-+		return EINVAL;
-+	}
-+	asked = kalloc_data(sizeof(*asked), Z_WAITOK | Z_ZERO);
-+	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
-+	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
-+		error = asked == NULL || what == NULL ? ENOMEM : error;
-+		goto out;
-+	}
-+	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
-+	snprintf(said, said_size, " (a join: a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u bytes of kind %u)",
-+	    asked->ssid_length, asked->bssid[0] | asked->bssid[1] | asked->bssid[2] | asked->bssid[3] | asked->bssid[4] |
-+	    asked->bssid[5] ? "a given" : "any", asked->auth_lower, asked->auth_upper, asked->key_length, asked->key_cipher);
-+	if (asked->ssid_length == 0 || asked->ssid_length > sizeof(what->ssid)) {
-+		error = EINVAL;
-+		goto out;
-+	}
-+	what->ssid_length = (uint8_t)asked->ssid_length;
-+	memcpy(what->ssid, asked->ssid, asked->ssid_length);
-+	memcpy(what->bssid, asked->bssid, sizeof(what->bssid));
-+	if (asked->key_length == 0) {
-+		what->security = REDWOOD_STA_OPEN;
-+	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63) {
-+		what->security = REDWOOD_STA_WPA2_PSK;
-+		what->passphrase_length = (uint8_t)asked->key_length;
-+		memcpy(what->passphrase, asked->key, asked->key_length);
-+	} else if (asked->key_cipher == CIPHER_PMK && asked->key_length == sizeof(what->pmk)) {
-+		what->security = REDWOOD_STA_WPA2_PSK;
-+		memcpy(what->pmk, asked->key, sizeof(what->pmk));
-+	} else {
-+		error = EINVAL;
-+		goto out;
-+	}
-+	lck_mtx_lock(&apple80211_lock);
-+	join_result = 0;
-+	lck_mtx_unlock(&apple80211_lock);
-+	error = redwood_sta_ask_join(what);
-+out:
-+	if (asked != NULL) {
-+		memset_s(asked, sizeof(*asked), 0, sizeof(*asked));
-+		kfree_data(asked, sizeof(*asked));
-+	}
-+	if (what != NULL) {
-+		memset_s(what, sizeof(*what), 0, sizeof(*what));
-+		kfree_data(what, sizeof(*what));
-+	}
-+	return error;
-+}
-+
-+static int
-+set(const struct apple80211req *request, char *said, size_t said_size)
-+{
-+	switch (request->req_type) {
-+	case 20:
-+		return set_join(request, said, said_size);
-+	case 22:                                /* leave the network */
-+		return redwood_sta_ask_leave();
-+	case 19: {                              /* the radio's power */
-+		struct {
-+			uint32_t version, radios, state[4];
-+		} asked;
-+		int error;
-+
-+		if (request->req_len < sizeof(asked) || (error = copyin(request->req_data, &asked, sizeof(asked))) != 0) {
-+			return request->req_len < sizeof(asked) ? EINVAL : error;
-+		}
-+		snprintf(said, said_size, " (power: %s)", asked.state[0] ? "on" : "off");
-+		return redwood_sta_ask_power(asked.state[0] != 0);
-+	}
-+	case 10:
-+		return set_scan(request, said, said_size);
-+	default:
-+		return EOPNOTSUPP;
-+	}
-+}
-+
-+/* ---- events -------------------------------------------------------------------------------------------- */
-+
-+static void
-+post(uint32_t code, const void *data, uint32_t length)
-+{
-+	struct kev_msg message = { .vendor_code = KEV_VENDOR_APPLE, .kev_class = KEV_IEEE80211_CLASS, .kev_subclass = 1,
-+		                   .event_code = code };
-+	char name[16];
-+
-+	memcpy(name, interface_name, sizeof(name));
-+	message.dv[0].data_length = sizeof(name);
-+	message.dv[0].data_ptr = name;
-+	if (length != 0) {
-+		message.dv[1].data_length = length;
-+		message.dv[1].data_ptr = __DECONST(void *, data);
-+	}
-+	kev_post_msg(&message);
-+}
-+
-+/* What the station side says has happened (bsd/dev/redwood_sta.c calls this, on its thread or the station's). */
-+void
-+redwood_apple80211_event(enum redwood_sta_event event, int status)
-+{
-+	static unsigned said;
-+
-+	if (said < 200) {
-+		said++;
-+		printf("apple80211: the station says: %s, %d\n", event == REDWOOD_STA_POWER ? "power" : event == REDWOOD_STA_SCAN_DONE ?
-+		    "a scan is over" : event == REDWOOD_STA_JOIN_DONE ? "a join is over" : "the link", status);
-+	}
-+	switch (event) {
-+	case REDWOOD_STA_POWER:
-+		post(EVENT_POWER_CHANGED, NULL, 0);
-+		break;
-+	case REDWOOD_STA_SCAN_DONE:
-+		lck_mtx_lock(&apple80211_lock);
-+		result_next = 0;
-+		lck_mtx_unlock(&apple80211_lock);
-+		post(EVENT_SCAN_DONE, NULL, 0);
-+		break;
-+	case REDWOOD_STA_JOIN_DONE:
-+		lck_mtx_lock(&apple80211_lock);
-+		join_result = status == 0 ? 1 : status == EAUTH ? 21 : status == ETIMEDOUT ? 9 : 2;
-+		lck_mtx_unlock(&apple80211_lock);
-+		post(EVENT_ASSOC_DONE, NULL, 0);
-+		break;
-+	case REDWOOD_STA_LINK: {
-+		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,
-+			                                .reason = status != 1 && status != 0 ? 4 : 0 };      /* (4: gone, not asked) */
-+		struct redwood_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
-+
-+		if (state != NULL) {
-+			redwood_sta_state(state);
-+			link.rssi = status == 1 ? state->bss.rssi : 0;
-+			kfree_data(state, sizeof(*state));
-+		}
-+		post(EVENT_SSID_CHANGED, NULL, 0);
-+		post(EVENT_BSSID_CHANGED, NULL, 0);
-+		post(EVENT_LINK_CHANGED, &link, sizeof(link));
-+		break;
-+	}
-+	}
-+}
-+
-+/* ---- the requests as they arrive --------------------------------------------------------------------- */
-+
-+/*
-+ * How often each kind of request came and how it fared: said when the run ends, because the
-+ * lines said along the way can be lost with the middle of a long log.
-+ */
-+static struct {
-+	int32_t type;
-+	bool set;
-+	unsigned times, answered;
-+	int last_error;
-+} kinds[96];
-+static unsigned kind_count;
-+
-+static void
-+note(const struct apple80211req *request, bool is_set, int error)
-+{
-+	unsigned i;
-+
-+	lck_mtx_lock(&apple80211_lock);
-+	for (i = 0; i < kind_count && !(kinds[i].type == request->req_type && kinds[i].set == is_set); i++) {
-+	}
-+	if (i < sizeof(kinds) / sizeof(kinds[0])) {
-+		if (i == kind_count) {
-+			kinds[kind_count++] = (typeof(kinds[0])) { .type = request->req_type, .set = is_set };
-+		}
-+		kinds[i].times++;
-+		kinds[i].answered += error == 0;
-+		kinds[i].last_error = error != 0 ? error : kinds[i].last_error;
-+	}
-+	lck_mtx_unlock(&apple80211_lock);
-+}
-+
-+void
-+redwood_apple80211_summary(void)
-+{
-+	static bool said;
-+
-+	if (said) {
-+		return;
-+	}
-+	said = true;
-+	for (unsigned i = 0; i < kind_count; i++) {
-+		printf("apple80211: in this run: %s %d (%s) %u times, answered %u times%s", kinds[i].set ? "set" : "get", kinds[i].type,
-+		    type_name(kinds[i].type), kinds[i].times, kinds[i].answered, kinds[i].last_error == 0 ? "\n" : "");
-+		if (kinds[i].last_error != 0) {
-+			printf("; the last refusal: %d%s\n", kinds[i].last_error, kinds[i].last_error == EOPNOTSUPP ? " (not built)" : "");
-+		}
-+	}
-+}
-+
-+/* An Apple80211 request for the radio's interface, from the process that is running now. */
-+errno_t
-+redwood_apple80211_ioctl(u_long command, void *data)
-+{
-+	static unsigned said;
-+	struct apple80211req *request = data;
-+	char who[32] = "?", what[200] = "";
-+	bool is_set = command == SIOCSA80211;
-+	int error;
-+
-+	if (command != SIOCSA80211 && command != SIOCGA80211) {
-+		return EOPNOTSUPP;
-+	}
-+	proc_selfname(who, sizeof(who));
-+	error = is_set ? set(request, what, sizeof(what)) : get(request);
-+	note(request, is_set, error);
-+	/* (a request that is repeated for ever is said a few hundred times) */
-+	if (said < 800) {
-+		said++;
-+		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
-+		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==
-+		    EOPNOTSUPP ? "REFUSED\n" : "");
-+		if (error != 0 && error != EOPNOTSUPP) {
-+			printf("error %d\n", error);
-+		}
-+	}
-+	return error;
-+}
-+#endif /* ARM64_BOARD_CONFIG_VEUX */
-diff --git a/bsd/dev/redwood_apple80211.c.orig b/bsd/dev/redwood_apple80211.c.orig
-new file mode 100644
---- /dev/null
-+++ b/bsd/dev/redwood_apple80211.c.orig
-@@ -0,0 +1,741 @@
-+/*
-+ * Darwin-on-redwood: Apple80211, answered in the kernel.
-+ *
-+ * iOS's Wi-Fi side -- wifid, and through it Settings and the status bar -- talks to a Wi-Fi
-+ * driver in requests that were once ioctls and are, where the driver offers no user client,
-+ * ioctls still: SIOCGA80211 and SIOCSA80211 on any socket, with a struct apple80211req that
-+ * names the interface, a request type, a value, and a buffer in the caller's memory
-+ * (IO80211.framework: Apple80211Get/Set and their kin all end there). XNU hands an interface
-+ * ioctl it does not know to the interface, so they arrive in bsd/dev/redwood_net.c, which
-+ * passes them here when its link is a radio.
-+ *
-+ * What is asked is answered from the station boundary (sys/redwood_sta.h): the radio's power,
-+ * its channels, a scan and what it heard, the network joined. What happens there by itself is
-+ * told to iOS the way a driver tells it: kernel events of class 6 (IEEE 802.11), subclass 1,
-+ * whose code is Apple80211's own event number and whose data begins with the interface's name
-+ * in 16 bytes (IO80211.framework reads them from a PF_SYSTEM socket and compares the name).
-+ *
-+ * Every request is still written to the log -- who asks, get or set, the type, the value, the
-+ * length -- because which of them wifid needs is found that way. Never what a request carries:
-+ * a network's name or its key may be in there.
-+ *
-+ * The request types and the layouts are Apple's. The old ones are as the headers of its open
-+ * IO80211 sources once described them (apple80211_ioctl.h, apple80211_var.h); where iOS 16.5
-+ * differs the layout was read out of IO80211.framework of 16.5, which fills and reads the same
-+ * structures on the other side (Apple80211GetWithIOCTL, _getScanData, _addScanResultToList,
-+ * _performAssociation, _dispatchAsyncAssocEvent, _dispatchLinkChangedEvent).
-+ *
-+ * A join: ASSOCIATE (20) carries the network's name, perhaps its access point, and the
-+ * passphrase as typed (the framework does not make the key of it), and is answered at once;
-+ * when the station has joined or failed, event 9 says so, and ASSOCIATE_RESULT (21) gives the
-+ * outcome as one of Apple80211's result numbers, which the framework turns into its errors:
-+ * 1 success, 21 "invalid PMK" (a wrong passphrase), 9 a timeout, 2 anything else.
-+ */
-+#if defined(ARM64_BOARD_CONFIG_VEUX)  /* (step 41) */
-+#include <kern/kalloc.h>
-+#include <kern/locks.h>
-+#include <libkern/libkern.h>
-+#include <sys/errno.h>
-+#include <sys/kern_event.h>
-+#include <sys/kernel.h>
-+#include <sys/proc.h>
-+#include <sys/redwood_input.h>
-+#include <sys/redwood_net.h>
-+#include <sys/redwood_sta.h>
-+#include <sys/sockio.h>
-+#include <sys/systm.h>
-+
-+#define SIOCSA80211             0x802869c8u     /* _IOW('i', 200, struct apple80211req) */
-+#define SIOCGA80211             0xc02869c9u     /* _IOWR('i', 201, struct apple80211req) */
-+
-+struct apple80211req {
-+	char req_if_name[16];
-+	int32_t req_type;
-+	int32_t req_val;
-+	uint32_t req_len;
-+	user_addr_t req_data __attribute__((aligned(8)));
-+};
-+
-+/* (as far as they have come by: the names help reading the log) */
-+static const char *
-+type_name(int32_t type)
-+{
-+	static const struct {
-+		int32_t type;
-+		const char *name;
-+	} names[] = {
-+		{ 1, "SSID" }, { 2, "AUTH_TYPE" }, { 3, "CIPHER_KEY" }, { 4, "CHANNEL" }, { 5, "POWERSAVE" }, { 6, "PROTMODE" },
-+		{ 7, "TXPOWER" }, { 8, "RATE" }, { 9, "BSSID" }, { 10, "SCAN_REQ" }, { 11, "SCAN_RESULT" }, { 12, "CARD_CAPABILITIES" },
-+		{ 13, "STATE" }, { 14, "PHY_MODE" }, { 15, "OP_MODE" }, { 16, "RSSI" }, { 17, "NOISE" }, { 18, "INT_MIT" }, { 19, "POWER" },
-+		{ 20, "ASSOCIATE" }, { 21, "ASSOCIATE_RESULT" }, { 22, "DISASSOCIATE" }, { 23, "STATUS_DEV_NAME" }, { 24, "IBSS_MODE" },
-+		{ 25, "HOST_AP_MODE" }, { 26, "AP_MODE" }, { 27, "SUPPORTED_CHANNELS" }, { 28, "LOCALE" }, { 29, "DEAUTH" },
-+		{ 30, "COUNTERMEASURES" }, { 32, "RATE_SET" }, { 42, "STATION_LIST" }, { 43, "DRIVER_VERSION" },
-+		{ 44, "HARDWARE_VERSION" }, { 46, "RSN_IE" }, { 47, "BACKGROUND_SCAN" }, { 48, "AP_IE_LIST" }, { 49, "STATS" },
-+		{ 50, "ASSOCIATION_STATUS" }, { 51, "COUNTRY_CODE" }, { 54, "RADIO_INFO" }, { 57, "MCS" }, { 66, "MCS_INDEX_SET" },
-+		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
-+		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 103, "CURRENT_NETWORK" },
-+		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
-+	};
-+
-+	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-+		if (names[i].type == type) {
-+			return names[i].name;
-+		}
-+	}
-+	return "?";
-+}
-+
-+/* ---- the layouts ------------------------------------------------------------------------------------------ */
-+
-+#define CHANNEL_20MHZ           0x2u
-+#define CHANNEL_2GHZ            0x8u
-+#define CHANNEL_5GHZ            0x10u
-+#define CHANNEL_ACTIVE          0x80u           /* the radio may send there */
-+#define CHANNEL_DFS             0x100u
-+
-+struct apple80211_channel {
-+	uint32_t version, channel, flags;
-+};
-+
-+/* SUPPORTED_CHANNELS (27) and HW_SUPPORTED_CHANNELS (254): 4824 bytes */
-+struct apple80211_channels {
-+	uint32_t version, count;
-+	struct apple80211_channel channels[401];
-+	uint32_t unused;
-+};
-+
-+/* CHANNELS_INFO (207): 10016 bytes; of each channel a byte in each of several rows, and a word of flags */
-+struct apple80211_channels_info {
-+	uint8_t unknown_0[12];
-+	uint16_t count;
-+	uint8_t unknown_1[800];
-+	uint8_t number[400], indoor[400], dfs[400], passive[400], wide_40[400], wide_80[400];
-+	uint8_t unknown_2[1602];
-+	uint32_t flags[400];
-+	uint8_t unknown_3[3600];
-+} __attribute__((packed));
-+
-+/* SCAN_REQ (10): 5456 bytes */
-+struct apple80211_scan_request {
-+	uint32_t version, bss_type;
-+	uint8_t bssid[6], unused_0[2];
-+	uint32_t ssid_length;
-+	uint8_t ssid[32];
-+	uint32_t scan_type;                     /* 1: asking, 2: listening only */
-+	uint32_t phy_mode;
-+	uint16_t dwell_ms, unused_1;
-+	uint32_t rest_ms;
-+	uint32_t channel_count;
-+	struct apple80211_channel channels[400];
-+	uint64_t flags;
-+	uint32_t unused_2;
-+	uint32_t name_count;                    /* networks asked for by name, each in 56 bytes */
-+	uint8_t names[10][56];
-+	uint32_t short_ssid, unused_3;
-+};
-+
-+/* SCAN_RESULT (11) and CURRENT_NETWORK (103): 1164 bytes */
-+struct apple80211_scan_result {
-+	uint32_t version;
-+	struct apple80211_channel channel;
-+	uint16_t noise_known;
-+	int16_t noise, snr, rssi;
-+	uint16_t beacon_interval, capability;
-+	uint8_t bssid[6];
-+	uint8_t rate_count, unused_0;
-+	uint32_t rates[15];                     /* Mbit/s */
-+	uint8_t ssid_length, ssid[32], unused_1[3];
-+	uint32_t age_ms;
-+	uint8_t flags, unused_2;
-+	uint16_t elements_length;               /* comes in as the room there is */
-+	uint8_t elements[1024];
-+};
-+
-+/* ASSOCIATE (20): 592 bytes; of what follows the key (the RSN element wifid built, flags) nothing is used */
-+struct apple80211_assoc {
-+	uint32_t version;
-+	uint16_t mode, auth_lower, auth_upper, unused_0;
-+	uint32_t ssid_length;
-+	uint8_t ssid[32];
-+	uint8_t bssid[6], unused_1[2];
-+	uint32_t key_version, key_length, key_cipher;   /* cipher 10: a passphrase as typed; 6: the key (from 64 hex digits) */
-+	uint16_t key_flags, key_index;
-+	uint8_t key[64];
-+	uint8_t rest[0x250 - 0x88];
-+};
-+
-+#define CIPHER_PMK              6
-+#define CIPHER_PASSPHRASE       10
-+
-+/* the link event's data (at least 32 bytes, or the framework drops the event) */
-+struct apple80211_link_changed {
-+	uint8_t down, unused_0[3];
-+	int32_t rssi;
-+	uint16_t snr, noise;
-+	uint8_t unused_1[4];
-+	uint8_t involuntary, unused_2[3];
-+	uint32_t reason, subreason;
-+	uint8_t unused_3[4];
-+};
-+
-+_Static_assert(sizeof(struct apple80211_assoc) == 592 && offsetof(struct apple80211_assoc, key) == 0x48,
-+    "the association request as iOS 16.5 has it");
-+_Static_assert(sizeof(struct apple80211_link_changed) == 32 && offsetof(struct apple80211_link_changed, reason) == 0x14,
-+    "the link event as iOS 16.5 reads it");
-+_Static_assert(sizeof(struct apple80211_channels) == 4824, "the channel list as iOS 16.5 has it");
-+_Static_assert(sizeof(struct apple80211_channels_info) == 10016 && offsetof(struct apple80211_channels_info, number) == 0x32e &&
-+    offsetof(struct apple80211_channels_info, flags) == 0x12d0, "the channels' description as iOS 16.5 has it");
-+_Static_assert(sizeof(struct apple80211_scan_request) == 5456 && offsetof(struct apple80211_scan_request, channels) == 0x48 &&
-+    offsetof(struct apple80211_scan_request, flags) == 0x1308 && offsetof(struct apple80211_scan_request, names) == 0x1318,
-+    "the scan request as iOS 16.5 has it");
-+_Static_assert(sizeof(struct apple80211_scan_result) == 1164 && offsetof(struct apple80211_scan_result, ssid_length) == 0x60 &&
-+    offsetof(struct apple80211_scan_result, age_ms) == 0x84 && offsetof(struct apple80211_scan_result, elements) == 0x8c,
-+    "a scan's result as iOS 16.5 has it");
-+
-+/* Apple80211's events (APPLE80211_M_...) */
-+enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_ASSOC_DONE = 9,
-+       EVENT_SCAN_DONE = 10 };
-+
-+static const char interface_name[16] = "en0";   /* (bsd/dev/redwood_net.c makes one interface, and that is its name) */
-+
-+static LCK_GRP_DECLARE(apple80211_lock_group, "redwood-apple80211");
-+static LCK_MTX_DECLARE(apple80211_lock, &apple80211_lock_group);
-+static unsigned result_next;                    /* which of what the last scan heard a SCAN_RESULT request gets next */
-+static uint32_t join_result;                    /* of the last join asked for: 0 while it runs, then Apple80211's number */
-+
-+/* ---- channels ---------------------------------------------------------------------------------------- */
-+
-+static unsigned
-+channel_number(unsigned frequency)
-+{
-+	return frequency == 2484 ? 14 : frequency < 4000 ? (frequency - 2407) / 5 : (frequency - 5000) / 5;
-+}
-+
-+static unsigned
-+channel_frequency(const struct apple80211_channel *channel)
-+{
-+	bool low = channel->flags & CHANNEL_2GHZ ? true : channel->flags & CHANNEL_5GHZ ? false : channel->channel <= 14;
-+
-+	if (channel->channel == 0 || channel->channel > 196 || (channel->flags & 0x2000)) {     /* (0x2000: 6 GHz) */
-+		return 0;
-+	}
-+	return low ? (channel->channel == 14 ? 2484 : 2407 + 5 * channel->channel) : 5000 + 5 * channel->channel;
-+}
-+
-+static void
-+channel_fill(struct apple80211_channel *channel, unsigned frequency, unsigned flags)
-+{
-+	channel->version = 1;
-+	channel->channel = channel_number(frequency);
-+	channel->flags = CHANNEL_20MHZ | (frequency < 4000 ? CHANNEL_2GHZ : CHANNEL_5GHZ) | (flags & REDWOOD_STA_CHANNEL_PASSIVE ?
-+	    0 : CHANNEL_ACTIVE) | (flags & REDWOOD_STA_CHANNEL_RADAR ? CHANNEL_DFS : 0);
-+}
-+
-+/* ---- what the caller is given back ------------------------------------------------------------------- */
-+
-+/* At most as many bytes as it has room for. */
-+static int
-+give(const struct apple80211req *request, const void *data, size_t length)
-+{
-+	return request->req_data == USER_ADDR_NULL ? 0 : copyout(data, request->req_data, length < request->req_len ? length :
-+	       request->req_len);
-+}
-+
-+/* An access point in the form a scan's result has; the caller has said how much room for elements there is. */
-+static int
-+give_network(const struct apple80211req *request, const struct redwood_sta_bss *bss)
-+{
-+	struct apple80211_scan_result *result = kalloc_data(sizeof(*result), Z_WAITOK | Z_ZERO);
-+	unsigned room = sizeof(result->elements);
-+	int error;
-+
-+	if (result == NULL) {
-+		return ENOMEM;
-+	}
-+	if (request->req_len >= sizeof(*result) && copyin(request->req_data, result, offsetof(struct apple80211_scan_result,
-+	    elements)) == 0 && result->elements_length < room) {
-+		room = result->elements_length;
-+	}
-+	bzero(result, sizeof(*result));
-+	result->version = 1;
-+	channel_fill(&result->channel, bss->frequency, 0);
-+	result->rssi = bss->rssi;
-+	result->beacon_interval = bss->beacon_interval;
-+	result->capability = bss->capability;
-+	memcpy(result->bssid, bss->bssid, sizeof(result->bssid));
-+	result->ssid_length = bss->ssid_length;
-+	memcpy(result->ssid, bss->ssid, bss->ssid_length);
-+	result->age_ms = bss->age_ms;
-+	result->elements_length = (uint16_t)(bss->elements_length <= room ? bss->elements_length : 0);
-+	memcpy(result->elements, bss->elements, result->elements_length);
-+	/* the rates it says it has (elements 1 and 50: units of 500 kbit/s, the top bit marks the ones everybody must have) */
-+	for (unsigned at = 0; at + 2 <= bss->elements_length && at + 2 + bss->elements[at + 1] <= bss->elements_length;
-+	    at += 2 + bss->elements[at + 1]) {
-+		for (unsigned i = 0; (bss->elements[at] == 1 || bss->elements[at] == 50) && i < bss->elements[at + 1]; i++) {
-+			unsigned rate = (bss->elements[at + 2 + i] & 0x7f) / 2;
-+
-+			if (rate != 0 && rate <= 54 && result->rate_count < 15) {
-+				result->rates[result->rate_count++] = rate;
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++		{
++			/* (step 49) what wifid is given, the first 40 times: no names, no addresses */
++			static unsigned told;
++			if (there && told < 40) {
++				told++;
++				printf("apple80211: result %u: %u MHz, %d dBm, heard %u ms ago, a %u-byte name, %u bytes of elements, "
++				    "capability %#x -> %d\n", index, bss->frequency, bss->rssi, bss->age_ms, bss->ssid_length,
++				    bss->elements_length, bss->capability, error);
 +			}
 +		}
-+	}
-+	error = give(request, result, sizeof(*result));
-+	kfree_data(result, sizeof(*result));
-+	return error;
-+}
-+
-+/* ---- get ---------------------------------------------------------------------------------------------- */
-+
-+static int
-+get(struct apple80211req *request)
-+{
-+	struct redwood_sta_state *state;
-+	int error = 0;
-+
-+	switch (request->req_type) {
-+	case 43:
-+	case 44: {                              /* the driver's and the hardware's name: the text alone, in 256 bytes */
-+		static const char name[256] = "redwood: ath11k for the WCN6750";
-+
-+		return give(request, name, sizeof(name));
-+	}
-+	case 12: {
-+		/*
-+		 * What the card can do, a bit each (apple80211_var.h: APPLE80211_CAP_*): the 13 bytes are the
-+		 * bits alone, from the first (the framework hands in a buffer that begins after the old
-+		 * header's version word). AES, AES-CCM, power management, short slot and preamble, WPA2, WME,
-+		 * short guard interval at 20 MHz. Read wrong, the framework sees no WPA2 and builds no join
-+		 * for a WPA2 network ("Unable to join").
-+		 */
-+		uint8_t bits[13] = { 0 };
-+		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
-+
-+		for (unsigned i = 0; i < sizeof(has); i++) {
-+			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
-+		}
-+		return give(request, bits, sizeof(bits));
-+	}
-+	case 19: {                              /* the radio's power: one radio. Until the driver is up it counts as on: it */
-+		struct {                        /* is being brought up, and iOS asks this once, early */
-+			uint32_t version, radios, state[4];
-+		} answer = { .version = 1, .radios = 1, .state = { !redwood_sta_present() || redwood_sta_powered() } };
-+
-+		return give(request, &answer, sizeof(answer));
-+	}
-+	case 15:                                /* the mode: a station (APPLE80211_M_STA) */
-+		request->req_val = 1;
-+		return 0;
-+	case 27:
-+	case 254: {                             /* the channels the radio may tune to */
-+		struct apple80211_channels *answer;
-+		struct redwood_sta_channel channels[96];
-+		unsigned count = redwood_sta_channels(channels, 96);
-+
-+		if (count == 0 || (answer = kalloc_data(sizeof(*answer), Z_WAITOK | Z_ZERO)) == NULL) {
-+			return count == 0 ? ENXIO : ENOMEM;
-+		}
-+		answer->version = 1;
-+		answer->count = count;
-+		for (unsigned i = 0; i < count; i++) {
-+			channel_fill(&answer->channels[i], channels[i].frequency, channels[i].flags);
-+		}
-+		error = give(request, answer, sizeof(*answer));
-+		kfree_data(answer, sizeof(*answer));
-+		return error;
-+	}
-+	case 207: {                             /* ... and more of each */
-+		struct apple80211_channels_info *answer;
-+		struct redwood_sta_channel channels[96];
-+		unsigned count = redwood_sta_channels(channels, 96);
-+
-+		if (count == 0 || (answer = kalloc_data(sizeof(*answer), Z_WAITOK | Z_ZERO)) == NULL) {
-+			return count == 0 ? ENXIO : ENOMEM;
-+		}
-+		answer->count = (uint16_t)count;
-+		for (unsigned i = 0; i < count; i++) {
-+			struct apple80211_channel channel;
-+
-+			channel_fill(&channel, channels[i].frequency, channels[i].flags);
-+			answer->number[i] = (uint8_t)channel.channel;
-+			answer->dfs[i] = (channels[i].flags & REDWOOD_STA_CHANNEL_RADAR) != 0;
-+			answer->passive[i] = (channels[i].flags & REDWOOD_STA_CHANNEL_PASSIVE) != 0;
-+			answer->flags[i] = channel.flags;
-+		}
-+		error = give(request, answer, sizeof(*answer));
-+		kfree_data(answer, sizeof(*answer));
-+		return error;
-+	}
-+	case 21:                                /* how the last join went (0: not over yet) */
-+		lck_mtx_lock(&apple80211_lock);
-+		request->req_val = (int32_t)join_result;
-+		lck_mtx_unlock(&apple80211_lock);
-+		return 0;
-+	case 11: {                              /* what the last scan heard, one access point a request; EIO: that was all */
-+		struct redwood_sta_bss *bss = kalloc_data(sizeof(*bss), Z_WAITOK);
-+		unsigned index;
-+		bool there;
-+
-+		if (bss == NULL) {
-+			return ENOMEM;
-+		}
-+		lck_mtx_lock(&apple80211_lock);
-+		index = result_next++;
-+		lck_mtx_unlock(&apple80211_lock);
-+		there = redwood_sta_heard(index, bss);
-+		error = there ? give_network(request, bss) : EIO;
++#endif
 +		kfree_data(bss, sizeof(*bss));
 +		return error;
 +	}
@@ -2282,7 +1546,7 @@ diff --git a/bsd/dev/topaz_sta.c b/bsd/dev/topaz_sta.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/topaz_sta.c
-@@ -0,0 +1,227 @@
+@@ -0,0 +1,241 @@
 +/*
 + * topaz: the station side of sys/redwood_sta.h over the WCN3988 radio of TopazModem.cpp
 + * (iokit/Kernel/arm/TopazModem.cpp: its C API, topaz_wlan_*; on the veux the WCN3990 radio of
@@ -2418,6 +1682,20 @@ new file mode 100644
 +	bzero(state, sizeof(*state));
 +	state->phase = topaz_wlan_joined() ? REDWOOD_STA_JOINED : REDWOOD_STA_IDLE;
 +	if (state->phase == REDWOOD_STA_JOINED) {
++		/*
++		 * (veux, step 46) The signal as last heard: the radio's list is refreshed by every beacon and probe response
++		 * of the network (wifid's scans while joined, and beacons if the firmware passes them up). It was the value
++		 * at the join, so wifid's bars never moved and it could not tell the signal fading.
++		 */
++		struct topaz_wlan_bss t;       /* (on the stack: wifid and configd ask at once) */
++		for (unsigned i = 0; topaz_wlan_heard(i, &t); i++) {
++			if (memcmp(t.bssid, sta_joined_bss.bssid, 6) == 0) {
++				if (t.rssi < 0 && t.rssi > -110) {
++					sta_joined_bss.rssi = t.rssi;
++				}
++				break;
++			}
++		}
 +		state->bss = sta_joined_bss;
 +	}
 +	state->last_error = sta_last_error;
@@ -2510,46 +1788,1369 @@ new file mode 100644
 +	topaz_wlan_ready_hook = sta_ready;
 +}
 +#endif /* ARM64_BOARD_CONFIG_VEUX */
-diff --git a/bsd/dev/veux_ufs.c b/bsd/dev/veux_ufs.c
---- a/bsd/dev/veux_ufs.c
-+++ b/bsd/dev/veux_ufs.c
-@@ -744,6 +744,16 @@ veux_ufs_init(void)
- 		/* (step 34) AppleIPAppender stand-in for CommCenter (iokit/Kernel/arm/VeuxIPAppender.cpp) */
- 		extern void VeuxIPAppenderStart(void);
- 		VeuxIPAppenderStart();
-+		{
-+			/* (step 41) veuxwlan=2: the network stack, en0 and Apple80211 for wifid (bsd/dev/topaz_sta.c); en0 comes
-+			 * up once the radio is ready, minutes later */
-+			int wl = 0;
-+			(void)PE_parse_boot_argn("veuxwlan", &wl, sizeof(wl));
-+			if (wl >= 2) {
-+				extern void topaz_sta_init(void);
-+				topaz_sta_init();
+diff --git a/bsd/dev/veux_wlan.c b/bsd/dev/veux_wlan.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/veux_wlan.c
+@@ -0,0 +1,2944 @@
++/*
++ * VEUX Wi-Fi, the radio (step 36): copy engines, HTC, WMI, HTT and a passive scan, once WLFW has the WCN3990 in mission
++ * mode (veux_smem.c, steps 22-30). Ported from the Pixel 3 port (andyleenz/pixel3-ios, MIT), bsd/dev/blueline_wifi.c
++ * as of its 0172, itself from ios-topaz (MakrSas/ios-topaz, APSL 2.0) 0123 and ath10k (snoc.c, ce.c, htc.c,
++ * wmi-tlv.c). Changed for SM6375: the apps SMMU at 0x0c600000 and the WLAN stream 0x80, the WLAN block at
++ * 0x0c800000, the host pool at 0xe8000000. The station (join, WPA2) is not ported yet: the radio scans and logs what
++ * it hears (BSSIDs masked). veuxwlan=2 turns it on (veuxwlan=1 stops at mission mode).
++ */
++#if defined(ARM64_BOARD_CONFIG_VEUX)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <string.h>
++#include <kern/thread.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <vm/pmap.h>
++#include <machine/memory_types.h>
++#include <kern/sched_prim.h>
++#include <mach/mach_time.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, uint32_t flags);
++extern kern_return_t thread_terminate(thread_t);
++
++static uint64_t wlfw_t0;
++static unsigned
++ms_since(uint64_t t0)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	return (unsigned)(ns / 1000000ull);
++}
++/* locally administered ("VEUX"), as the Pixel 3 port's; the chip's own address stays unused and unlogged */
++static const uint8_t wlan_mac[6] = { 0x02, 0x56, 0x45, 0x55, 0x58, 0x01 };
++
++/*
++ * ---- Stage 4 (bluewifi=6): the radio: copy engines, HTC, WMI, a passive scan ----
++ *
++ * Ported from ios-topaz (MakrSas/ios-topaz, APSL 2.0) xnu/patches/0123-topaz-wlan-scan.patch,
++ * TopazModem.cpp's "WLAN radio", itself a port of ath10k (snoc.c, ce.c, htc.c, wmi-tlv.c) for the
++ * WCN3990; ios-flame's phone/wifi/radio.c runs the same steps on the Pixel 4. Changes for SDM845:
++ *  - apps SMMU at 0x15000000, WLAN stream 0x40 mask 0x1 (sdm845.dtsi wifi: iommus <&apps_smmu 0x40 0x1>).
++ *    What ABL left for the stream is logged first: a bypass entry is kept (mission mode already
++ *    works through it), else the stream gets an identity context bank as topaz does.
++ *  - the WLAN block at 0x18800000 (sdm845.dtsi wifi: membase 0x18800000+0x800000): copy engines
++ *    at +0x240000, the shadow write indices at +0x32000, as on topaz's 0xc800000.
++ *  - host memory: a 16 MiB pool at 0xe0000000 in the free gap below XNU (0xf4000000+) and above
++ *    the GPU pool (0xc0000000+32 MiB), write-combined (Normal NC) like topaz's.
++ * Everything is polled from the watch thread; the scan is passive (nothing is transmitted),
++ * and every BSSID is logged with its last three bytes masked.
++ */
++#define RADIO_SMMU_PA		0x0c600000ull	/* sm6375.dtsi apps_smmu */
++#define RADIO_SMMU_SIZE		0x00080000u
++#define RADIO_SID		0x080u		/* sm6375.dtsi wifi: iommus <&apps_smmu 0x80 0x1> */
++#define RADIO_SID_MASK		0x1u
++#define RADIO_CB_CBAR		0x0001f000u	/* S1_TRANS_S2_FAULT, S1 memattr WB */
++#define RADIO_CB_CBA2R		0x00000001u	/* VA64 */
++#define RADIO_CB_SCTLR		0x000000e0u	/* CFCFG|CFIE|CFRE, M=0: no translation */
++#define RADIO_POOL_PA		0xe8000000ull	/* veux: above the scanout pool (0xe0000000 + 96 MiB) */
++#define RADIO_POOL_SIZE		0x01000000ull
++#define RADIO_WLAN_PA		0x0c800000ull	/* sm6375.dtsi wifi membase */
++
++#define RLOG(fmt, ...) printf("VEUX WLAN: [+%u ms] " fmt "\n", ms_since(wlfw_t0), ##__VA_ARGS__)
++
++static inline uint32_t rr32(volatile uint8_t *b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
++static inline void rw32(volatile uint8_t *b, uint32_t o, uint32_t v) { __asm__ volatile ("dsb sy" ::: "memory"); *(volatile uint32_t *)(b + o) = v; }
++#define RMB() __asm__ volatile ("dsb sy" ::: "memory")
++#define W_NOW ms_since(wlfw_t0)
++
++static uint8_t *rpool;
++static bool radio_smmu_ok;
++static uint64_t rpool_used;
++
++static void *
++pool_alloc(uint64_t size, uint64_t *pa)
++{
++	if (rpool == NULL) {
++		rpool = (uint8_t *)ml_io_map_unmappable(RADIO_POOL_PA, RADIO_POOL_SIZE, VM_WIMG_WCOMB);
++		if (rpool == NULL) {
++			return NULL;
++		}
++	}
++	size = (size + 0xfff) & ~0xfffull;
++	if (rpool_used + size > RADIO_POOL_SIZE) {
++		return NULL;
++	}
++	uint8_t *va = rpool + rpool_used;
++	*pa = RADIO_POOL_PA + rpool_used;
++	rpool_used += size;
++	bzero(va, (size_t)size);
++	return va;
++}
++
++static bool
++smmu_sid_match(uint32_t smr, uint32_t sid, uint32_t mask)
++{
++	uint32_t id = smr & 0xFFFF, m = (smr >> 16) & 0x7FFF;
++	return ((id ^ sid) & ~(m | mask) & 0x7FFF) == 0;
++}
++
++/*
++ * true: stream sid/mask reaches memory untranslated (a bypass entry kept, or an identity context bank).
++ * Exported for the ADSP's audio stream (0187); serialized, since each caller picks a free SMR and bank.
++ */
++static LCK_GRP_DECLARE(smmu_grp, "veux_smmu");
++static LCK_MTX_DECLARE(smmu_lock, &smmu_grp);
++static bool smmu_identity(uint32_t sid, uint32_t mask, const char *who);
++
++bool veux_smmu_identity(uint32_t sid, uint32_t mask, const char *who);
++bool
++veux_smmu_identity(uint32_t sid, uint32_t mask, const char *who)
++{
++	lck_mtx_lock(&smmu_lock);
++	bool ok = smmu_identity(sid, mask, who);
++	lck_mtx_unlock(&smmu_lock);
++	return ok;
++}
++
++static bool
++radio_smmu(void)
++{
++	return veux_smmu_identity(RADIO_SID, RADIO_SID_MASK, "WLAN");
++}
++
++static bool
++smmu_identity(uint32_t sid, uint32_t mask, const char *who)
++{
++	volatile uint8_t *s = (volatile uint8_t *)ml_io_map(RADIO_SMMU_PA, RADIO_SMMU_SIZE);
++	if (s == NULL) {
++		RLOG("smmu: map failed");
++		return false;
++	}
++	uint32_t cr0 = rr32(s, 0x0), id0 = rr32(s, 0x20), id1 = rr32(s, 0x24);
++	uint32_t nsmr = id0 & 0xFF, ncb = id1 & 0xFF;
++	uint32_t psize = (id1 & (1u << 31)) ? 0x10000 : 0x1000, npage = 1u << (((id1 >> 28) & 7) + 1);
++	uint32_t slot = ~0u, freeslot = ~0u, cb = ~0u, smr, s2cr;
++	uint64_t used = 0;
++
++	RLOG("smmu: sCR0 %08x ID0 %08x ID1 %08x: %u SMRs, %u CBs, page %x x%u", cr0, id0, id1, nsmr, ncb, psize, npage);
++	for (uint32_t i = 0; i < nsmr && i < 128; i++) {
++		smr = rr32(s, 0x800 + 4 * i);
++		s2cr = rr32(s, 0xC00 + 4 * i);
++		if ((smr >> 31) != 0 && smmu_sid_match(smr, sid, mask)) {
++			RLOG("smmu: SMR%u %08x S2CR %08x (type %u cb %u) matches the %s stream", i, smr, s2cr, (s2cr >> 16) & 3,
++			    s2cr & 0xff, who);
++			if (slot == ~0u) {
++				slot = i;
++			}
++		} else if ((smr >> 31) == 0 && freeslot == ~0u) {
++			freeslot = i;
++		}
++		if ((smr >> 31) != 0 && ((s2cr >> 16) & 3) == 0) {
++			used |= 1ull << (s2cr & 0x3F);
++		}
++	}
++	if (slot != ~0u && ((rr32(s, 0xC00 + 4 * slot) >> 16) & 3) == 1) {
++		RLOG("smmu: %s stream already in bypass: kept", who);
++		return true;
++	}
++	if (slot == ~0u) {
++		slot = freeslot;
++		if ((cr0 & (1u << 10)) == 0) {			/* sCR0.USFCFG 0: unmatched streams bypass */
++			RLOG("smmu: no SMR for the %s stream and unmatched streams bypass: left alone", who);
++			return true;
++		}
++	}
++	for (uint32_t i = 4; i < ncb && i < 64; i++) {	/* clear of the loader's cb0..3 */
++		if ((used & (1ull << i)) == 0) {
++			cb = i;
++			break;
++		}
++	}
++	if (slot == ~0u || cb == ~0u || (uint64_t)(npage + cb + 1) * psize > RADIO_SMMU_SIZE) {
++		RLOG("smmu: no free SMR/CB (slot %u cb %u)", slot, cb);
++		return false;
++	}
++	volatile uint8_t *gr1 = s + psize, *cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
++	rw32(cbp, 0x58, 0xFFFFFFFF);			/* FSR */
++	rw32(cbp, 0x20, 0);				/* TTBR0 */
++	rw32(cbp, 0x24, 0);
++	rw32(cbp, 0x30, 0);				/* TCR */
++	rw32(cbp, 0x10, 0);				/* TCR2 */
++	rw32(cbp, 0x38, 0);				/* MAIR */
++	rw32(cbp, 0x3C, 0);
++	rw32(gr1, 0x800 + 4 * cb, RADIO_CB_CBA2R);
++	rw32(gr1, 0x000 + 4 * cb, RADIO_CB_CBAR);
++	rw32(cbp, 0x0, RADIO_CB_SCTLR);			/* SCTLR last */
++	rw32(s, 0xC00 + 4 * slot, cb);			/* S2CR: translate, this bank */
++	rw32(s, 0x800 + 4 * slot, (1u << 31) | (mask << 16) | sid);
++	rw32(s, 0x70, 0);				/* sTLBGSYNC */
++	uint32_t n;
++	for (n = 0; n < 100000 && (rr32(s, 0x74) & 1) != 0; n++) {
++		delay(1);
++	}
++	smr = rr32(s, 0x800 + 4 * slot);
++	s2cr = rr32(s, 0xC00 + 4 * slot);
++	bool ok = (smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) && ((s2cr >> 16) & 3) == 0 &&
++	    (s2cr & 0x3F) == cb;
++	RLOG("smmu: %s identity CB%u SMR%u: SMR %08x S2CR %08x SCTLR %08x -> %s", who, cb, slot, smr, s2cr, rr32(cbp, 0x0),
++	    ok ? "OK" : "NOT as written");
++	return ok;
++}
++
++/* ---------------- copy engines (ath10k ce.c; WCN3990: 64-bit descriptors, shadow regs, RRI in DDR) */
++
++#define CE_PA			(RADIO_WLAN_PA + 0x240000)
++#define CE_COUNT		12
++#define SHADOW_PA		(RADIO_WLAN_PA + 0x32000)
++#define SR_BASE_LO		0x00
++#define SR_BASE_HI		0x04
++#define SR_SIZE			0x08
++#define DR_BASE_LO		0x0C
++#define DR_BASE_HI		0x10
++#define DR_SIZE			0x14
++#define CTRL1			0x18
++#define SR_WR_IDX		0x3C
++#define DR_WR_IDX		0x40
++#define CUR_SRRI		0x44
++#define CUR_DRRI		0x48
++#define SRC_WM			0x4C
++#define DST_WM			0x50
++#define WRAP_RRI_LO		0xC004
++#define WRAP_RRI_HI		0xC008
++#define CTRL1_DMAX		0x0000FFFFu
++#define CTRL1_SRC_SWAP		(1u << 17)
++#define CTRL1_DST_SWAP		(1u << 18)
++#define CTRL1_RRI_UPD		(1u << 19)
++#define ADDR_HI_MASK		0x1Fu
++#define ATTR_DIS_INTR		0x08
++#define RX_BUF_SIZE		2048
++#define RX_POST			32
++#define TX_SLOTS_MAX		64
++
++struct ce_desc { uint64_t addr; uint16_t nbytes, flags; uint32_t toeplitz; } __attribute__((packed));
++struct ce_attr { uint16_t src_n, src_max, dst_n, flags; };
++
++/* host_ce_config_wlan (ath10k snoc.c) */
++static const struct ce_attr ce_attr[CE_COUNT] = {
++	{ 16, 2048, 0, 0 }, { 0, 2048, 512, 0 }, { 0, 2048, 64, 0 }, { 32, 2048, 0, 0 },
++	{ 2048, 256, 0, ATTR_DIS_INTR }, { 0, 512, 512, 0 }, { 0, 0, 0, 0 }, { 2, 2048, 2, 0 },
++	{ 0, 2048, 128, 0 }, { 0, 2048, 512, 0 }, { 0, 2048, 512, 0 }, { 0, 2048, 512, 0 },
++};
++
++struct ce_state {
++	volatile struct ce_desc *src, *dst;
++	uint64_t src_pa, dst_pa, rx_pa, tx_pa;
++	uint32_t src_n, dst_n, src_wr, dst_wr, dst_sw;
++	uint8_t *rx_buf, *tx_buf;
++	uint32_t rx, tx, tx_full;
++};
++static struct ce_state ce[CE_COUNT];
++static volatile uint8_t *ce_regs, *ce_shadow;
++static volatile uint32_t *ce_rri;
++static uint64_t ce_rri_pa;
++static bool ce_up;
++
++static bool ce_host_rx(uint32_t c) { return ce_attr[c].dst_n != 0 && c != 7; }
++static bool ce_host_tx(uint32_t c) { return c == 0 || c == 3 || c == 4; }
++static uint32_t ce_tx_slots(uint32_t c) { return MIN(ce[c].src_n, (uint32_t)TX_SLOTS_MAX); }
++static uint32_t ce_tx_sz(uint32_t c) { return ce_attr[c].src_max; }
++static uint32_t pow2(uint32_t n) { uint32_t p = 1; while (p < n) { p <<= 1; } return p; }
++static uint32_t ce_rd(uint32_t c, uint32_t o) { return rr32(ce_regs, c * 0x1000 + o); }
++static void ce_wr(uint32_t c, uint32_t o, uint32_t v) { rw32(ce_regs, c * 0x1000 + o, v); }
++
++static void
++ce_post(uint32_t c)
++{
++	struct ce_state *s = &ce[c];
++	uint32_t slot = s->dst_wr;
++	s->dst[slot].addr = s->rx_pa + (uint64_t)(slot % RX_POST) * RX_BUF_SIZE;
++	s->dst[slot].nbytes = 0;
++	s->dst_wr = (slot + 1) & (s->dst_n - 1);
++}
++
++static bool
++ce_start(void)
++{
++	uint64_t off = 0x1000, pa = 0;			/* RRI in the first page */
++
++	if (ce_up) {
++		return true;
++	}
++	ce_regs = (volatile uint8_t *)ml_io_map(CE_PA, (CE_COUNT + 1) * 0x1000);
++	ce_shadow = (volatile uint8_t *)ml_io_map(SHADOW_PA, 0x1000);
++	for (uint32_t c = 0; c < CE_COUNT; c++) {
++		ce[c].src_n = ce_attr[c].src_n ? pow2(ce_attr[c].src_n) : 0;
++		ce[c].dst_n = ce_attr[c].dst_n ? pow2(ce_attr[c].dst_n) : 0;
++		off += ((uint64_t)ce[c].src_n * sizeof(struct ce_desc) + 0xfff) & ~0xfffull;
++		off += ((uint64_t)ce[c].dst_n * sizeof(struct ce_desc) + 0xfff) & ~0xfffull;
++		off += ce_host_rx(c) ? RX_POST * RX_BUF_SIZE : 0;
++		off += ce_host_tx(c) ? ce_tx_slots(c) * ce_tx_sz(c) : 0;
++	}
++	uint8_t *va = (uint8_t *)pool_alloc(off, &pa);
++	if (ce_regs == NULL || ce_shadow == NULL || va == NULL) {
++		RLOG("ce: map/alloc failed (%llu bytes)", off);
++		return false;
++	}
++	RLOG("ce: host memory %llx + %llx; about to read ce0 CTRL1", pa, off);
++	RLOG("ce: ce0 CTRL1 %08x SR_WR %x CUR_SRRI %x, ce1 DR_WR %x CUR_DRRI %x", ce_rd(0, CTRL1), ce_rd(0, SR_WR_IDX),
++	    ce_rd(0, CUR_SRRI), ce_rd(1, DR_WR_IDX), ce_rd(1, CUR_DRRI));
++	ce_rri = (volatile uint32_t *)va;
++	ce_rri_pa = pa;
++	off = 0x1000;
++	for (uint32_t c = 0; c < CE_COUNT; c++) {
++		struct ce_state *s = &ce[c];
++		if (s->src_n != 0) {
++			s->src = (volatile struct ce_desc *)(va + off);
++			s->src_pa = pa + off;
++			off += ((uint64_t)s->src_n * sizeof(struct ce_desc) + 0xfff) & ~0xfffull;
++		}
++		if (s->dst_n != 0) {
++			s->dst = (volatile struct ce_desc *)(va + off);
++			s->dst_pa = pa + off;
++			off += ((uint64_t)s->dst_n * sizeof(struct ce_desc) + 0xfff) & ~0xfffull;
++		}
++		if (ce_host_rx(c)) {
++			s->rx_buf = va + off;
++			s->rx_pa = pa + off;
++			off += RX_POST * RX_BUF_SIZE;
++		}
++		if (ce_host_tx(c)) {
++			s->tx_buf = va + off;
++			s->tx_pa = pa + off;
++			off += ce_tx_slots(c) * ce_tx_sz(c);
++		}
++	}
++	/* the CE writes its read indices to ce_rri[ce] (src [15:0], dst [31:16]) */
++	rw32(ce_regs, WRAP_RRI_LO, (uint32_t)ce_rri_pa);
++	rw32(ce_regs, WRAP_RRI_HI, (uint32_t)(ce_rri_pa >> 32) & ADDR_HI_MASK);
++	for (uint32_t c = 0; c < CE_COUNT; c++) {
++		ce_wr(c, CTRL1, ce_rd(c, CTRL1) | CTRL1_RRI_UPD);
++	}
++	for (uint32_t c = 0; c < CE_COUNT; c++) {
++		struct ce_state *s = &ce[c];
++		if (s->src_n != 0) {			/* ath10k_ce_init_src_ring */
++			s->src_wr = ce_rd(c, SR_WR_IDX) & (s->src_n - 1);
++			ce_wr(c, SR_BASE_LO, (uint32_t)s->src_pa);
++			ce_wr(c, SR_BASE_HI, (uint32_t)(s->src_pa >> 32) & ADDR_HI_MASK);
++			ce_wr(c, SR_SIZE, s->src_n);
++			ce_wr(c, CTRL1, (ce_rd(c, CTRL1) & ~(CTRL1_DMAX | CTRL1_SRC_SWAP)) | ce_attr[c].src_max);
++			ce_wr(c, SRC_WM, s->src_n);
++		}
++		if (s->dst_n != 0) {			/* ath10k_ce_init_dest_ring */
++			s->dst_sw = ce_rd(c, CUR_DRRI) & (s->dst_n - 1);
++			s->dst_wr = ce_rd(c, DR_WR_IDX) & (s->dst_n - 1);
++			ce_wr(c, DR_BASE_LO, (uint32_t)s->dst_pa);
++			ce_wr(c, DR_BASE_HI, (ce_rd(c, DR_BASE_HI) & ~ADDR_HI_MASK) | ((uint32_t)(s->dst_pa >> 32) & ADDR_HI_MASK));
++			ce_wr(c, DR_SIZE, s->dst_n);
++			ce_wr(c, CTRL1, ce_rd(c, CTRL1) & ~CTRL1_DST_SWAP);
++			ce_wr(c, DST_WM, s->dst_n);
++		}
++	}
++	for (uint32_t c = 0; c < CE_COUNT; c++) {	/* ath10k_snoc_rx_post */
++		if (!ce_host_rx(c)) {
++			continue;
++		}
++		for (uint32_t i = 0; i < RX_POST; i++) {
++			ce_post(c);
++		}
++		RMB();
++		ce_wr(c, DR_WR_IDX, ce[c].dst_wr);
++	}
++	ce_up = true;
++	RLOG("ce: %u rings programmed, rx posted", CE_COUNT);
++	return true;
++}
++
++static void htc_rx(uint32_t c, const uint8_t *d, uint32_t len);
++
++static bool
++ce_poll(void)
++{
++	bool any = false;
++	if (!ce_up) {
++		return false;
++	}
++	for (uint32_t c = 0; c < CE_COUNT; c++) {
++		struct ce_state *s = &ce[c];
++		if (!ce_host_rx(c)) {
++			continue;
++		}
++		for (int k = 0; k < 16; k++) {
++			uint32_t slot = s->dst_sw, n = s->dst[slot].nbytes;
++			if (n == 0) {
++				break;
++			}
++			RMB();				/* payload after the descriptor */
++			s->dst[slot].nbytes = 0;
++			s->dst_sw = (slot + 1) & (s->dst_n - 1);
++			s->rx++;
++			htc_rx(c, s->rx_buf + (slot % RX_POST) * RX_BUF_SIZE, n);
++			ce_post(c);
++			RMB();
++			ce_wr(c, DR_WR_IDX, s->dst_wr);
++			any = true;
++		}
++	}
++	return any;
++}
++
++static bool
++ce_send(uint32_t c, const void *data, uint32_t len, uint32_t transfer_id)
++{
++	if (!ce_up || c >= CE_COUNT || !ce_host_tx(c) || len > ce_tx_sz(c)) {
++		return false;
++	}
++	struct ce_state *s = &ce[c];
++	uint32_t mask = s->src_n - 1, sw = ce_rri[c] & 0xFFFF;
++	if (((sw - 1 - s->src_wr) & mask) == 0 || ((s->src_wr - sw) & mask) >= ce_tx_slots(c) - 1) {
++		s->tx_full++;
++		return false;
++	}
++	uint32_t slot = s->src_wr;
++	memcpy(s->tx_buf + (slot % ce_tx_slots(c)) * ce_tx_sz(c), data, len);
++	volatile struct ce_desc *d = &s->src[slot];
++	d->addr = s->tx_pa + (uint64_t)(slot % ce_tx_slots(c)) * ce_tx_sz(c);
++	d->nbytes = (uint16_t)len;
++	d->flags = (uint16_t)((transfer_id << 4) & 0xFFF0);
++	d->toeplitz = 0;
++	s->src_wr = (slot + 1) & mask;
++	s->tx++;
++	RMB();
++	*(volatile uint32_t *)(ce_shadow + 4 * c) = s->src_wr;
++	RMB();
++	return true;
++}
++
++/* ---------------- HTC (ath10k htc.c) */
++
++#define HTC_MSG_READY       1
++#define HTC_MSG_CONNECT     2
++#define HTC_MSG_CONNECT_RESP 3
++#define HTC_MSG_SETUP_COMPLETE_EX 5
++#define HTC_FLAG_NEED_CREDIT_UPDATE 0x01
++#define HTC_FLAG_TRAILER    0x02
++#define HTC_CONN_NO_CREDIT_FLOW 0x0008
++#define SVC_RSVD_CTRL       0x0001
++#define SVC_WMI_CONTROL     0x0100
++#define SVC_HTT_DATA        0x0300
++#define EP_MAX              8
++
++struct htc_hdr { uint8_t eid, flags; uint16_t len; uint8_t trailer, seq; uint16_t pad; } __attribute__((packed));
++struct htc_ep { uint16_t svc, max_msg; uint8_t ul, dl, seq, credits; bool up, credit_flow; uint32_t rx; };
++static struct htc_ep ep[EP_MAX];
++static uint8_t wmi_eid = 0xFF, htt_eid = 0xFF;
++static bool htc_ready, htc_setup;
++
++static bool
++htc_send(uint8_t eid, const void *payload, uint32_t len)
++{
++	static uint8_t buf[2048];
++	struct htc_hdr *h = (struct htc_hdr *)buf;
++	if (eid >= EP_MAX || len + sizeof(*h) > sizeof(buf)) {
++		return false;
++	}
++	struct htc_ep *e = &ep[eid];
++	if (e->credit_flow) {
++		if (e->credits == 0) {
++			return false;
++		}
++		e->credits--;
++	}
++	bzero(h, sizeof(*h));
++	h->eid = eid;
++	h->len = (uint16_t)len;
++	h->flags = e->credit_flow ? HTC_FLAG_NEED_CREDIT_UPDATE : 0;
++	h->seq = e->seq++;
++	memcpy(buf + sizeof(*h), payload, len);
++	if (!ce_send(e->ul, buf, (uint32_t)sizeof(*h) + len, eid)) {
++		RLOG("htc: send on ep %u (ce%u) FAILED", eid, e->ul);
++		return false;
++	}
++	return true;
++}
++
++static void
++htc_connect(uint16_t svc)
++{
++	uint8_t m[8] = {};
++	uint16_t id = HTC_MSG_CONNECT, flags = svc == SVC_WMI_CONTROL ? (uint16_t)(1u << 8) : HTC_CONN_NO_CREDIT_FLOW;
++	memcpy(m, &id, 2);
++	memcpy(m + 2, &svc, 2);
++	memcpy(m + 4, &flags, 2);
++	htc_send(0, m, sizeof(m));
++}
++
++/* WMI waits here while the endpoint has no credit */
++#define WMIQ_LEN 6
++#define WMIQ_MAX 2040
++static uint8_t wmiq[WMIQ_LEN][WMIQ_MAX];
++static uint16_t wmiq_len[WMIQ_LEN];
++static uint32_t wmiq_head, wmiq_tail;
++
++static void
++wmiq_pump(void)
++{
++	while (wmiq_head != wmiq_tail && wmi_eid != 0xFF && ep[wmi_eid].credits != 0) {
++		uint32_t i = wmiq_head % WMIQ_LEN;
++		if (!htc_send(wmi_eid, wmiq[i], wmiq_len[i])) {
++			break;
++		}
++		wmiq_head++;
++	}
++}
++
++static bool
++htc_wmi_send(const void *data, uint32_t len)
++{
++	if (wmi_eid == 0xFF || len > WMIQ_MAX) {
++		return false;
++	}
++	if (wmiq_head == wmiq_tail && ep[wmi_eid].credits != 0) {
++		return htc_send(wmi_eid, data, len);
++	}
++	if (wmiq_tail - wmiq_head >= WMIQ_LEN) {
++		RLOG("htc: wmi queue full, message dropped");
++		return false;
++	}
++	uint32_t i = wmiq_tail++ % WMIQ_LEN;
++	memcpy(wmiq[i], data, len);
++	wmiq_len[i] = (uint16_t)len;
++	return true;
++}
++
++static void wmi_rx(const uint8_t *d, uint32_t len);
++static void htt_rx(const uint8_t *p, uint32_t len);
++static void w_rx_native(const uint8_t *f, uint32_t len);
++static void htt_tx_compl(const uint8_t *p, uint32_t len);
++static void w_assoc_mgmt_rx(const uint8_t *f, uint32_t len);
++static void w_join_event(uint32_t id, const uint8_t *t, uint32_t len);
++
++static void
++htc_rx(uint32_t c, const uint8_t *d, uint32_t len)
++{
++	const struct htc_hdr *h = (const struct htc_hdr *)d;
++	const uint8_t *p = d + sizeof(*h);
++	if (len < sizeof(*h)) {
++		return;
++	}
++	uint32_t plen = MIN((uint32_t)h->len, len - (uint32_t)sizeof(*h));
++	{
++		static unsigned said;
++		if (said++ < 48) {
++			uint32_t id = 0;
++			memcpy(&id, p, MIN(plen, 4u));
++			RLOG("htc: rx ce%u eid %u len %u flags %#x trailer %u, first word %08x; wmi credits %u queue %u",
++			    c, h->eid, plen, h->flags, h->trailer, id, wmi_eid != 0xFF ? ep[wmi_eid].credits : 0,
++			    wmiq_tail - wmiq_head);
++		}
++	}
++	if ((h->flags & HTC_FLAG_TRAILER) != 0 && h->trailer <= plen) {
++		const uint8_t *t = p + plen - h->trailer;   /* records {id, len, data}; id 1 = credits */
++		for (uint32_t o = 0; o + 2 <= h->trailer && o + 2 + t[o + 1] <= h->trailer; o += 2 + t[o + 1]) {
++			if (t[o] == 1) {
++				for (uint32_t i = 0; i + 1 < t[o + 1]; i += 2) {
++					if (t[o + 2 + i] < EP_MAX) {
++						ep[t[o + 2 + i]].credits = (uint8_t)(ep[t[o + 2 + i]].credits + t[o + 3 + i]);
++					}
++				}
 +			}
 +		}
- 	}
- 	return 0;
- }
-diff --git a/bsd/dev/veux_wlan.c b/bsd/dev/veux_wlan.c
---- a/bsd/dev/veux_wlan.c
-+++ b/bsd/dev/veux_wlan.c
-@@ -9,6 +9,7 @@
- #if defined(ARM64_BOARD_CONFIG_VEUX)
- #include <sys/param.h>
- #include <sys/systm.h>
-+#include <sys/errno.h>
- #include <string.h>
- #include <kern/thread.h>
- #include <kern/locks.h>
-@@ -1341,11 +1342,1350 @@ htt_rx(const uint8_t *p, uint32_t len)
- }
- 
- 
--/* the station (join, WPA2, the data path into en0) is not ported yet */
--static void w_rx_native(const uint8_t *f, uint32_t len) { (void)f; (void)len; }
--static void htt_tx_compl(const uint8_t *p, uint32_t len) { (void)p; (void)len; }
--static void w_assoc_mgmt_rx(const uint8_t *f, uint32_t len) { (void)f; (void)len; }
--static void w_join_event(uint32_t id, const uint8_t *t, uint32_t len) { (void)id; (void)t; (void)len; }
++		plen -= h->trailer;
++		wmiq_pump();
++	}
++	if (h->eid < EP_MAX) {
++		ep[h->eid].rx++;
++	}
++	if (h->eid == 0) {
++		uint16_t msg = 0;
++		if (plen >= 2) {
++			memcpy(&msg, p, 2);
++		}
++		if (msg == HTC_MSG_READY && plen >= 8) {
++			uint16_t cc, cs;
++			memcpy(&cc, p + 2, 2);
++			memcpy(&cs, p + 4, 2);
++			htc_ready = true;
++			ep[0].svc = SVC_RSVD_CTRL;
++			ep[0].ul = 0;
++			ep[0].dl = 2;
++			ep[0].up = true;
++			RLOG("*** HTC READY: credits %u x %u, %u endpoints ***", cc, cs, p[6]);
++			htc_connect(SVC_HTT_DATA);          /* ath10k_core_start: htt, then wmi */
++		} else if (msg == HTC_MSG_CONNECT_RESP && plen >= 8) {
++			uint16_t svc, max;
++			memcpy(&svc, p + 2, 2);
++			memcpy(&max, p + 6, 2);
++			uint8_t status = p[4], eid = p[5];
++			RLOG("htc: connect resp svc %x status %u eid %u max_msg %u", svc, status, eid, max);
++			if (status != 0 || eid >= EP_MAX) {
++				return;
++			}
++			ep[eid].svc = svc;
++			ep[eid].max_msg = max;
++			ep[eid].ul = svc == SVC_WMI_CONTROL ? 3 : 4;
++			ep[eid].dl = svc == SVC_WMI_CONTROL ? 2 : 1;
++			ep[eid].up = true;
++			ep[eid].credit_flow = svc == SVC_WMI_CONTROL;
++			ep[eid].credits = ep[eid].credit_flow ? 1 : 0;
++			if (svc == SVC_HTT_DATA) {
++				htt_eid = eid;
++				htc_connect(SVC_WMI_CONTROL);
++			} else if (svc == SVC_WMI_CONTROL) {
++				wmi_eid = eid;
++				uint8_t m[12] = {};
++				uint16_t id = HTC_MSG_SETUP_COMPLETE_EX;
++				memcpy(m, &id, 2);
++				htc_setup = htc_send(0, m, sizeof(m));
++				RLOG("htc: SETUP_COMPLETE_EX %s", htc_setup ? "sent" : "FAILED");
++			}
++		}
++	} else if (h->eid == wmi_eid) {
++		wmi_rx(p, plen);
++	} else if (h->eid == htt_eid) {
++		htt_rx(p, plen);
++	}
++	/* HTT (data path) comes later */
++}
++
++/* ---------------- WMI (TLV, ath10k wmi-tlv.c) and the passive scan */
++
++#define WMI_EV_SERVICE_READY 0x1
++#define WMI_EV_READY        0x2
++#define WMI_EV_SERVICE_AVAILABLE 0x3
++#define WMI_EV_SCAN         0x3001
++#define WMI_EV_MGMT_RX      0x7001
++#define WMI_CMD_INIT        0x1
++#define CMD_START_SCAN      0x3001
++#define CMD_SCAN_CHAN_LIST  0x3003
++#define CMD_VDEV_CREATE     0x5001
++#define TAG_ARRAY_UINT32    0x10
++#define TAG_ARRAY_BYTE      0x11
++#define TAG_ARRAY_STRUCT    0x12
++#define TAG_ARRAY_FIXED_STRUCT 0x13
++#define TAG_SERVICE_READY   0x20
++#define TAG_HOST_MEM_REQ    0x22
++#define TAG_READY_EVENT     0x23
++#define TAG_SCAN_EVENT      0x24
++#define TAG_MGMT_RX_HDR     0x2C
++#define TAG_INIT_CMD        0x4A
++#define TAG_RESOURCE_CONFIG 0x4B
++#define TAG_HOST_MEM_CHUNK  0x4C
++#define TAG_START_SCAN_CMD  0x4D
++#define TAG_SCAN_CHAN_LIST_CMD 0x4F
++#define TAG_HAL_REG_CAPS    0x21
++#define TAG_PDEV_SET_RD_CMD 0x51
++#define CMD_PDEV_SET_RD     0x4001
++#define CMD_ECHO            0x1d001
++#define CMD_PDEV_SET_HW_MODE 0x401e	/* qcacld fw-api wmi_unified.h */
++#define TAG_PDEV_SET_HW_MODE 0x203
++#define WMI_EV_HW_MODE_RESP 0x4010
++#define WMI_EV_HW_MODE_TRANS 0x4011
++#define TAG_ECHO_CMD        0x95
++#define WMI_EV_ECHO         0x1d001
++#define WMI_EV_DEBUG_MESG   0x1d003
++#define WMI_EV_DEBUG_PRINT  0x1d005
++#define WMI_EV_DIAG_DATA    0x1d00d
++#define WMI_EV_DIAG         0x1d011
++#define TAG_CHANNEL         0x50
++#define TAG_VDEV_CREATE_CMD 0x56
++#define TAG_SERVICE_AVAILABLE 0x22F
++#define ABI_VER0            0x01000000u
++#define ABI_VER1            53
++#define ABI_NS0             0x5F414351u         /* "QCA_" */
++#define ABI_NS1             0x00004C4Du         /* "ML" */
++#define SVC_RX_FULL_REORDER 65
++#define SVC_EXTEND_ADDRESS  179
++#define NUM_PEERS           33
++#define NUM_VDEVS           4
++#define MAX_MEM_REQS        8
++#define MAX_MEM_TOTAL       (4u << 20)
++
++struct wmi_mem_req { uint32_t req_id, unit_size, num_unit_info, num_units; };
++static uint32_t wmi_svc_map[32], wmi_svc_ext[4], wmi_nreq;
++static struct wmi_mem_req wmi_req[MAX_MEM_REQS];
++static uint64_t wmi_chunk_pa[MAX_MEM_REQS];
++static uint32_t wmi_chunk_len[MAX_MEM_REQS];
++static bool wmi_init_sent, wmi_ready, wmi_seen_bmap, wmi_seen_reqs;
++static uint8_t wmi_mac[6];
++
++static bool
++wmi_svc(uint32_t bit)
++{
++	if (bit < 128) {
++		return (wmi_svc_map[bit / 4] & (1u << (bit % 4))) != 0;
++	}
++	bit -= 128;
++	return bit < 128 && (wmi_svc_ext[bit / 32] & (1u << (bit % 32))) != 0;
++}
++
++static uint8_t *
++wmi_put_tlv(uint8_t *p, uint16_t tag, uint32_t len)
++{
++	uint16_t l = (uint16_t)len;
++	memcpy(p, &l, 2);
++	memcpy(p + 2, &tag, 2);
++	return p + 4;
++}
++
++static uint8_t *
++put32(uint8_t *p, uint32_t v)
++{
++	memcpy(p, &v, 4);
++	return p + 4;
++}
++
++static bool
++wmi_send(uint32_t cmd, const void *tlvs, uint32_t len)
++{
++	static uint8_t m[2048];
++	if (len + 4 > sizeof(m)) {
++		return false;
++	}
++	put32(m, cmd & 0xFFFFFF);
++	memcpy(m + 4, tlvs, len);
++	return htc_wmi_send(m, len + 4);
++}
++
++/* walk the TLVs of SERVICE_READY (ath10k_wmi_tlv_svc_rdy_parse) */
++static uint32_t wmi_eeprom_rd;
++
++static void
++wmi_hex_n(const char *what, const uint8_t *d, uint32_t len, uint32_t max)
++{
++	char line[3 * 32 + 1];
++	for (uint32_t o = 0; o < len && o < max; o += 32) {
++		uint32_t n = MIN(32u, len - o), k = 0;
++		for (uint32_t i = 0; i < n; i++) {
++			k += (uint32_t)snprintf(line + k, sizeof(line) - k, "%02x ", d[o + i]);
++		}
++		RLOG("%s +%03x: %s", what, o, line);
++	}
++}
++
++static void
++wmi_hex(const char *what, const uint8_t *d, uint32_t len)
++{
++	wmi_hex_n(what, d, len, 128);
++}
++
++static void
++wmi_svc_ready(const uint8_t *p, uint32_t len)
++{
++	for (uint32_t o = 0; o + 4 <= len;) {
++		uint16_t l, tag;
++		memcpy(&l, p + o, 2);
++		memcpy(&tag, p + o + 2, 2);
++		if (o + 4 + l > len) {
++			break;
++		}
++		const uint8_t *v = p + o + 4;
++		if (tag == TAG_SERVICE_READY && l >= 16) {
++			uint32_t fw, a0, rf;
++			memcpy(&fw, v, 4);
++			memcpy(&a0, v + 4, 4);
++			memcpy(&rf, v + 4 + 24 + 8, 4);
++			RLOG("wmi: fw %08x abi %08x rf_chains %u", fw, a0, rf);
++		} else if (tag == TAG_HAL_REG_CAPS && l >= 36) {
++			uint32_t r[9];
++			memcpy(r, v, sizeof(r));
++			wmi_eeprom_rd = r[0];
++			RLOG("wmi: hal reg caps: eeprom_rd %#x ext %#x regcap %#x/%#x modes %#x 2G %u-%u 5G %u-%u", r[0], r[1],
++			    r[2], r[3], r[4], r[5], r[6], r[7], r[8]);
++		} else if (tag == TAG_ARRAY_UINT32 && !wmi_seen_bmap) {
++			wmi_seen_bmap = true;
++			memcpy(wmi_svc_map, v, MIN((uint32_t)l, (uint32_t)sizeof(wmi_svc_map)));
++		} else if (tag == TAG_ARRAY_STRUCT && !wmi_seen_reqs) {
++			wmi_seen_reqs = true;
++			for (uint32_t q = 0; q + 4 <= l;) {
++				uint16_t ql, qt;
++				memcpy(&ql, v + q, 2);
++				memcpy(&qt, v + q + 2, 2);
++				if (q + 4 + ql > l) {
++					break;
++				}
++				if (qt == TAG_HOST_MEM_REQ && ql >= sizeof(struct wmi_mem_req) && wmi_nreq < MAX_MEM_REQS) {
++					memcpy(&wmi_req[wmi_nreq], v + q + 4, sizeof(struct wmi_mem_req));
++					RLOG("wmi: mem_req %u: id %u unit %u info %x units %u", wmi_nreq, wmi_req[wmi_nreq].req_id,
++					    wmi_req[wmi_nreq].unit_size, wmi_req[wmi_nreq].num_unit_info, wmi_req[wmi_nreq].num_units);
++					wmi_nreq++;
++				}
++				q += 4 + ql;
++			}
++		}
++		o += 4 + l;
++	}
++}
++
++static void
++wmi_send_init(void)
++{
++	static uint8_t m[1024];
++	uint8_t *p = m;
++	uint32_t total = 0, n = wmi_nreq;
++	uint64_t pa = 0;
++
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t units = wmi_req[i].num_units;
++		if (wmi_req[i].num_unit_info & 6) {
++			units = NUM_PEERS + 1;
++		} else if (wmi_req[i].num_unit_info & 1) {
++			units = NUM_VDEVS + 1;
++		}
++		wmi_chunk_len[i] = units * ((wmi_req[i].unit_size + 3) & ~3u);
++		total += (wmi_chunk_len[i] + 0xfff) & ~0xfffu;
++	}
++	if (total != 0 && (total > MAX_MEM_TOTAL || pool_alloc(total, &pa) == NULL)) {
++		RLOG("wmi: host memory %u bytes not given", total);
++		n = 0;
++	}
++	for (uint32_t i = 0, off = 0; i < n; i++) {
++		wmi_chunk_pa[i] = pa + off;
++		off += (wmi_chunk_len[i] + 0xfff) & ~0xfffu;
++	}
++	bzero(m, sizeof(m));
++	p = wmi_put_tlv(p, TAG_INIT_CMD, 24 + 4);
++	p = put32(p, ABI_VER0);
++	p = put32(p, ABI_VER1);
++	p = put32(p, ABI_NS0);
++	p = put32(p, ABI_NS1);
++	p = put32(p, 0);
++	p = put32(p, 0);
++	p = put32(p, n);
++	/* wmi_tlv_resource_config, 44 x u32, ath10k values for wcn3990 */
++	uint32_t rc[44] = {};
++	rc[0] = NUM_VDEVS;
++	rc[1] = NUM_PEERS;
++	if (wmi_svc(SVC_RX_FULL_REORDER)) {
++		rc[2] = NUM_VDEVS;
++		rc[3] = NUM_VDEVS;
++	}
++	rc[4] = 2;                                  /* peer keys */
++	rc[5] = NUM_PEERS * 2;                      /* tids */
++	rc[6] = 16;                                 /* ast skid limit */
++	rc[7] = 0x7;                                /* tx chain mask */
++	rc[8] = 0x7;                                /* rx chain mask */
++	rc[9] = 0x64; rc[10] = 0x64; rc[11] = 0x64; rc[12] = 0x28;
++	rc[13] = 1;                                 /* rx decap: native wifi */
++	rc[14] = 4;                                 /* scan max pending */
++	rc[15] = NUM_VDEVS;                         /* bmiss offload */
++	rc[16] = NUM_VDEVS;                         /* roam offload */
++	rc[17] = 8;                                 /* roam ap profiles */
++	rc[21] = 0x400;                             /* tx dbglog size */
++	rc[22] = 2;                                 /* wds entries */
++	rc[27] = 2;                                 /* gtk offload */
++	rc[28] = 1024 + 32;                         /* msdu descs */
++	rc[29] = 2;                                 /* frag entries */
++	rc[30] = 1;                                 /* tdls vdevs */
++	rc[31] = 0x20;                              /* tdls conn table */
++	rc[32] = 2;                                 /* beacon tx offload */
++	rc[33] = 5;                                 /* mcast filter entries */
++	rc[34] = 22;                                /* wow filters */
++	rc[35] = 6;                                 /* keepalive patterns */
++	rc[37] = 1;
++	rc[38] = 1;
++	rc[43] = 1u << 9;                           /* MGMT_BUNDLE_TX_COMPL */
++	p = wmi_put_tlv(p, TAG_RESOURCE_CONFIG, sizeof(rc));
++	memcpy(p, rc, sizeof(rc));
++	p += sizeof(rc);
++	p = wmi_put_tlv(p, TAG_ARRAY_STRUCT, n * 20);
++	for (uint32_t i = 0; i < n; i++) {
++		uint8_t *c = wmi_put_tlv(p, TAG_HOST_MEM_CHUNK, 16);
++		c = put32(c, wmi_req[i].req_id);
++		c = put32(c, (uint32_t)wmi_chunk_pa[i]);
++		c = put32(c, wmi_chunk_len[i]);
++		put32(c, wmi_svc(SVC_EXTEND_ADDRESS) ? (uint32_t)(wmi_chunk_pa[i] >> 32) : 0);
++		p += 20;
++	}
++	wmi_init_sent = wmi_send(WMI_CMD_INIT, m, (uint32_t)(p - m));
++	RLOG("wmi: INIT (%u chunks, %u bytes host memory) %s", n, total, wmi_init_sent ? "sent" : "FAILED");
++}
++
++/* scan: 2.4 GHz 1-13, 5 GHz UNII-1/2/2e/3 */
++static const uint16_t scan_freqs[] = {
++	2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
++	5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320,
++	5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700,
++	5745, 5765, 5785, 5805, 5825,
++};
++#define NFREQ_ALL ((uint32_t)(sizeof(scan_freqs) / sizeof(scan_freqs[0])))
++/*
++ * boot-arg veuxwlan_nch: only the first N channels. 13 (2.4 GHz) by default: a scan that asks for
++ * any 5 GHz channel is accepted but never starts (no STARTED event, the firmware still answers
++ * ECHO), with or without the DFS/VHT flags, the regdomain, or hardware mode 0. Open.
++ */
++static uint32_t scan_nch = 13;
++#define NFREQ (scan_nch != 0 && scan_nch < NFREQ_ALL ? scan_nch : NFREQ_ALL)
++struct bss {
++	uint8_t bssid[6]; char ssid[33]; uint8_t chan; int8_t rssi; uint16_t seen;
++	uint8_t raw_ssid[32], raw_ssid_len; uint16_t freq, bintval, capab, ie_len; uint32_t last_ms; uint8_t ie[768];
++};
++static volatile uint32_t api_scans_done;
++static uint32_t htt_msdus;
++static struct bss bss[64];
++static uint32_t nbss, scans, scan_frames;
++static bool scan_started, scanning;
++static unsigned next_scan_ms;
++
++static uint32_t scan_mode;	/* boot-arg veuxwlan_scanmode (scan_start()) */
++
++static bool
++scan_send_start(void)
++{
++	static uint8_t m[512];
++	uint8_t *p = m, *c;
++	bzero(m, sizeof(m));
++	c = wmi_put_tlv(p, TAG_START_SCAN_CMD, 100);
++	c = put32(c, 0xA000 | (scans + 1));         /* scan_id */
++	c = put32(c, 0xA000 | 1);                   /* scan_req_id */
++	c = put32(c, 0);                            /* vdev */
++	c = put32(c, 1);                            /* priority low */
++	c = put32(c, 0x001 | 0x002 | 0x004 | 0x008 | 0x100 | 0x010);   /* events */
++	c = put32(c, 50);                           /* dwell active */
++	c = put32(c, 150);                          /* dwell passive */
++	c = put32(c, 50);                           /* min rest */
++	c = put32(c, 500);                          /* max rest */
++	c = put32(c, 0);
++	c = put32(c, 0);
++	c = put32(c, 0);
++	c = put32(c, 20000);                        /* max scan time */
++	c = put32(c, 5);                            /* probe delay */
++	/*
++	 * (step 46) veuxwlanactive=1: probe requests for any network (one SSID of length 0, as ath10k's wildcard), so
++	 * access points answer between their beacons. Passive by default: k119 with active scans, the radio heard the
++	 * same 7 networks as before, and the user found Bluetooth (the same chip and antenna) much worse.
++	 */
++	static int active = -1;
++	if (active < 0) {
++		int v = 0;
++		(void)PE_parse_boot_argn("veuxwlanactive", &v, sizeof(v));
++		active = v ? 1 : 0;
++	}
++	c = put32(c, ((active ? 0 : 0x01) | 0x10) ^ 0x20);  /* passive or not, chan stat; probe-req filter inverted on TLV */
++	c = put32(c, 0);
++	uint32_t nscan = NFREQ, lim = 0;	/* boot-arg veuxwlan_nscan: scan only the first N of the listed channels */
++	(void)PE_parse_boot_argn("veuxwlan_nscan", &lim, sizeof(lim));
++	if (lim != 0 && lim < nscan) {
++		nscan = lim;
++	}
++	if (scan_mode & 2) {
++		nscan = 0;
++	}
++	c = put32(c, nscan);
++	c = put32(c, 1);                            /* bssids */
++	c = put32(c, active ? 1 : 0);               /* ssids (step 46: one, the wildcard) */
++	c = put32(c, 0);                            /* ie_len */
++	c = put32(c, 3);                            /* num_probes */
++	p = c + 16;                                 /* mac addr + mask: zero */
++	c = wmi_put_tlv(p, TAG_ARRAY_UINT32, nscan * 4);
++	for (uint32_t i = 0; i < nscan; i++) {
++		c = put32(c, scan_freqs[i]);
++	}
++	p = wmi_put_tlv(c, TAG_ARRAY_FIXED_STRUCT, active ? 36 : 0);   /* ssids: struct wmi_ssid { len; ssid[32] } */
++	if (active) {
++		p += 36;                                /* the wildcard: length 0 (m was zeroed) */
++	}
++	c = wmi_put_tlv(p, TAG_ARRAY_FIXED_STRUCT, 8);  /* bssid: broadcast */
++	memset(c, 0xFF, 6);
++	p = wmi_put_tlv(c + 8, TAG_ARRAY_BYTE, 0);
++	return wmi_send(CMD_START_SCAN, m, (uint32_t)(p - m));
++}
++
++static void
++scan_start(void)
++{
++	static uint8_t m[1536];
++	uint8_t *p = m, *c;
++
++	if (scan_started) {
++		return;
++	}
++	scan_started = true;
++	(void)PE_parse_boot_argn("veuxwlan_nch", &scan_nch, sizeof(scan_nch));
++	uint32_t clr5 = 0;	/* boot-arg veuxwlan_clr5: WMI_CHAN_FLAG_ bits cleared on 5 GHz entries */
++	(void)PE_parse_boot_argn("veuxwlan_clr5", &clr5, sizeof(clr5));
++	/* channel list, every channel passive: nothing is transmitted */
++	p = put32(wmi_put_tlv(p, TAG_SCAN_CHAN_LIST_CMD, 4), NFREQ);
++	p = wmi_put_tlv(p, TAG_ARRAY_STRUCT, NFREQ * (4 + 24));
++	for (uint32_t i = 0; i < NFREQ; i++) {
++		uint32_t mode = scan_freqs[i] < 4000 ? 1 : 0;
++		uint32_t flags = mode | (1u << 7) | (1u << 11) | (scan_freqs[i] < 4000 ? 0 : (1u << 12));
++		if (scan_freqs[i] >= 5260 && scan_freqs[i] <= 5720) {
++			flags |= 1u << 10;	/* WMI_CHAN_FLAG_DFS: radar channels 52-144 (ath10k chan_radar) */
++		}
++		if (scan_freqs[i] > 4000) {
++			flags &= ~clr5;
++		}
++		c = wmi_put_tlv(p, TAG_CHANNEL, 24);
++		c = put32(c, scan_freqs[i]);
++		c = put32(c, scan_freqs[i]);
++		c = put32(c, 0);
++		c = put32(c, flags);
++		c = put32(c, (40u << 8) | (40u << 16));
++		p = put32(c, 40u << 8);
++	}
++	(void)PE_parse_boot_argn("veuxwlan_scanmode", &scan_mode, sizeof(scan_mode));
++	RLOG("scan: mode %#x (1: no host channel list, 2: no channels in the scan = the firmware's own, 4: no regdomain)",
++	    scan_mode);
++	if ((scan_mode & 4) == 0) {
++		/* ath10k_regd_update (ath10k_start): the regulatory domain before any channel or vdev */
++		uint32_t rd = wmi_eeprom_rd, ctl = 0x10;	/* CTL_FCC */
++		uint8_t r[4 + 24] = {}, *q;
++		(void)PE_parse_boot_argn("veuxwlan_rd", &rd, sizeof(rd));
++		(void)PE_parse_boot_argn("veuxwlan_ctl", &ctl, sizeof(ctl));
++		q = wmi_put_tlv(r, TAG_PDEV_SET_RD_CMD, 24);
++		q = put32(q, 0);			/* pdev */
++		q = put32(q, rd);
++		q = put32(q, rd);
++		q = put32(q, rd);
++		q = put32(q, ctl);
++		(void)put32(q, ctl);
++		bool ok = wmi_send(CMD_PDEV_SET_RD, r, sizeof(r));
++		RLOG("scan: regdomain %#x ctl %#x %s", rd, ctl, ok ? "sent" : "FAILED");
++	}
++	bool a = (scan_mode & 1) ? true : wmi_send(CMD_SCAN_CHAN_LIST, m, (uint32_t)(p - m));
++	{
++		/*
++		 * SERVICE_READY_EXT lists two hardware modes: 0, one PHY with both bands, and 1, DBS
++		 * (phy 0 5 GHz only, phy 1 2.4 GHz only; REG_CHAN_LIST_CC arrives once per phy). In DBS
++		 * a vdev made without a pdev might sit on the 2.4 GHz MAC. Mode 0 is one PHY with both bands. The firmware
++		 * answers mode 0 with status 0 and no transition (it was already there), and 5 GHz
++		 * scans still don't start, so this is off: boot-arg veuxwlan_hwmode=N sends it.
++		 */
++		uint32_t hw = 0xff;
++		(void)PE_parse_boot_argn("veuxwlan_hwmode", &hw, sizeof(hw));
++		if (hw != 0xff) {
++			/* wmi_pdev_set_hw_mode_cmd_fixed_param: pdev (0: the SOC), mode, no band-to-MAC entries */
++			uint8_t h[4 + 12 + 4], *q = wmi_put_tlv(h, TAG_PDEV_SET_HW_MODE, 12);
++			q = put32(q, 0);
++			q = put32(q, hw);
++			q = put32(q, 0);
++			(void)wmi_put_tlv(q, TAG_ARRAY_STRUCT, 0);
++			RLOG("scan: hardware mode %u %s", hw, wmi_send(CMD_PDEV_SET_HW_MODE, h, sizeof(h)) ? "sent" : "FAILED");
++		}
++	}
++	uint8_t v[4 + 20] = {};
++	c = wmi_put_tlv(v, TAG_VDEV_CREATE_CMD, 20);
++	c = put32(c, 0);                            /* vdev 0 */
++	c = put32(c, 2);                            /* station */
++	c = put32(c, 0);
++	memcpy(c, wlan_mac, 6);
++	bool b = wmi_send(CMD_VDEV_CREATE, v, sizeof(v));
++	RLOG("scan: wmi credits %u queue %u after chan list + vdev", ep[wmi_eid].credits, wmiq_tail - wmiq_head);
++	scanning = scan_send_start();
++	RLOG("scan: chan list (%u ch) %s, vdev %s, passive scan %s", NFREQ, a ? "ok" : "FAILED",
++	    b ? "ok" : "FAILED", scanning ? "requested" : "FAILED");
++}
++
++static void
++scan_event(const uint8_t *t, uint32_t len)
++{
++	uint16_t tag;
++	uint32_t e[6];
++	if (len < 4 + 24) {
++		return;
++	}
++	memcpy(&tag, t + 2, 2);
++	if (tag != TAG_SCAN_EVENT) {
++		return;
++	}
++	memcpy(e, t + 4, sizeof(e));
++	if (e[0] == 0x008 || e[0] == 0x100 || e[0] == 0x004) {
++		return;                                 /* foreign channel / exit / bss channel */
++	}
++	if (e[0] == 0x001) {
++		RLOG("scan: STARTED");
++	}
++	if (e[0] == 0x002 || e[0] == 0x040 || e[0] == 0x010) {
++		scanning = false;
++		scans++;
++		api_scans_done++;
++		RLOG("*** scan %u done (event %x): %u networks, %u beacons/probe responses, %u htt msdus ***", scans, e[0], nbss,
++		    scan_frames, htt_msdus);
++		next_scan_ms = scans < 3 ? ms_since(wlfw_t0) + 10000 : 0;
++	}
++}
++
++static void
++scan_mgmt_rx(const uint8_t *t, uint32_t len)
++{
++	uint32_t hdr[6];
++	const uint8_t *f = NULL;
++	uint32_t flen = 0;
++	bool have_hdr = false;
++
++	for (uint32_t o = 0; o + 4 <= len;) {
++		uint16_t l, tag;
++		memcpy(&l, t + o, 2);
++		memcpy(&tag, t + o + 2, 2);
++		if (o + 4 + l > len) {
++			break;
++		}
++		if (tag == TAG_MGMT_RX_HDR && l >= 24 && !have_hdr) {
++			memcpy(hdr, t + o + 4, sizeof(hdr));
++			have_hdr = true;
++		} else if (tag == TAG_ARRAY_BYTE && f == NULL) {
++			f = t + o + 4;
++			flen = l;
++		}
++		o += 4 + l;
++	}
++	if (!have_hdr || f == NULL) {
++		return;
++	}
++	flen = MIN(hdr[4], flen);
++	if (flen >= 24 && (f[0] & 0x0C) == 0 && (f[0] >> 4) != 8 && (f[0] >> 4) != 5) {
++		w_assoc_mgmt_rx(f, flen);		/* auth, assoc response, deauth, disassoc */
++		return;
++	}
++	if (flen < 36 || (f[0] & 0x0C) != 0 || ((f[0] >> 4) != 8 && (f[0] >> 4) != 5)) {
++		return;                                 /* beacons and probe responses only */
++	}
++	scan_frames++;
++	int32_t rssi = (int32_t)hdr[1] - 95;
++	uint32_t chan = hdr[0];
++	char ssid[33] = "";
++	for (uint32_t o = 36; o + 2 <= flen && o + 2 + f[o + 1] <= flen; o += 2 + f[o + 1]) {
++		if (f[o] == 0) {
++			uint32_t n = MIN((uint32_t)f[o + 1], 32u);
++			for (uint32_t i = 0; i < n; i++) {
++				uint8_t ch = f[o + 2 + i];
++				ssid[i] = (ch >= 0x20 && ch != 0x7F) ? (char)ch : '?';
++			}
++			ssid[n] = 0;
++			if (n == 0 || f[o + 2] == 0) {
++				strlcpy(ssid, "<hidden>", sizeof(ssid));
++			}
++		} else if (f[o] == 3 && f[o + 1] == 1) {
++			chan = f[o + 2];
++		}
++	}
++	struct bss *b = NULL;
++	bool fresh = false;
++	for (uint32_t i = 0; i < nbss; i++) {
++		if (memcmp(bss[i].bssid, f + 16, 6) == 0) {
++			b = &bss[i];
++			break;
++		}
++	}
++	if (b == NULL) {
++		if (nbss >= 64) {
++			return;
++		}
++		b = &bss[nbss++];
++		bzero(b, sizeof(*b));
++		memcpy(b->bssid, f + 16, 6);
++		fresh = true;
++	}
++	b->seen++;
++	b->rssi = (int8_t)rssi;
++	b->chan = (uint8_t)chan;
++	b->freq = (uint16_t)(chan == 14 ? 2484 : chan < 14 ? 2407 + 5 * chan : 5000 + 5 * chan);
++	b->last_ms = W_NOW;
++	memcpy(&b->bintval, f + 32, 2);
++	memcpy(&b->capab, f + 34, 2);
++	b->ie_len = (uint16_t)MIN(flen - 36, (uint32_t)sizeof(b->ie));
++	memcpy(b->ie, f + 36, b->ie_len);
++	strlcpy(b->ssid, ssid, sizeof(b->ssid));
++	b->raw_ssid_len = 0;
++	for (uint32_t o = 36; o + 2 <= flen && o + 2 + f[o + 1] <= flen; o += 2 + f[o + 1]) {
++		if (f[o] == 0) {
++			b->raw_ssid_len = (uint8_t)MIN((uint32_t)f[o + 1], 32u);
++			memcpy(b->raw_ssid, f + o + 2, b->raw_ssid_len);
++			break;
++		}
++	}
++	if (!fresh) {
++		return;
++	}
++	/* (step 39) network names say where the phone is: only their length is logged */
++	RLOG("net %2u: %02x:%02x:%02x:**:**:** ch %3u %4d dBm, %s %u-byte name", nbss, b->bssid[0], b->bssid[1],
++	    b->bssid[2], b->chan, b->rssi, b->raw_ssid_len ? "a" : "no (hidden)", b->raw_ssid_len);
++}
++
++/* ---------------- HTT setup (ath10k htt.c, 64-bit, WCN3990; from ios-flame phone/wifi/radio.c, MIT)
++ *
++ * Without the host rx ring the radio receives but no frame reaches the firmware's rx path: no
++ * beacon, no scan result (topaz; ios-flame). So after WMI READY and before the scan: VERSION_REQ ->
++ * VERSION_CONF (or 2 s), FRAG_DESC_BANK_CFG, RX_RING_CFG (host ring of buffer addresses + a
++ * host-written alloc index), AGGR_CFG. All on the HTT endpoint (CE4 up, CE1 down).
++ */
++#define H2T_VERSION_REQ		0
++#define H2T_RX_RING_CFG		2
++#define H2T_AGGR_CFG		5
++#define H2T_FRAG_DESC_BANK_CFG	6
++#define T2H_VERSION_CONF	0x00
++#define HTT_RING_SIZE		256
++#define HTT_BUF_SIZE		2048
++#define HTT_MAX_PENDING_TX	(1024 + 32)
++#define HTT_EXT_DESC_SIZE	72
++/* wcn3990 htt_rx_desc_v2 offsets in 4-byte words */
++#define OFF_ATTENTION		1
++#define OFF_FRAG_INFO		2
++#define OFF_MPDU_START		4
++#define OFF_MSDU_START		7
++#define OFF_MSDU_END		12
++#define OFF_MPDU_END		26
++#define OFF_PPDU_START		27
++#define OFF_PPDU_END		37
++#define OFF_HDR_STATUS		74
++#define OFF_MSDU_PAYLOAD	90
++
++static uint64_t htt_ring_pa, htt_idx_pa, htt_bank_pa, htt_buf_pa;
++static volatile uint64_t *htt_ring;
++static volatile uint32_t *htt_idx;
++static uint8_t *htt_buf;
++static uint32_t htt_alloc, htt_state, htt_msgs;
++static uint8_t *htt_bank;
++static unsigned htt_req_ms;
++
++static bool htt_send(const void *d, uint32_t len) { return htt_eid != 0xFF && htc_send(htt_eid, d, len); }
++static uint8_t *put16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); return p + 2; }
++static uint8_t *put64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); return p + 8; }
++
++static void
++htt_post(uint32_t i)
++{
++	*(volatile uint32_t *)(htt_buf + (uint64_t)i * HTT_BUF_SIZE + 4 * OFF_ATTENTION) = 0;
++	htt_ring[htt_alloc] = htt_buf_pa + (uint64_t)i * HTT_BUF_SIZE;
++	htt_alloc = (htt_alloc + 1) & (HTT_RING_SIZE - 1);
++}
++
++static void
++htt_configure(const char *why)
++{
++	uint8_t m[64] = {}, *p = m;
++
++	htt_state = 2;
++	/* ath10k_htt_send_frag_desc_bank_cfg_64 */
++	*p++ = H2T_FRAG_DESC_BANK_CFG;
++	*p++ = 0;
++	*p++ = 1;					/* num_banks */
++	*p++ = HTT_EXT_DESC_SIZE;
++	p = put64(p, htt_bank_pa);
++	p += 3 * 8;
++	p = put16(p, 0);
++	p = put16(p, HTT_MAX_PENDING_TX - 1);
++	p += 3 * 4;
++	p += 4 + 2 + 2;
++	*p++ = 1;
++	*p++ = 0;
++	bool a = htt_send(m, sizeof(m));
++	/* ath10k_htt_send_rx_ring_cfg_64 */
++	for (uint32_t i = 0; i < HTT_RING_SIZE - 1; i++) {
++		htt_post(i);
++	}
++	uint8_t r[48] = {};
++	p = r;
++	*p++ = H2T_RX_RING_CFG;
++	*p++ = 1;
++	p = put16(p, 0);
++	p = put64(p, htt_idx_pa);
++	p = put64(p, htt_ring_pa);
++	p = put16(p, HTT_RING_SIZE);
++	p = put16(p, HTT_BUF_SIZE);
++	p = put16(p, 0xffff);				/* every frame type, management included */
++	p = put16(p, 0);				/* fw_idx_init_val */
++	p = put16(p, OFF_HDR_STATUS);
++	p = put16(p, OFF_MSDU_PAYLOAD);
++	p = put16(p, OFF_PPDU_START);
++	p = put16(p, OFF_PPDU_END);
++	p = put16(p, OFF_MPDU_START);
++	p = put16(p, OFF_MPDU_END);
++	p = put16(p, OFF_MSDU_START);
++	p = put16(p, OFF_MSDU_END);
++	p = put16(p, OFF_ATTENTION);
++	(void)put16(p, OFF_FRAG_INFO);
++	RMB();
++	*htt_idx = htt_alloc;				/* after the entries */
++	RMB();
++	bool b = htt_send(r, sizeof(r));
++	uint8_t g[4] = { H2T_AGGR_CFG, 64, 3, 0 };
++	bool c = htt_send(g, sizeof(g));
++	RLOG("htt (%s): frag bank %s, rx ring cfg %s (%u buffers), aggr cfg %s", why, a ? "ok" : "FAILED",
++	    b ? "ok" : "FAILED", HTT_RING_SIZE - 1, c ? "ok" : "FAILED");
++	scan_start();
++}
++
++static void
++htt_start(void)
++{
++	uint32_t ring = (HTT_RING_SIZE * 8 + 64 + 0xfff) & ~0xfffu;
++	uint32_t bank = (HTT_MAX_PENDING_TX * HTT_EXT_DESC_SIZE + 0xfff) & ~0xfffu;
++	uint64_t pa = 0;
++	uint8_t *va;
++
++	if (htt_state != 0) {
++		return;
++	}
++	if ((va = (uint8_t *)pool_alloc(ring + bank + (uint64_t)HTT_RING_SIZE * HTT_BUF_SIZE, &pa)) == NULL) {
++		RLOG("htt: no memory, scanning without it");
++		scan_start();
++		return;
++	}
++	htt_ring = (volatile uint64_t *)va;
++	htt_ring_pa = pa;
++	htt_idx = (volatile uint32_t *)(va + HTT_RING_SIZE * 8);
++	htt_idx_pa = pa + HTT_RING_SIZE * 8;
++	htt_bank = va + ring;
++	htt_bank_pa = pa + ring;
++	htt_buf = va + ring + bank;
++	htt_buf_pa = pa + ring + bank;
++	htt_state = 1;
++	htt_req_ms = ms_since(wlfw_t0);
++	uint8_t m[4] = { H2T_VERSION_REQ, 0, 0, 0 };
++	RLOG("htt: VERSION_REQ %s", htt_send(m, sizeof(m)) ? "sent" : "FAILED");
++}
++
++static void
++htt_rx(const uint8_t *p, uint32_t len)
++{
++	static unsigned said;
++	uint8_t type = len ? p[0] : 0xFF;
++	htt_msgs++;
++	if (type == T2H_VERSION_CONF && len >= 3) {
++		RLOG("*** HTT VERSION_CONF %u.%u ***", p[2], p[1]);
++		if (htt_state == 1) {
++			htt_configure("version conf");
++		}
++		return;
++	}
++	if (type == 0x07 && len >= 4) {		/* TX_COMPL_IND */
++		htt_tx_compl(p, len);
++		return;
++	}
++	if (type == 0x12 && len >= 8) {		/* RX_IN_ORD_PADDR_IND (ios-topaz 0125/0129) */
++		uint16_t n;
++		memcpy(&n, p + 6, 2);
++		const uint8_t *d = p + 8;
++		for (uint32_t i = 0; i < n && 8 + (i + 1) * 12 <= len; i++, d += 12) {
++			uint64_t pa;
++			uint16_t mlen;
++			memcpy(&pa, d, 8);
++			if (pa < htt_buf_pa || pa >= htt_buf_pa + (uint64_t)HTT_RING_SIZE * HTT_BUF_SIZE ||
++			    ((pa - htt_buf_pa) % HTT_BUF_SIZE) != 0) {
++				continue;
++			}
++			htt_msdus++;
++			memcpy(&mlen, d + 8, 2);
++			if (mlen <= HTT_BUF_SIZE - 4 * OFF_MSDU_PAYLOAD) {
++				w_rx_native(htt_buf + (pa - htt_buf_pa) + 4 * OFF_MSDU_PAYLOAD, mlen);
++			}
++			htt_post((uint32_t)((pa - htt_buf_pa) / HTT_BUF_SIZE));	/* recycle the same buffer */
++		}
++		RMB();
++		*htt_idx = htt_alloc;
++		RMB();
++		return;
++	}
++	if (said++ < 16) {
++		RLOG("htt: message type %#x, %u bytes", type, len);
++	}
++}
++
++
 +/* ---------------- the radio for the rest of the kernel (ios-topaz 0126/0129/0130, APSL 2.0)
 + *
 + * Kept under topaz's names (topaz_wlan_*) so en0 and Apple80211 (ios-topaz 0900, from HackiOS)
@@ -3894,14 +4495,141 @@ diff --git a/bsd/dev/veux_wlan.c b/bsd/dev/veux_wlan.c
 +	RLOG("join test: net %u, no key", n);
 +	s_join_asked = true;
 +}
- 
- static void
- wmi_rx(const uint8_t *d, uint32_t len)
-@@ -1481,7 +2821,31 @@ radio_poll(void)
- 		RLOG("htt: no VERSION_CONF in 2 s, configuring anyway");
- 		htt_configure("timeout");
- 	}
--	if (scan_started && !scanning && next_scan_ms != 0 && ms_since(wlfw_t0) >= next_scan_ms) {
++
++static void
++wmi_rx(const uint8_t *d, uint32_t len)
++{
++	uint32_t id;
++	if (len < 4) {
++		return;
++	}
++	memcpy(&id, d, 4);
++	id &= 0xFFFFFF;
++	switch (id) {
++	case WMI_EV_SERVICE_AVAILABLE: {
++		uint16_t tag;
++		memcpy(&tag, d + 6, 2);
++		if (len >= 12 + sizeof(wmi_svc_ext) && tag == TAG_SERVICE_AVAILABLE) {
++			memcpy(wmi_svc_ext, d + 12, sizeof(wmi_svc_ext));
++		}
++		break;
++	}
++	case WMI_EV_SERVICE_READY:
++		RLOG("wmi: SERVICE_READY, %u bytes", len);
++		wmi_svc_ready(d + 4, len - 4);
++		if (!wmi_init_sent) {
++			wmi_send_init();
++		}
++		break;
++	case WMI_EV_READY:
++		for (uint32_t o = 4; o + 4 <= len;) {
++			uint16_t l, tag;
++			memcpy(&l, d + o, 2);
++			memcpy(&tag, d + o + 2, 2);
++			if (o + 4 + l > len) {
++				break;
++			}
++			if (tag == TAG_READY_EVENT && l >= 24 + 8 + 4) {
++				memcpy(wmi_mac, d + o + 4 + 24, 6);
++				wmi_ready = true;
++			}
++			o += 4 + l;
++		}
++		RLOG("*** WMI READY (fw MAC %02x:%02x:%02x:%02x:%02x:%02x) ***", wmi_mac[0], wmi_mac[1],
++		    wmi_mac[2], wmi_mac[3], wmi_mac[4], wmi_mac[5]);
++		if (wmi_ready) {
++			htt_start();                        /* the host rx ring first, then the scan (ios-flame) */
++		}
++		break;
++	case WMI_EV_SCAN:
++		scan_event(d + 4, len - 4);
++		break;
++	case 0x5001:				/* VDEV_START_RESP */
++	case 0x6001:				/* PEER_STA_KICKOUT */
++		w_join_event(id, d + 4, len - 4);
++		break;
++	case WMI_EV_MGMT_RX:
++		scan_mgmt_rx(d + 4, len - 4);
++		break;
++	case WMI_EV_HW_MODE_TRANS:
++		RLOG("wmi: *** hardware mode transition ***");
++		wmi_hex("wmi: hwtrans", d, len);
++		break;
++	case WMI_EV_HW_MODE_RESP: {
++		uint32_t st = 0xffff, mode = 0xffff;
++		if (len >= 16) {
++			memcpy(&st, d + 8, 4);
++			memcpy(&mode, d + 12, 4);
++		}
++		RLOG("wmi: *** hardware mode response: status %u, mode %u ***", st, mode);
++		wmi_hex("wmi: hwmode", d, len);
++		break;
++	}
++	case 0x4009:		/* SERVICE_READY_EXT: the hardware modes and each PHY's bands */
++		RLOG("wmi: SERVICE_READY_EXT, %u bytes", len);
++		wmi_hex_n("wmi: svcext", d, len, 1024);
++		break;
++	case WMI_EV_ECHO: {
++		uint32_t v = 0;
++		if (len >= 12) {
++			memcpy(&v, d + 8, 4);
++		}
++		RLOG("wmi: *** ECHO back (%#x): the firmware takes commands ***", v);
++		break;
++	}
++	case WMI_EV_DEBUG_PRINT: {
++		/* a TLV (byte array) holding the firmware's printf text */
++		static unsigned said;
++		char text[160];
++		uint32_t n = len > 8 ? MIN(len - 8, (uint32_t)sizeof(text) - 1) : 0;
++		memcpy(text, d + 8, n);
++		text[n] = 0;
++		for (uint32_t i = 0; i < n; i++) {
++			if (text[i] != 0 && (text[i] < 0x20 || text[i] > 0x7e)) {
++				text[i] = '.';
++			}
++		}
++		if (said++ < 200) {
++			RLOG("fw: %s", text);
++		}
++		break;
++	}
++	case WMI_EV_DEBUG_MESG:
++	case WMI_EV_DIAG_DATA:
++	case WMI_EV_DIAG: {
++		static unsigned said;
++		if (said++ < 24) {
++			RLOG("wmi: firmware log event %#x, %u bytes", id, len);
++			if (said <= 6) {
++				wmi_hex("wmi: fwlog", d, len);
++			}
++		}
++		break;
++	}
++	default: {
++		static unsigned said;
++		if (said++ < 40) {
++			RLOG("wmi: event %#x, %u bytes", id, len);
++			if (said <= 3) {
++				wmi_hex("wmi: event", d, len);
++			}
++		}
++		break;
++	}
++	}
++}
++
++static void
++radio_poll(void)
++{
++	if (!ce_up) {
++		return;
++	}
++	(void)ce_poll();
++	if (htt_state == 1 && ms_since(wlfw_t0) > htt_req_ms + 2000) {
++		RLOG("htt: no VERSION_CONF in 2 s, configuring anyway");
++		htt_configure("timeout");
++	}
 +	if (scan_started && !api_ready) {
 +		if (etxq_lock == NULL) {
 +			etxq_grp = lck_grp_alloc_init("veux-wlan", LCK_GRP_ATTR_NULL);
@@ -3927,18 +4655,88 @@ diff --git a/bsd/dev/veux_wlan.c b/bsd/dev/veux_wlan.c
 +		}
 +	}
 +	if (scan_started && !scanning && next_scan_ms != 0 && ms_since(wlfw_t0) >= next_scan_ms && s_state == S_IDLE) {
- 		next_scan_ms = 0;
- 		scanning = scan_send_start();
- 		RLOG("scan: passive scan %u %s", scans + 1, scanning ? "requested" : "FAILED");
-@@ -1527,7 +2891,7 @@ veux_wlan_thread(void *arg, wait_result_t wr)
- {
- 	(void)arg;
- 	(void)wr;
--	unsigned watch = 180;
++		next_scan_ms = 0;
++		scanning = scan_send_start();
++		RLOG("scan: passive scan %u %s", scans + 1, scanning ? "requested" : "FAILED");
++	}
++}
++
++static void
++radio_summary(void)
++{
++	RLOG("summary: ce rx %u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u/%u, tx %u/%u/%u (full %u/%u/%u); htc ready %d setup %d; wmi init %d "
++	    "ready %d; htt %u msgs; %u scans, %u networks, %u frames", ce[0].rx, ce[1].rx, ce[2].rx, ce[3].rx, ce[4].rx, ce[5].rx,
++	    ce[6].rx, ce[7].rx, ce[8].rx, ce[9].rx, ce[10].rx, ce[11].rx, ce[0].tx, ce[3].tx, ce[4].tx, ce[0].tx_full,
++	    ce[3].tx_full, ce[4].tx_full, htc_ready, htc_setup, wmi_init_sent, wmi_ready, htt_msgs, scans, nbss, scan_frames);
++}
++
++static bool veux_wlan_smmu_done, veux_wlan_smmu_ok;
++
++/* (step 36) Before WLFW powers the chip: the WLAN stream's path through the apps SMMU (kept if the loader left one). */
++bool veux_wlan_prepare(void);
++bool
++veux_wlan_prepare(void)
++{
++	int lvl = 0;
++	(void)PE_parse_boot_argn("veuxwlan", &lvl, sizeof(lvl));
++	if (lvl < 2 || veux_wlan_smmu_done) {
++		return veux_wlan_smmu_ok;
++	}
++	veux_wlan_smmu_done = true;
++	wlfw_t0 = mach_absolute_time();
++	veux_wlan_smmu_ok = radio_smmu();
++	return veux_wlan_smmu_ok;
++}
++
++const uint8_t *veux_wlan_mac(void);
++const uint8_t *
++veux_wlan_mac(void)
++{
++	return wlan_mac;
++}
++
++static void
++veux_wlan_thread(void *arg, wait_result_t wr)
++{
++	(void)arg;
++	(void)wr;
 +	unsigned watch = 0;      /* (step 41) 0: for good, as iOS needs the radio (the Pixel 3 port, 0173) */
- 	(void)PE_parse_boot_argn("veuxwlanwatch", &watch, sizeof(watch));
- 	(void)PE_parse_boot_argn("veuxwlan_nch", &scan_nch, sizeof(scan_nch));
- 	(void)PE_parse_boot_argn("veuxwlan_scanmode", &scan_mode, sizeof(scan_mode));
++	(void)PE_parse_boot_argn("veuxwlanwatch", &watch, sizeof(watch));
++	(void)PE_parse_boot_argn("veuxwlan_nch", &scan_nch, sizeof(scan_nch));
++	(void)PE_parse_boot_argn("veuxwlan_scanmode", &scan_mode, sizeof(scan_mode));
++	delay(100000);          /* (topaz: a CE access right after mission mode hangs the bus) */
++	if (ce_start()) {
++		uint64_t t0 = mach_absolute_time();
++		while (watch == 0 || ms_since(t0) < watch * 1000u) {
++			radio_poll();
++			delay(5000);
++		}
++		radio_summary();
++	}
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* (step 36) Called by WLFW once the chip is in mission mode. */
++void veux_wlan_radio_start(void);
++void
++veux_wlan_radio_start(void)
++{
++	int lvl = 0;
++	(void)PE_parse_boot_argn("veuxwlan", &lvl, sizeof(lvl));
++	if (lvl < 2) {
++		return;
++	}
++	if (!veux_wlan_smmu_ok) {
++		RLOG("no SMMU path for the WLAN stream: copy engines left alone");
++		return;
++	}
++	thread_t t;
++	if (kernel_thread_start(veux_wlan_thread, NULL, &t) == KERN_SUCCESS) {
++		thread_deallocate(t);
++	}
++}
++#endif /* ARM64_BOARD_CONFIG_VEUX */
 diff --git a/bsd/sys/redwood_input.h b/bsd/sys/redwood_input.h
 new file mode 100644
 --- /dev/null
@@ -4405,15 +5203,137 @@ new file mode 100644
 +	}
 +	controller->release();
 +}
-diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
---- a/iokit/conf/files.arm64
-+++ b/iokit/conf/files.arm64
-@@ -16,6 +16,8 @@ iokit/Kernel/arm/VeuxWatchdog.cpp                               optional iokitcp
- iokit/Kernel/arm/VeuxSurface.cpp                                optional iokitcpp
- iokit/Kernel/arm/VeuxFramebuffer.cpp                            optional iokitcpp
- iokit/Kernel/arm/VeuxIPAppender.cpp                             optional iokitcpp
-+iokit/Kernel/arm/RedwoodWLAN.cpp                                 optional iokitcpp
-+iokit/Kernel/arm/MiniIONetworkStack.cpp                          optional iokitcpp
- iokit/Kernel/arm/VeuxBattery.cpp                                optional iokitcpp
- iokit/Kernel/arm/VeuxGPU.cpp                                    optional iokitcpp
- iokit/Kernel/arm/VeuxHakiosGPU.cpp                              optional iokitcpp
+diff --git a/iokit/Kernel/arm/VeuxIPAppender.cpp b/iokit/Kernel/arm/VeuxIPAppender.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/VeuxIPAppender.cpp
+@@ -0,0 +1,129 @@
++/*
++ * (step 34) From the Pixel 3 port's 0199 (andyleenz/pixel3-ios, MIT), renamed for veux: the same CommCenter SIGSEGV
++ * every ~15 s here (k110, 13/12/2026), once CommCenter-noncellular was kept for auto-lock. veuxpdp=0 leaves it out.
++ *
++ * MiniIPAppender: a stand-in for AppleIPAppender, the cellular packet-data (PDP) driver that
++ * CommCenter reaches through ApplePDPHelper.framework.
++ *
++ * CommCenter runs in its no-baseband form (the job Wi-Fi-only iPads run; tools/veux-root-tweaks.py
++ * keeps it), but still makes an ApplePDPHelperInterface. Without an AppleIPAppender service the
++ * interface stays half made ("Could not find %s service"), and its first callStructMethod locks
++ * a mutex through a NULL pointer: CommCenter dies with SIGSEGV and launchd starts it again,
++ * every few seconds.
++ *
++ * So: the service, a user client that can be opened, and a refusal of every method
++ * (kIOReturnUnsupported: "ApplePDPHelper: Performing '...' failed"). veuxpdp=0 leaves it out.
++ * CommCenter still aborts later, on its baseband path ("Unable to communicate with AppleBaseband
++ * driver"); this only removes the SIGSEGV.
++ */
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <pexpert/pexpert.h>
++#include <sys/systm.h>
++#include <sys/proc.h>
++
++extern "C" void VeuxIPAppenderStart(void);
++
++class AppleIPAppender : public IOService
++{
++	OSDeclareDefaultStructors(AppleIPAppender);
++
++public:
++	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleIPAppender, IOService);
++
++bool
++AppleIPAppender::start(IOService * provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "AppleIPAppenderUserClient");
++	registerService();
++	return true;
++}
++
++class AppleIPAppenderUserClient : public IOUserClient
++{
++	OSDeclareDefaultStructors(AppleIPAppenderUserClient);
++
++public:
++	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * arguments,
++	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleIPAppenderUserClient, IOUserClient);
++
++static unsigned gIPAOpens, gIPACalls;
++
++bool
++AppleIPAppenderUserClient::start(IOService * provider)
++{
++	char who[32] = "?";
++
++	if (!IOUserClient::start(provider)) {
++		return false;
++	}
++	if (gIPAOpens++ < 4) {
++		proc_selfname(who, sizeof(who));
++		IOLog("VEUX PDP: AppleIPAppender opened by %s\n", who);
++	}
++	return true;
++}
++
++IOReturn
++AppleIPAppenderUserClient::clientClose(void)
++{
++	if (!isInactive()) {
++		terminate();
++	}
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleIPAppenderUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * arguments,
++    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference)
++{
++	IOReturn ret = kIOReturnUnsupported;
++
++	if (gIPACalls++ < 16) {
++		IOLog("VEUX PDP: method %u (scalars in %u, struct in %u, out %u): %s\n", selector,
++		    arguments ? arguments->scalarInputCount : 0,
++		    arguments ? arguments->structureInputSize : 0, arguments ? arguments->structureOutputSize : 0,
++		    "unsupported");
++	}
++	return ret;
++}
++
++/* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
++
++void
++VeuxIPAppenderStart(void)
++{
++	int on = 1;
++	(void)PE_parse_boot_argn("veuxpdp", &on, sizeof(on));
++	if (!on) {
++		return;
++	}
++	IOService * resources = IOService::getResourceService();
++	AppleIPAppender * ipa = OSTypeAlloc(AppleIPAppender);
++
++	if (resources == NULL || ipa == NULL || !ipa->init() || !ipa->attach(resources)) {
++		OSSafeReleaseNULL(ipa);
++		IOLog("VEUX PDP: cannot create AppleIPAppender\n");
++		return;
++	}
++	if (!ipa->start(resources)) {
++		ipa->detach(resources);
++	} else {
++		IOLog("VEUX PDP: AppleIPAppender published (every method unsupported; veuxpdp=0 leaves it out)\n");
++	}
++	ipa->release();
++}

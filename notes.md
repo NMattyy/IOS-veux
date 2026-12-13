@@ -4,6 +4,37 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 13/12/2026 evening (k117-k121): Wi-Fi joins, Safari on Metal, 20 fps, patches merged
+
+- **Wi-Fi joins (k117):** with `veuxwlan=2` the user joined their WPA2 network from Settings (the password typed on
+  the phone only): auth, association, the 4-way handshake, keys in, en0 up, and Safari loaded pages. The radio needs
+  about 3 minutes after boot (the modem starts first). 2.4 GHz only. Settings lists only the joined network: the radio
+  hears 5-7 and wifid reads them all after each scan (k119, k121: logged without names or addresses, -55 to -94 dBm),
+  so iOS drops the others; the floor given to wifid (-80 dBm) is the first suspect (`veuxwlanfloor`, not checked yet).
+- **Active scans (k119, evening step 46):** no more networks than passive ones, and Bluetooth on the same chip got
+  much worse (devices connected late or not at all). Passive again by default (step 49). k121: the user's headphones
+  connect, but play no sound while Wi-Fi is joined.
+- **Safari on Metal (k117):** pages were black, because ArcturusEngine shows its Metal device only to the window
+  server; with `metal_procs=com.apple.WebKit.GPU` they draw, with light artifacts (the user). Cause: the GPU's 1 GiB of
+  addresses, shared by every client, ran out ("GPU addresses full", textures refused with 0xe00002be), as each of
+  backboardd's frames took 13.9 MB of it. Evening step 45 gives scanout-pool surfaces to the GPU at their physical
+  address (the identity range of its tables), so they use none. Not confirmed by the user yet.
+- **Zero-copy for every frame (k117):** 717 flips, 0 copies in a minute (the 22-buffer pool from step 42).
+- **lskdd (k117):** FairPlay's lskdd exited with -42660 about once a second once the network was up (674 times in
+  k117), and launchd restarted it each time. Removed from the phone's launchd.plist (backup
+  `launchd.plist.before-lskdd`) and by `tools/veux-root-tweaks.py`; k119: not started once.
+- **Auto-lock (k119):** the user: it works.
+- **Screen off (evening step 47):** the CPU fade (about 1 frame a second, the user) is gone: black at once.
+- **20 fps (k121, evening step 48):** backboardd polls SwapWait (flags bit 31) twice a frame, and each poll slept
+  until the frame was shown: 4 ms each, about 8 ms of every frame (k119: 16.3 frames a second). Polls now answer at
+  once, as IOMFB does (the Pixel 3 port's 0159). k121: 20.5-20.7 frames a second over a minute of use; polls 1724-2256
+  free, 4823-9572 busy. Still: backboardd makes a new 1125x2436 surface every frame (1365-1580 a minute), the
+  presenter waited for the GPU on 733-877 frames a minute (7.7-11.5 ms on average), and the latch takes ~4.9 ms. The
+  user's video (k119): rows doubled now and then while scrolling, and about 2 s of black before the lock screen
+  after a press.
+- **Patches merged:** evening steps 0021-0049 went into their components, and Wi-Fi is component 0021 (Wi-Fi and
+  networking). The 21 patches give the same tree as k121's source.
+
 ## 13/12/2026 afternoon (k109-k116): Wi-Fi scans and iOS's wifid runs, auto-lock, why frames are copied
 
 - **Auto-lock (k110):** the screen dims and turns off by itself once CommCenter-noncellular is back in launchd.plist

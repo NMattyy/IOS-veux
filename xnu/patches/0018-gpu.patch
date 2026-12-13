@@ -2039,7 +2039,7 @@ diff --git a/iokit/Kernel/arm/VeuxHakiosGPU.cpp b/iokit/Kernel/arm/VeuxHakiosGPU
 new file mode 100644
 --- /dev/null
 +++ b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
-@@ -0,0 +1,862 @@
+@@ -0,0 +1,952 @@
 +/*
 + * HakiosGPU on veux: the Adreno 619 for programs, with the interface of Linux's msm DRM driver the
 + * way HakiOS's kernel offers it (oosexgang/hakios-xnu-kernel, drivers/iokit/BoardGPU.cpp), so that
@@ -2290,7 +2290,36 @@ new file mode 100644
 +/* (xnu 0042) a minute's cache maintenance and waits, on the log: where a frame's time goes */
 +static uint32_t hk_clean_all;           /* veuxgpucleanall=1: every used buffer after every wait, as before 0042 */
 +static uint32_t hk_seed_skip = 1;       /* (xnu 0046) veuxgpuseedskip=0: clean surfaces on every submit, as before */
-+static uint64_t hk_stat_skip_bytes;
++static uint64_t hk_stat_skip_bytes, hk_stat_surf_bytes, hk_stat_gem_bytes, hk_stat_gem_big;
++/*
++ * (step 43) Surfaces in the display's scanout pool are never cleaned: their memory is outside the RAM XNU manages
++ * (no cacheable alias in the physmap) and every view of it, the program's, the kernel's (kernelAddress) and the
++ * display's, is write-combined, so no cache line can hold their data. k116: each of backboardd's new frame surfaces
++ * (one a frame with Metal) was cleaned at its first submit, ~13 MB a frame. veuxgpupoolclean=1: cleaned as before.
++ */
++static uint64_t hk_stat_pool_bytes;
++/*
++ * (step 44) veuxgpugembig=N (MB, 0 = off, the default): Arcturus's own buffers of N MB or more are not cleaned at
++ * submit or after a wait. k117: its largest is 11 MB (a whole-screen picture's worth), cleaned every submit, while
++ * skipping all of them (step 37) stopped the GPU: its command streams are small. A test, off unless asked.
++ */
++static uint32_t hk_gem_big_mb = 0;
++static uint64_t hk_stat_gembig_bytes;
++static int hk_pool_clean = 0;
++/*
++ * (step 28) Arcturus's buffers the program never mapped (render targets and the like: only the GPU touches them) are
++ * not cleaned at submit nor at wait. k106 (13/12/2026): 25 GB a minute of Arcturus's own buffers cleaned at submit,
++ * 2.7 times the surfaces, for 13 fps. veuxgpumapskip=0: clean them as before.
++ */
++static int hk_map_skip = 1;
++/*
++ * (step 37) veuxgpugemclean=0: Arcturus's own buffers are not cleaned at submit nor at wait at all. The program maps
++ * them write-combined (clientMemoryForType), so its writes do not sit in the CPU's caches; only the kernel's cached
++ * view could hold lines, and the kernel does not write them after creation. k106-k108: 25-31 GB a minute of them
++ * cleaned at submit. Default 1 (cleaned, as before) until a boot shows no damage.
++ */
++static int hk_gem_clean = 1;
++static uint64_t hk_stat_gpuonly_bytes;
 +static uint64_t hk_stat_t0, hk_stat_submits, hk_stat_waits, hk_stat_submit_bytes, hk_stat_wait_bytes;
 +static uint64_t hk_stat_submit_abs, hk_stat_wait_abs, hk_stat_clean_abs;
 +static uint32_t hk_stat_lines;
@@ -2311,6 +2340,10 @@ new file mode 100644
 +		hk_stat_t0 = now;
 +		(void)PE_parse_boot_argn("veuxgpucleanall", &hk_clean_all, sizeof(hk_clean_all));
 +		(void)PE_parse_boot_argn("veuxgpuseedskip", &hk_seed_skip, sizeof(hk_seed_skip));
++		(void)PE_parse_boot_argn("veuxgpumapskip", &hk_map_skip, sizeof(hk_map_skip));
++		(void)PE_parse_boot_argn("veuxgpugemclean", &hk_gem_clean, sizeof(hk_gem_clean));
++		(void)PE_parse_boot_argn("veuxgpupoolclean", &hk_pool_clean, sizeof(hk_pool_clean));
++		(void)PE_parse_boot_argn("veuxgpugembig", &hk_gem_big_mb, sizeof(hk_gem_big_mb));
 +		return;
 +	}
 +	if (hk_us(now - hk_stat_t0) < 60000000ull) {
@@ -2322,9 +2355,13 @@ new file mode 100644
 +		    "then caches %llu MB, %llu us each; %llu MB of unchanged surfaces not cleaned\n", hk_stat_submits, hk_stat_submit_bytes >> 20,
 +		    hk_us(hk_stat_submit_abs) / hk_stat_submits, hk_stat_waits, hk_us(hk_stat_wait_abs) / hk_stat_waits,
 +		    hk_stat_wait_bytes >> 20, hk_us(hk_stat_clean_abs) / hk_stat_waits, hk_stat_skip_bytes >> 20);
++		IOLog("VEUX HKGPU: last 60 s at submit: %llu MB of surfaces the CPU wrote, %llu MB of Arcturus's own buffers "
++		    "(largest %llu KB); %llu MB of GPU-only buffers not cleaned; %llu MB of scanout-pool surfaces not cleaned; %llu MB of big buffers not cleaned\n", hk_stat_surf_bytes >> 20, hk_stat_gem_bytes >> 20,
++		    hk_stat_gem_big >> 10, hk_stat_gpuonly_bytes >> 20, hk_stat_pool_bytes >> 20, hk_stat_gembig_bytes >> 20);
 +	}
 +	hk_stat_t0 = now;
 +	hk_stat_submits = hk_stat_waits = hk_stat_submit_bytes = hk_stat_wait_bytes = hk_stat_skip_bytes = 0;
++	hk_stat_surf_bytes = hk_stat_gem_bytes = hk_stat_gem_big = hk_stat_gpuonly_bytes = hk_stat_pool_bytes = hk_stat_gembig_bytes = 0;
 +	hk_stat_submit_abs = hk_stat_wait_abs = hk_stat_clean_abs = 0;
 +}
 +
@@ -2337,6 +2374,8 @@ new file mode 100644
 +		uint32_t cleanFence;    /* (xnu 0042) the fence this buffer's caches were last made good after (0: never) */
 +		uint32_t cleanSeed;     /* (xnu 0046) a surface's seed when its caches were last made good */
 +		bool seedValid;         /* (xnu 0046) cleanSeed is set */
++		bool identity;          /* (step 45) a scanout-pool surface reached at its physical address: nothing mapped */
++		bool cpuMapped;         /* (step 28) mapped into the program at least once: the CPU may write or read it */
 +		uintptr_t kva;          /* the kernel's view, for cache maintenance (0: none) */
 +		VeuxSurface *surf;      /* held while the buffer lives (a surface's buffer) */
 +		bool stale;             /* let go by reclaim(): the handle stays taken until the client closes it */
@@ -2393,8 +2432,11 @@ new file mode 100644
 +		(void)veux_gpu_wait(b->fence, 2000);
 +		IOLockLock(gHkLock);
 +	}
-+	(void)veux_gpu_unmap(b->va, b->size);
-+	hkVaFree(b->va, b->size);
++	if (!b->identity) {
++		(void)veux_gpu_unmap(b->va, b->size);
++		hkVaFree(b->va, b->size);
++	}
++	b->identity = false;
 +	OSSafeReleaseNULL(b->md);
 +	OSSafeReleaseNULL(b->surf);
 +	b->kva = 0;
@@ -2609,8 +2651,34 @@ new file mode 100644
 +	}
 +	uint32_t slot;
 +	uint64_t va;
-+	bool mapped = mapPages(surf->memory, size, false, &slot, &va);
-+	if (!mapped && slot < HK_BUFFERS) {
++	bool mapped = false, identity = false;
++	/*
++	 * (step 45) A scanout-pool surface (0xd0400000-0xe6400000) lies in the GPU tables' identity range (0x80000000 up,
++	 * veux_gpu.c): the GPU reaches it at its physical address, so nothing is mapped and no GPU address space is used.
++	 * k117 with Safari drawing too: "GPU addresses full", textures refused (0xe00002be) and small artifacts, as each of
++	 * backboardd's frames took 13.9 MB of the 1 GiB. veuxgpupoolid=0: mapped as before.
++	 */
++	static int pool_identity = -1;
++	if (pool_identity < 0) {
++		int v = 1;
++		(void)PE_parse_boot_argn("veuxgpupoolid", &v, sizeof(v));
++		pool_identity = v ? 1 : 0;
++	}
++	uint64_t ppa = pool_identity ? veux_surface_pool_pa(surf) : 0;
++	if (ppa >= 0x80000000ull && ppa + size <= 0x400000000ull) {
++		slot = HK_BUFFERS;
++		for (uint32_t i = 0; i < HK_BUFFERS && !fClosed; i++) {
++			if (fBuf[i].md == NULL && !fBuf[i].stale) {
++				slot = i;
++				break;
++			}
++		}
++		va = ppa;
++		mapped = identity = slot < HK_BUFFERS;
++	} else {
++		mapped = mapPages(surf->memory, size, false, &slot, &va);
++	}
++	if (!mapped && !identity && slot < HK_BUFFERS) {
 +		uint32_t n = reclaim();
 +		if (n > 0) {
 +			mapped = mapPages(surf->memory, size, false, &slot, &va);
@@ -2632,6 +2700,7 @@ new file mode 100644
 +	fBuf[slot].flags = 0;
 +	fBuf[slot].fence = 0;
 +	fBuf[slot].seedValid = false;
++	fBuf[slot].identity = identity;
 +	fCount++;
 +	IOLockUnlock(gHkLock);
 +	r->handle = slot + 1;
@@ -2719,11 +2788,25 @@ new file mode 100644
 +			 * a submit, 2 ms, mostly the window server's surfaces the GPU only reads again.
 +			 */
 +			uint32_t seed = b->surf != NULL ? veux_surface_seed_now(b->surf) : 0;
-+			if (hk_seed_skip && b->surf != NULL && b->seedValid && seed == b->cleanSeed) {
++			if ((hk_map_skip && b->surf == NULL && !b->cpuMapped) || (!hk_gem_clean && b->surf == NULL)) {
++				hk_stat_gpuonly_bytes += b->size;
++			} else if (!hk_pool_clean && b->surf != NULL && b->surf->poolSlot != 0) {
++				hk_stat_pool_bytes += b->size;          /* (step 43) */
++			} else if (hk_gem_big_mb != 0 && b->surf == NULL && b->size >= ((uint64_t)hk_gem_big_mb << 20)) {
++				hk_stat_gembig_bytes += b->size;        /* (step 44) */
++			} else if (hk_seed_skip && b->surf != NULL && b->seedValid && seed == b->cleanSeed) {
 +				hk_stat_skip_bytes += b->size;
 +			} else {
 +				flush_dcache((vm_offset_t)b->kva, (unsigned)b->size, 0);
 +				hk_stat_submit_bytes += b->size;
++				if (b->surf != NULL) {
++					hk_stat_surf_bytes += b->size;          /* (step 24) a surface the CPU wrote */
++				} else {
++					hk_stat_gem_bytes += b->size;           /* (step 24) Arcturus's own buffer */
++					if (b->size > hk_stat_gem_big) {
++						hk_stat_gem_big = b->size;
++					}
++				}
 +				b->cleanSeed = seed;
 +				b->seedValid = b->surf != NULL;
 +			}
@@ -2830,7 +2913,9 @@ new file mode 100644
 +			for (uint32_t i = 0; fBuf && i < HK_BUFFERS; i++) {
 +				Buffer *b = &fBuf[i];
 +				if (b->md != NULL && b->kva != 0 && b->fence != 0 && (int32_t)(r->fence - b->fence) >= 0 &&
-+				    (hk_clean_all || b->cleanFence != b->fence)) {
++				    (hk_clean_all || b->cleanFence != b->fence) && !(hk_map_skip && b->surf == NULL && !b->cpuMapped) &&
++				    !(!hk_gem_clean && b->surf == NULL) && !(!hk_pool_clean && b->surf != NULL && b->surf->poolSlot != 0) &&
++				    !(hk_gem_big_mb != 0 && b->surf == NULL && b->size >= ((uint64_t)hk_gem_big_mb << 20))) {
 +					uint32_t seed = b->surf != NULL ? veux_surface_seed_now(b->surf) : 0;
 +					flush_dcache((vm_offset_t)b->kva, (unsigned)b->size, 0);
 +					if (b->surf != NULL && b->seedValid) {
@@ -2894,6 +2979,11 @@ new file mode 100644
 +		IOLockUnlock(gHkLock);
 +		return kIOReturnBadArgument;
 +	}
++	if (!b->cpuMapped && b->kva) {
++		/* (step 28) used by the GPU alone until now: drop any line the kernel's view may hold before the CPU reads */
++		flush_dcache((vm_offset_t)b->kva, (unsigned)b->size, 0);
++	}
++	b->cpuMapped = true;
 +	b->md->retain();
 +	*memory = b->md;
 +	IOLockUnlock(gHkLock);

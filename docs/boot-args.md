@@ -90,7 +90,7 @@ The GPU is the Adreno 619; Metal on it is HakiOS's Arcturus engine (`userland/ve
 | --- | --- | --- |
 | `veuxmetal=1` | 0 | the kernel names Arcturus as the GPU's Metal plug-in (IOAcceleratorES `MetalPluginName`) |
 | `metal_ws=1` | 0 | backboardd (the window server) draws iOS's interface with Metal; needs `veuxmetal=1` |
-| `metal_procs=LIST` | — | the other processes (comma separated) the plug-in shows its device to, for tests (`veuxm` for `userland/veuxmtl`) |
+| `metal_procs=LIST` | — | the other processes (comma separated) the plug-in shows its device to. `com.apple.WebKit.GPU`: Safari's pages drawn through Metal (k117; without it they stay black on Metal). `veuxm` for `userland/veuxmtl` |
 | `metal_fps=1` | 0 | the plug-in logs frame timings |
 | `veuxfbwait=0` | 1 | the display's SwapWait answers at once instead of waiting until the frame is on the panel (xnu 0032; without the wait, Metal showed black frames and bands) |
 | `veuxbbpair=0` | 1 | do not restart SpringBoard when backboardd crashes (xnu 0031; without it, edge gestures stop working after a backboardd restart) |
@@ -101,6 +101,15 @@ The GPU is the Adreno 619; Metal on it is HakiOS's Arcturus engine (`userland/ve
 | `veuxfbgpuwait=0` | 1 | copy a frame without waiting for the GPU first (artifacts) |
 | `veuxfbcopythreads=N` | 4 | threads sharing the copy to the panel (1-8) |
 | `veuxfbinval=0` | 1 | the copy does not make its source rows good first |
+| `veuxfbflip=1` | 0 | the display shows backboardd's frames directly from a 22-buffer scanout pool (16 MiB each from 0xd0400000), with no CPU copy (k117: every frame) |
+| `veuxfbpoll=0` | 1 | SwapWait polls wait until the frame is shown instead of answering at once (before xnu 0013's evening step 48; k119: 16 fps, k121: 20.5) |
+| `veuxfbfade=1` | 0 | the old screen-off fade, done by the CPU at about 1 frame a second |
+| `veuxpoolzero=1` | 0 | clear a scanout-pool buffer at every take, not only on first use |
+| `veuxgpupoolid=0` | 1 | map scanout-pool surfaces into the GPU's tables instead of using their physical address (they then take GPU address space) |
+| `veuxgpupoolclean=1` | 0 | clean scanout-pool surfaces' caches at submit, as other surfaces |
+| `veuxgpumapskip=0` | 1 | clean GPU buffers the program never mapped too |
+| `veuxgpugemclean=0` | 1 | do not clean Arcturus's own buffers. k113: the GPU stopped within two minutes: do not use |
+| `veuxgpugembig=N` | 0 | do not clean Arcturus's own buffers of N MB or more (not tried yet) |
 | `veuxfbuuid=1` | 0 | give the display and the touch screen a UUID (xnu 0027, 0028). With it iOS gets no touch at all: only for tests |
 
 ### Development and tests
@@ -124,6 +133,12 @@ These are for working on the port; a normal boot does not need them.
 | `veuxrmtfspa=ADDR` | 0xc6000000 | with the modem: where the rmtfs shared buffer goes when no contiguous memory below 4 GiB is free (the modem uses 32-bit addresses) |
 | `veuxtftpblk=N` | 1024 | the largest TFTP block given to the modem (8-4096) |
 | `veuxwlan=1` | 0 | with the modem: drive the WLAN firmware's WLFW service when it comes up (host caps, MSA, board data from modem_a, mission mode) |
+| `veuxwlan=2` | 0 | also the radio and iOS's Wi-Fi: copy engines, scans, the station (WPA2 in the kernel), en0 and wifid's calls. Ready about 3 minutes after boot (the modem starts first). k117: joins a WPA2 network from Settings |
+| `veuxwlanactive=1` | 0 | with `veuxwlan=2`: active scans (probe requests). k119: no more networks than passive, and Bluetooth much worse |
+| `veuxwlanfloor=-N` | -80 | with `veuxwlan=2`: the weakest signal (dBm) wifid is told is worth joining |
+| `veuxwlanwatch=N` | 0 | with `veuxwlan=2`: stop driving the radio after N seconds (0: never) |
+| `veuxwlan_nch=N` | 13 | with `veuxwlan=2`: how many channels a scan covers (the 2.4 GHz ones first; above 13, 5 GHz, untested here) |
+| `veuxpdp=0` | 1 | do not publish the AppleIPAppender stand-in (CommCenter then crashes in its packet-data helper) |
 | `veuxwlanmsa=1` | 0 | with `veuxwlan=1`: assign the MSA region to the modem and WLAN through TrustZone (mainline does not on SM6375) |
 | `veuxtorch=N` | 0 | torch tests 30 s after boot: 1 lights it for 3 s; 2 only scans the camera bus |
 | `veuxrpm=N` | 0 | RPM memory reads: 1 and 2 freeze the phone (still being studied) |

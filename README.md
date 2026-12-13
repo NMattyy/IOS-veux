@@ -17,12 +17,12 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 | --- | --- |
 | Boot to the lock screen and the Home Screen | Works; the first boot of a new root takes ~15-25 min, later boots about a minute (k95, 13/12/2026: SpringBoard starts 7.6 s after the kernel, the bootloader takes about 1 s) |
 | CPU | All 8 cores at full speed with `cpus=8` (2.2 GHz A78, 1.8 GHz A55), with a temperature limit |
-| GPU (Adreno 619), Metal | In progress: with `veuxmetal=1 metal_ws=1` iOS's interface is drawn by the GPU through Metal (HakiOS's Arcturus engine, `ARCTURUS=1` in the root build): lock screen, Control Center, Home Screen and Settings, no artifacts since k95 (seen by the user). 13-20 frames a second (k97-k100, the kernel's own count; the user: slightly smoother): the GPU runs at 532 MHz (`veuxgpumhz`), and each frame is still copied to the panel by the CPU (about 5 ms) after the GPU's work (about 11 ms). Apps other than the window server still draw in software. Without the boot-args the CPU draws everything, as before |
-| Wi-Fi, Modem | In progress: the modem boots (`veuxmodem=1`), reads its EFS (read-only, in RAM) and runs the WLAN firmware. With `veuxwlan=2` the kernel brings the radio up and scans (5-7 networks heard, k113), and iOS's wifid runs and talks to the driver (k116). Joining a network from Settings is not tried yet. Mobile data and calls: not working |
-| Display | Works, brightness and auto-lock too (k110); auto-brightness doesn't. 13-20 fps: most frames are still copied by the CPU; showing backboardd's frames directly (`veuxfbflip=1`) works for a quarter of them (k112), all of them is in progress |
+| GPU (Adreno 619), Metal | In progress: with `veuxmetal=1 metal_ws=1` iOS's interface is drawn by the GPU through Metal (HakiOS's Arcturus engine, `ARCTURUS=1` in the root build): lock screen, Control Center, Home Screen and Settings, no artifacts since k95 (seen by the user). About 20 frames a second in use (k121, 13/12/2026, the kernel's own count: 20.5-20.7 a second over a minute; the user: "20 fps at most"): the GPU runs at 532 MHz (`veuxgpumhz`), and with `veuxfbflip=1` the display shows backboardd's frames directly, with no CPU copy (k117: 717 flips, 0 copies). Safari draws through Metal with `metal_procs=com.apple.WebKit.GPU` (k117: pages show, with light artifacts that came from the GPU running out of addresses; the fix, xnu 0018, is not confirmed yet). Other apps still draw in software. Without the boot-args the CPU draws everything, as before |
+| Wi-Fi, Modem | In progress: the modem boots (`veuxmodem=1`), reads its EFS (read-only, in RAM) and runs the WLAN firmware. With `veuxwlan=2` the kernel brings the radio up and scans (5-7 networks heard, k113), and iOS's wifid runs and talks to the driver (k116). The user joined their WPA2 network from Settings and Safari loaded pages (k117). 2.4 GHz only (no 5 GHz yet), and Settings lists only the joined network although the radio hears 5-7 (k119). Mobile data and calls: not working |
+| Display | Works, brightness and auto-lock too (k110, k119); auto-brightness doesn't. About 20 fps (k121): with `veuxfbflip=1` every frame of backboardd's is shown directly, with no CPU copy (k117); turning the screen on and off is still rough (the user's video, k119) |
 | Touch (Goodix GT9896) | Works |
 | Buttons (Power, Volume up, Volume down) | Work |
-| Bluetooth (Qualcomm WCN39xx) | Works: pairs with a phone and with headphones, which play audio (on by default, `veuxbt=0` turns it off). When the controller is up the kernel restarts SpringBoard once, so that the Control Center toggle works (a short restart during boot is normal) |
+| Bluetooth (Qualcomm WCN39xx) | Works: pairs with a phone and with headphones, which play audio (on by default, `veuxbt=0` turns it off). When the controller is up the kernel restarts SpringBoard once, so that the Control Center toggle works (a short restart during boot is normal). With Wi-Fi on (`veuxwlan=2`), devices connected late or not at all while scans were active (k119); with passive scans headphones connect, but play no sound while Wi-Fi is joined (k121) |
 | Battery level, Charging | Battery level and charger state work; normal charging works, fast charging doesn't |
 | Camera | Not working |
 | Sound, Mic | In progress: Bluetooth headphones play; the phone's own speaker and mic are not done |
@@ -160,7 +160,10 @@ from its vendor partition ([docs/shim.md](docs/shim.md)), never from this reposi
 | `veuxrtcoffset=N` | your phone's clock offset, so iOS starts with the right date ([Date and time](#date-and-time)) |
 | `veuxsh=1` | the USB command server for `tools/veuxsh.py` (needs a root built with `VEUXSH=1`) |
 | `veuxdebug=1` | a detailed log (see step 7) |
-| `veuxmodem=1` | starts the modem: for development only, it currently crashes the phone |
+| `veuxmodem=1` | starts the modem (needed for Wi-Fi) |
+| `veuxwlan=2` | Wi-Fi: the radio and iOS's Wi-Fi (needs `veuxmodem=1`; ready about 3 minutes after boot) |
+| `veuxfbflip=1` | the display shows backboardd's frames directly, with no CPU copy |
+| `metal_procs=com.apple.WebKit.GPU` | Safari's pages drawn through Metal too (with `veuxmetal=1 metal_ws=1`); without it they stay black on Metal |
 
 ### 5. The iOS root
 

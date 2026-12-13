@@ -845,7 +845,7 @@ diff --git a/bsd/dev/veux_ufs.c b/bsd/dev/veux_ufs.c
 new file mode 100644
 --- /dev/null
 +++ b/bsd/dev/veux_ufs.c
-@@ -0,0 +1,907 @@
+@@ -0,0 +1,922 @@
 +/*
 + * VEUX internal UFS root device.
 + *
@@ -1588,6 +1588,21 @@ new file mode 100644
 +	veux_gpu_init();
 +	veux_torch_init();
 +	veux_thermal_init();
++	{
++		/* (step 34) AppleIPAppender stand-in for CommCenter (iokit/Kernel/arm/VeuxIPAppender.cpp) */
++		extern void VeuxIPAppenderStart(void);
++		VeuxIPAppenderStart();
++		{
++			/* (step 41) veuxwlan=2: the network stack, en0 and Apple80211 for wifid (bsd/dev/topaz_sta.c); en0 comes
++			 * up once the radio is ready, minutes later */
++			int wl = 0;
++			(void)PE_parse_boot_argn("veuxwlan", &wl, sizeof(wl));
++			if (wl >= 2) {
++				extern void topaz_sta_init(void);
++				topaz_sta_init();
++			}
++		}
++	}
 +	return 0;
 +}
 +
