@@ -4,7 +4,7 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
-## 14/12/2026 night: Wi-Fi research and the next steps prepared (no phone tests)
+## 13/12/2026 morning (after k101): Wi-Fi research and the next steps prepared (no phone tests)
 
 Nobody could put the phone in fastboot this night, so nothing was tried on it; k101 stayed up, quiet.
 

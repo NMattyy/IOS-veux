@@ -3,7 +3,7 @@
 Open-source ports that have already done what this one still needs, and the SM6375 values to use with them.
 "Seen" means a log, photo or video of this phone. Everything else here is reading, not a result.
 
-Last updated 14 December 2026.
+Last updated 13 December 2026.
 
 ## Wi-Fi
 
