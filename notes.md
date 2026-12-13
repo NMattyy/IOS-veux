@@ -4,6 +4,18 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 13/12/2026 (k85): backboardd on Metal swaps 'b3a8' surfaces and draws nothing
+
+- k85 (0021) with `veuxmetal=1 metal_ws=1` and, for backboardd only, CA_ALWAYS_RENDER, CA_DISABLE_DISPLAY_IDLE and
+  CA_PRINT_FRAME_INFO in its launchd job (the original launchd.plist kept on the phone as launchd.plist.veux-orig,
+  and put back afterwards). Screen black (the user). backboardd opened the GPU (after 148 NotReady answers while the
+  GPU started), made its 7 pipelines, committed no command buffer.
+- Its IOKit calls against a software-rendered boot (k84m): in software CoreAnimation reads `ignore-IOMFB` and takes a
+  short path; on Metal it walks the iPhone's display path (dozens of AppleCLCD properties), makes the screen's two
+  surfaces as 'b3a8' (1125x2436, XR colour with an alpha plane, bpr 4544) and swaps them at 19.4 a second. Neither
+  the framebuffer nor the plug-in works in that format; HakiOS's MiniIOSurface makes 'b3a8' one plane of BGRA, and
+  the ten-bit 'w30r'/'l10r' BGRA. xnu 0024 does the same.
+
 ## 13/12/2026: the root build without the test tools and two workarounds
 
 tools/build-ios-root.sh and veux-root-tweaks.py (and veux-root-update.sh) no longer have TORCH, GPUTEST and ARCTURUS

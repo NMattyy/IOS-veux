@@ -1,0 +1,35 @@
+diff --git a/iokit/Kernel/arm/VeuxSurface.cpp b/iokit/Kernel/arm/VeuxSurface.cpp
+--- a/iokit/Kernel/arm/VeuxSurface.cpp
++++ b/iokit/Kernel/arm/VeuxSurface.cpp
+@@ -289,6 +289,22 @@ veux_surface_layout(VeuxSurface *s, OSDictionary *props)
+ 	s->elementWidth = (uint8_t)veux_dict_u32(props, "IOSurfaceElementWidth", 1);
+ 	s->elementHeight = (uint8_t)veux_dict_u32(props, "IOSurfaceElementHeight", 1);
+ 	s->pixelFormat = veux_dict_u32(props, "IOSurfacePixelFormat", 0);
++	/*
++	 * Ten bits a colour (what a wide-gamut iPhone X asks for): made as plain BGRA of the same geometry, as HakiOS's
++	 * MiniIOSurface does, since there is no wide gamut on this panel, the framebuffer copies BGRA only and the Metal
++	 * plug-in (Arcturus, texture.hpp) keeps the 32-bit XR formats as BGRA. 'b3a8' (XR colour with alpha in a second
++	 * plane) is what CoreAnimation makes the screen's surfaces of once it draws with Metal: k85 (13/12/2026), backboardd
++	 * on Metal swapped two such surfaces at 19 frames a second and drew nothing into them; one plane of BGRA here.
++	 * The surface reports the format it has: whoever uses it reads it back.
++	 */
++	bool one_plane = false;
++	if (s->pixelFormat == 0x77333072u /* 'w30r' */ || s->pixelFormat == 0x77333052u /* 'w30R' */ ||
++	    s->pixelFormat == 0x6c313072u /* 'l10r' */) {
++		s->pixelFormat = 0x42475241u;   /* 'BGRA' */
++	} else if (s->pixelFormat == 0x62336138u /* 'b3a8' */) {
++		s->pixelFormat = 0x42475241u;
++		one_plane = true;
++	}
+ 	s->cacheMode = veux_dict_u32(props, "IOSurfaceCacheMode", 0);
+ 	s->offset = veux_dict_u32(props, "IOSurfaceOffset", 0);
+ 	if (s->width > VEUX_SURFACE_MAX_DIM || s->height > VEUX_SURFACE_MAX_DIM ||
+@@ -302,7 +318,7 @@ veux_surface_layout(VeuxSurface *s, OSDictionary *props)
+ 	}
+ 	end = (uint64_t)s->offset + (uint64_t)s->bytesPerRow * veux_div_up(s->height, s->elementHeight);
+ 
+-	OSArray *planes = OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
++	OSArray *planes = one_plane ? NULL : OSDynamicCast(OSArray, props->getObject("IOSurfacePlaneInfo"));
+ 	s->planeCount = 0;
+ 	if (planes != NULL) {
+ 		uint64_t next = s->offset;
