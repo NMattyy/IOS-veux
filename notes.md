@@ -4,6 +4,18 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 13/12/2026 (k86): why the modem stops: the single-SIM tag
+
+- k86 (0021-0023): everything started with the short boot-args (GPU, 2208 MHz, Bluetooth 4.5 s, USB, vibration);
+  touch works at once (the user). 0022 read the modem's crash reason from SMEM 421. At ready it held the previous
+  run's "SFR Init: wdog or kernel error suspected."; then, right after our answer to rmtfs request 0x7, the
+  slave-kernel bits went 0x6 -> 0x107 (fatal) with: "rmts_api.c:1579:get single sim tag on RMTS succeeded but single
+  sim tag invalid".
+- Request 0x7 is Xiaomi's, not Linux's: the phone's vendor rmt_storage (EvolutionX vendor image, read locally, not
+  kept) has rmt_storage_odm_get_single_sim_tag_cb. Its response: result plus an optional byte single_sim_tag (valid
+  flag set), 1 when the property ro.miui.singlesim starts with "1", else 2 (also its initial value); on failure
+  result 1, error 3. xnu 0025 answers 2 in TLV 0x10 (`veuxsimtag=N` to try another).
+
 ## 13/12/2026 (k85): backboardd on Metal swaps 'b3a8' surfaces and draws nothing
 
 - k85 (0021) with `veuxmetal=1 metal_ws=1` and, for backboardd only, CA_ALWAYS_RENDER, CA_DISABLE_DISPLAY_IDLE and
