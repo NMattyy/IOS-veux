@@ -1,0 +1,20 @@
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -440,6 +440,16 @@ veux_default_bootargs(boot_args *ba)
+ {
+ 	static const char *const defs[] = {
+ 		"veuxmetal=1", "metal_ws=1", "metal_procs=com.apple.WebKit.GPU", "veuxfbflip=1", "veuxmodem=1", "veuxwlan=2",
++		/*
++		 * (step 42) the rest of what every boot since k100 has had on its line: the root on UFS read-write, no
++		 * console text on the panel, the touch's raw range, the clock's offset, the GPU (mode 4, its zap shader),
++		 * the disk log every second, standard charging, Metal in every app (k124: 26 fps, the user: apps work),
++		 * and launchd's and the watchdog's settings this unsigned system boots with.
++		 */
++		"rd=ufsroot0", "ufsrw=1", "rootrw=1", "veuxfb_noconsole=1", "veuxtouchrawx=8640", "veuxtouchrawy=19200",
++		"veuxrtcoffset=1642597748", "veuxgpu=4", "veuxzap=1", "ufslogsecs=1", "veuxcharge=2", "metal_all=1",
++		"unentitled_ios_sim_launch=1", "ignition_level=1", "wdt_test=no_user_checkin", "launchd_unsecure_cache=1",
++		"wdt=-1",
+ 	};
+ 	char *line = ba->CommandLine;
+ 	if (veux_line_word(line, "veuxdefaults=0")) {
