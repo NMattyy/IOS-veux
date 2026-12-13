@@ -100,14 +100,15 @@ registry. Not started.
 
 ## Tests prepared for the next session
 
-All on boot_b with `cycle.sh`. Kernels in `ci/`.
+All on boot_b with `cycle.sh`. Kernel: `ci/k104` (everything up to step 0023; k103 is without 0023).
 
-1. **GPU (k103 or later):** `$BA2 veuxmetal=1 metal_ws=1`, then a few minutes of normal use. Look for "MB of
+1. **GPU:** `$BA2 veuxmetal=1 metal_ws=1`, then a few minutes of normal use. Look for "MB of
    unchanged surfaces not cleaned" in the HKGPU minute line (step 46) and the fps.
-2. **Modem and Wi-Fi (k103):** `$BA veuxwlan=1`, no Metal. Look for:
+2. **Modem and Wi-Fi:** `$BA veuxwlan=1`, no Metal. Look for:
    - the "remote intent N bytes" lines (step 21);
    - `wlanmdsp.mbn` sent over TFTP to the end;
    - "the WLAN firmware's service is up" (WLFW, 0x45);
    - the WLFW lines up to "mission mode on".
 
    If the modem's watchdog still ends it, the last TFTP lines show where.
+3. **Display, either boot:** the `VEUX FB: dpu vig0 qseed3 ...` line (step 23), for the scaler's version before the scanout code is written.
