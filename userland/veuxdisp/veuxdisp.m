@@ -19,6 +19,21 @@ show(id o, NSString *key)
 	}
 }
 
+@interface VeuxTick : NSObject {
+@public
+	unsigned n;
+	double duration;
+}
+- (void)tick:(id)link;
+@end
+@implementation VeuxTick
+- (void)tick:(id)link
+{
+	n++;
+	duration = [[link valueForKey:@"duration"] doubleValue];
+}
+@end
+
 int
 main(void)
 {
@@ -31,11 +46,30 @@ main(void)
 			for (NSString *k in @[ @"name", @"deviceName", @"displayId", @"uniqueId", @"bounds", @"frame", @"scale",
 			    @"orientation", @"nativeOrientation", @"currentOrientation", @"currentMode", @"preferredMode",
 			    @"availableModes", @"displayType", @"isExternal", @"isSupported", @"overscanAmount",
-			    @"pointScale", @"processId", @"tag" ]) {
+			    @"pointScale", @"processId", @"tag", @"refreshRate", @"maximumFramesPerSecond",
+			    @"minimumFrameDuration", @"heartbeatRate", @"preferredFrameRateRange", @"isOverscanned" ]) {
 				if ([d respondsToSelector:NSSelectorFromString(k)]) {
 					show(d, k);
 				}
 			}
+		}
+		/* the current mode's own rate, and what a display link gets: how many callbacks in 2 s on the main display */
+		id main = all.count ? all[0] : nil;
+		id mode = main ? [main valueForKey:@"currentMode"] : nil;
+		for (NSString *k in @[ @"refreshRate", @"preferredScale", @"width", @"height" ]) {
+			if (mode && [mode respondsToSelector:NSSelectorFromString(k)]) {
+				show(mode, k);
+			}
+		}
+		if (main) {
+			VeuxTick *t = [VeuxTick new];
+			id link = ((id (*)(id, SEL, id, id, SEL))objc_msgSend)(NSClassFromString(@"CADisplayLink"),
+			    NSSelectorFromString(@"displayLinkWithDisplay:target:selector:"), main, t, @selector(tick:));
+			[link addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes];
+			[[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:2.0]];
+			[link invalidate];
+			printf("CADisplayLink on the main display: %u callbacks in 2 s (%.1f a second), duration %.4f s\n", t->n,
+			    t->n / 2.0, t->duration);
 		}
 		void *bk = dlopen("/System/Library/PrivateFrameworks/BackBoardServices.framework/BackBoardServices", RTLD_NOW);
 		void (*info)(float *, float *, float *, float *) = bk ? dlsym(bk, "BKSDisplayServicesGetMainScreenInfo") : NULL;
