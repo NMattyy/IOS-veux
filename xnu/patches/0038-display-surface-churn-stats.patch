@@ -1,0 +1,83 @@
+diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+--- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
++++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+@@ -84,7 +84,11 @@ veux_fb_copy_note(const char *why)
+ 		}
+ 	}
+ }
+-extern void veux_surface_pool_stats(uint32_t *n, uint32_t *used, uint32_t *given, uint32_t *missed);     /* (xnu 0042) SwapWait over a minute */
++extern void veux_surface_pool_stats(uint32_t *n, uint32_t *used, uint32_t *given, uint32_t *missed);
++extern uint32_t veux_surface_big_made, veux_surface_big_freed;
++/* (step 38) what clients asked of the display: notification types turned on, and selector use, over the boot */
++static uint32_t veux_fb_notify_on;      /* bit n: some client enabled notification type n */
++static uint32_t veux_fb_sel_count[96];     /* (xnu 0042) SwapWait over a minute */
+ 
+ static bool
+ veux_fb_gpu_idle(unsigned ms)
+@@ -912,6 +916,20 @@ veux_fb_stat_present(uint64_t ns)
+ 					veux_fb_copy_why[i] = NULL;
+ 					veux_fb_copy_n[i] = 0;
+ 				}
++				static uint32_t made0, freed0;
++				char sels[256];
++				size_t o = 0;
++				sels[0] = 0;
++				for (unsigned i = 0; i < 96 && o + 16 < sizeof(sels); i++) {
++					if (veux_fb_sel_count[i] != 0) {
++						o += (size_t)snprintf(sels + o, sizeof(sels) - o, " %u:%u", i, veux_fb_sel_count[i]);
++						veux_fb_sel_count[i] = 0;
++					}
++				}
++				IOLog("VEUX FB: display-sized surfaces made %u, freed %u this minute; notifications on %#x; selectors%s\n",
++				    veux_surface_big_made - made0, veux_surface_big_freed - freed0, veux_fb_notify_on, sels);
++				made0 = veux_surface_big_made;
++				freed0 = veux_surface_big_freed;
+ 			}
+ 			if (veux_fb_flips != 0 || veux_fb_unflips != 0) {
+ 				IOLog("VEUX FB: zero-copy: %llu flips, %llu times back to copying; latch avg %llu us max %llu us\n",
+@@ -1713,6 +1731,12 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 	uint64_t out[2] = { 0, 0 };
+ 	uint32_t outCount = 0;
+ 
++	if (selector < 96) {
++		veux_fb_sel_count[selector]++;  /* (step 38) */
++	}
++	if (selector == 72 && args->scalarInputCount >= 3 && args->scalarInput[0] != 0 && args->scalarInput[2] < 32) {
++		veux_fb_notify_on |= 1u << args->scalarInput[2];      /* (step 38) every type asked, known or not */
++	}
+ 	switch (selector) {
+ 	case kVeuxFBGetLayerDefaultSurface:
+ 		out[0] = veux_surface_port_in_task(fFB->fSurface, fTask);
+diff --git a/iokit/Kernel/arm/VeuxSurface.cpp b/iokit/Kernel/arm/VeuxSurface.cpp
+--- a/iokit/Kernel/arm/VeuxSurface.cpp
++++ b/iokit/Kernel/arm/VeuxSurface.cpp
+@@ -78,6 +78,9 @@ static uint64_t      veux_surface_wired;       /* bytes of buffer surfaces */
+ 
+ OSDefineMetaClassAndStructors(VeuxSurface, OSObject);
+ 
++/* (step 38) display-sized surfaces made and freed (k112: ~600 a minute made by backboardd, about one a frame) */
++uint32_t veux_surface_big_made, veux_surface_big_freed;
++
+ /* (step 31) the scanout pool */
+ static struct {
+ 	uint64_t phys, slot;
+@@ -167,6 +170,9 @@ veux_pool_take(VeuxSurface *s)
+ void
+ VeuxSurface::free()
+ {
++	if (width * height >= 1000000u) {
++		OSIncrementAtomic((volatile SInt32 *)&veux_surface_big_freed);
++	}
+ 	if (poolSlot) {
+ 		IOLockLock(veux_surface_lock);
+ 		veux_pool.used &= ~(1u << (poolSlot - 1));
+@@ -813,6 +819,9 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
+ 	}
+ 	s->parentID = args->scalarInputCount > 0 ? (uint32_t)args->scalarInput[0] : 0;
+ 	ret = veux_surface_layout(s, props);
++	if (ret == kIOReturnSuccess && s->width * s->height >= 1000000u) {
++		OSIncrementAtomic((volatile SInt32 *)&veux_surface_big_made);
++	}
+ 	if (ret == kIOReturnSuccess && veux_pool_take(s)) {
+ 		if (!veux_surface_publish(s)) {
+ 			ret = kIOReturnNoResources;
