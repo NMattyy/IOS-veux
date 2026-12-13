@@ -1,0 +1,644 @@
+diff --git a/bsd/dev/veux_usb.c b/bsd/dev/veux_usb.c
+--- a/bsd/dev/veux_usb.c
++++ b/bsd/dev/veux_usb.c
+@@ -33,6 +33,7 @@
+ #include <net/kpi_interface.h>
+ #include <net/kpi_protocol.h>
+ #include <netinet/in.h>
++#include <netinet/tcp.h>
+ #include <net/if_media.h>
+ #include <net/dlil.h>
+ #include <sys/kern_event.h>
+@@ -269,12 +270,19 @@ veux_usb_probe(void)
+ #define UD_RX           0x2000          /* one received frame */
+ #define UD_TX           0x2800          /* one frame to send */
+ #define UD_FRAME_MAX    0x800
+-#define UD_SIZE         0x4000
++#define UD_SIZE         0x10000
++#define UD_TRB_MUXRX    0x1060          /* (step 31) ep3 OUT (usbmux, host -> phone) */
++#define UD_TRB_MUXTX    0x1070          /* (step 31) ep3 IN (usbmux, phone -> host) */
++#define UD_MUXRX        0x4000          /* 16 KiB */
++#define UD_MUXTX        0x8000          /* 16 KiB */
++#define UD_MUX_MAX      0x4000
+ 
+ /* Physical endpoints: 2n = OUT, 2n+1 = IN */
+ #define EP_RX           2               /* 0x01 bulk OUT */
+ #define EP_TX           3               /* 0x81 bulk IN */
+ #define EP_INT          5               /* 0x82 interrupt IN */
++#define EP_MUXRX        6               /* 0x03 bulk OUT (usbmux) */
++#define EP_MUXTX        7               /* 0x83 bulk IN (usbmux) */
+ #define TRBCTL_NORMAL   (1u << 4)
+ 
+ #define UD_TXQ          32
+@@ -410,9 +418,37 @@ static const uint8_t ud_cfg_desc[80] = {
+ 	7, 5, 0x81, 0x02, 0x00, 0x02, 0,                /* ep 0x81 bulk IN, 512 */
+ 	7, 5, 0x01, 0x02, 0x00, 0x02, 0,                /* ep 0x01 bulk OUT, 512 */
+ };
++/*
++ * (step 31) veuxusbmux=1: the phone as an iPhone on the cable, as iTunes, Finder and usbmuxd look for one: Apple's
++ * vendor ID with an iPhone product ID (0x05ac:0x12a8, in usbmuxd's 0x1290-0x12af range), per-interface classes, and
++ * beside the ECM network a third interface, class 0xff subclass 0xfe protocol 2 (usbmux), with its own bulk pair.
++ * The serial string is what usbmuxd calls the device's UDID: a fixed one, no identifier of this phone.
++ */
++static const uint8_t ud_dev_desc_mux[18] = {
++	18, 1, 0x00, 0x02, 0x00, 0x00, 0x00, 64,
++	0xac, 0x05, 0xa8, 0x12, 0x00, 0x01, 5, 6, 7, 1,
++};
++static const uint8_t ud_cfg_desc_mux[103] = {
++	9, 2, 103, 0, 3, 1, 0, 0x80, 250,               /* config: 3 interfaces, 500 mA */
++	9, 4, 0, 0, 1, 0x02, 0x06, 0x00, 0,
++	5, 0x24, 0x00, 0x10, 0x01,
++	5, 0x24, 0x06, 0, 1,
++	13, 0x24, 0x0f, 4, 0, 0, 0, 0, 0xea, 0x05, 0, 0, 0,
++	7, 5, 0x82, 0x03, 16, 0, 9,
++	9, 4, 1, 0, 0, 0x0a, 0x00, 0x00, 0,
++	9, 4, 1, 1, 2, 0x0a, 0x00, 0x00, 0,
++	7, 5, 0x81, 0x02, 0x00, 0x02, 0,
++	7, 5, 0x01, 0x02, 0x00, 0x02, 0,
++	9, 4, 2, 0, 2, 0xff, 0xfe, 0x02, 0,             /* interface 2: usbmux */
++	7, 5, 0x83, 0x02, 0x00, 0x02, 0,                /* ep 0x83 bulk IN, 512 */
++	7, 5, 0x03, 0x02, 0x00, 0x02, 0,                /* ep 0x03 bulk OUT, 512 */
++};
++static int ud_mux_on;           /* veuxusbmux=1 */
++
+ /* The host side's MAC (ECM iMACAddress); the phone's own is ..:02 */
+ static const char *const ud_strings[] = {
+ 	NULL, "ios-veux", "Veux iOS (USB Ethernet)", "0001", "02005E77EE01",
++	"Apple Inc.", "iPhone", "7665757800000000000000000000000000000001",
+ };
+ static const uint8_t ud_phone_mac[ETHER_ADDR_LEN] = { 0x02, 0x00, 0x5e, 0x77, 0xee, 0x02 };
+ 
+@@ -439,6 +475,9 @@ ud_string(unsigned idx, uint8_t *out)
+ 
+ static void ud_rx_arm(void);
+ static void ud_tx_kick_locked(void);
++static void mux_rx_arm(void);
++static void mux_reset(void);
++static void ud_unconfigure(const char *why);
+ static void ud_link_event(bool up);
+ 
+ /* NETWORK_CONNECTION notification: the host brings its link up on it. */
+@@ -471,9 +510,22 @@ ud_configure(void)
+ 		printf("VEUX USB: data endpoints setup failed\n");
+ 		return;
+ 	}
+-	dwc_wr(DALEPENA, dwc_rd(DALEPENA) | (1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT));
++	if (ud_mux_on && (
++		    ud_epcmd(EP_MUXRX, DEPCMD_SETEPCONFIG, (2u << 1) | (512u << 3), (1u << 8) | ((uint32_t)EP_MUXRX << 25), 0) ||
++		    ud_epcmd(EP_MUXRX, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0) ||
++		    ud_epcmd(EP_MUXTX, DEPCMD_SETEPCONFIG, (2u << 1) | (512u << 3) | (3u << 17),
++		    (1u << 8) | ((uint32_t)EP_MUXTX << 25), 0) ||
++		    ud_epcmd(EP_MUXTX, DEPCMD_SETTRANSFRESOURCE, 1, 0, 0))) {
++		printf("VEUX USB: usbmux endpoints setup failed\n");
++		return;
++	}
++	dwc_wr(DALEPENA, dwc_rd(DALEPENA) | (1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT) |
++	    (ud_mux_on ? (1u << EP_MUXRX) | (1u << EP_MUXTX) : 0));
+ 	ud.configured = true;
+ 	ud_rx_arm();
++	if (ud_mux_on) {
++		mux_rx_arm();
++	}
+ 	printf("VEUX USB: ECM endpoints configured\n");
+ 	{
+ 		extern void veux_usb_host_state(int connected);    /* (step 27) VeuxIPAppender.cpp: lockdownd's launch event */
+@@ -492,13 +544,13 @@ ud_configure(void)
+ static void
+ ud_unconfigure(const char *why)
+ {
+-	static const unsigned eps[] = {EP_RX, EP_TX, EP_INT};
++	static const unsigned eps[] = {EP_RX, EP_TX, EP_INT, EP_MUXRX, EP_MUXTX};
+ 	unsigned dropped = 0;
+ 
+ 	if (!ud.configured) {
+ 		return;
+ 	}
+-	for (unsigned i = 0; i < sizeof(eps) / sizeof(eps[0]); i++) {
++	for (unsigned i = 0; i < (ud_mux_on ? 5u : 3u); i++) {
+ 		uint32_t idx = (dwc_rd(DEPCMD(eps[i])) >> 16) & 0x7fu;
+ 		(void)ud_epcmd(eps[i], DEPCMD_ENDTRANSFER | DEPCMD_HIPRI_FORCERM | (idx << 16), 0, 0, 0);
+ 	}
+@@ -515,6 +567,9 @@ ud_unconfigure(const char *why)
+ 	lck_mtx_unlock(ud.lock);
+ 	ud.data_alt = 0;
+ 	ud_link_event(false);
++	if (ud_mux_on) {
++		mux_reset();
++	}
+ 	{
+ 		extern void veux_usb_host_state(int connected);
+ 		veux_usb_host_state(0);
+@@ -543,8 +598,20 @@ ud_setup(void)
+ 		ok = false;
+ 	} else if (req == 6) {          /* GET_DESCRIPTOR */
+ 		switch (value >> 8) {
+-		case 1: memcpy(data, ud_dev_desc, sizeof(ud_dev_desc)); n = sizeof(ud_dev_desc); break;
+-		case 2: memcpy(data, ud_cfg_desc, sizeof(ud_cfg_desc)); n = sizeof(ud_cfg_desc); break;
++		case 1:
++			if (ud_mux_on) {
++				memcpy(data, ud_dev_desc_mux, sizeof(ud_dev_desc_mux)); n = sizeof(ud_dev_desc_mux);
++			} else {
++				memcpy(data, ud_dev_desc, sizeof(ud_dev_desc)); n = sizeof(ud_dev_desc);
++			}
++			break;
++		case 2:
++			if (ud_mux_on) {
++				memcpy(data, ud_cfg_desc_mux, sizeof(ud_cfg_desc_mux)); n = sizeof(ud_cfg_desc_mux);
++			} else {
++				memcpy(data, ud_cfg_desc, sizeof(ud_cfg_desc)); n = sizeof(ud_cfg_desc);
++			}
++			break;
+ 		case 3: n = ud_string(value & 0xff, data); ok = n != 0; break;
+ 		default: ok = false; break;
+ 		}
+@@ -555,6 +622,8 @@ ud_setup(void)
+ 	} else if (req == 9) {          /* SET_CONFIGURATION */
+ 		if (value == 1) {
+ 			ud_configure();
++		} else if (value == 0) {
++			ud_unconfigure("SET_CONFIGURATION 0");     /* (step 31) usbmuxd's udev rule unconfigures, then sets 1 */
+ 		}
+ 		printf("VEUX USB: configured (%u)\n", value);
+ 	} else if (req == 8) {          /* GET_CONFIGURATION */
+@@ -849,6 +918,16 @@ ud_event(uint32_t ev)
+ 		lck_mtx_unlock(ud.lock);
+ 		return;
+ 	}
++	if (ud_mux_on && ep == EP_MUXRX && type == 1) {
++		extern void mux_rx_done(void);
++		mux_rx_done();
++		return;
++	}
++	if (ud_mux_on && ep == EP_MUXTX && type == 1) {
++		extern void mux_tx_done(void);
++		mux_tx_done();
++		return;
++	}
+ 	if (ep > 1) {
+ 		return;
+ 	}
+@@ -884,6 +963,446 @@ ud_event(uint32_t ev)
+ 	}
+ }
+ 
++/*
++ * ---- (step 31) usbmux: the iPhone's USB multiplexer, phone side ----
++ *
++ * As usbmuxd (libimobiledevice, LGPL; the protocol only, no code) speaks it to an iPhone. Every packet, both ways,
++ * starts with a big-endian header: protocol, length (with the header); from version 2 on also magic 0xfeedface and
++ * the two sides' 16-bit packet counters. The host's first packet, VERSION (0), has the 8-byte header and asks for
++ * {major 2, minor 0}; we answer the same, and from then on every header is 16 bytes. TCP (6): a 20-byte TCP header,
++ * then the data. The host opens a connection with SYN to a port of the phone; we connect a kernel socket to
++ * 127.0.0.1 at that port (lockdownd listens on 62078) and answer SYN|ACK, or RST when nothing listens. Data goes
++ * with ACK only; the window is the 16-bit field shifted left by 8; either side ends a connection with RST.
++ * Our received bytes go to the socket at once and are acknowledged; the socket's bytes go out within the host's
++ * window. One thread (mux_thread) does it all; the USB thread only moves buffers.
++ */
++#define MUX_CONNS       16
++#define MUX_RING        0x20000u
++
++static struct {
++	lck_mtx_t *lock;
++	uint8_t ring[MUX_RING];          /* bytes from the host, not parsed yet */
++	uint32_t ring_head, ring_len;
++	bool rx_armed_pending;           /* ring too full to take a full transfer: re-arm later */
++	bool tx_busy, reset_req, version2;
++	uint16_t tx_seq, rx_seq;
++	int wake;
++	uint8_t pkt[UD_MUX_MAX + 64];   /* the packet being parsed */
++	struct mux_conn {
++		bool used;
++		socket_t so;
++		uint16_t sport, dport;   /* host's port, phone's port */
++		uint32_t host_next;      /* next sequence number expected from the host */
++		uint32_t our_isn, our_sent, host_acked;  /* bytes sent and acknowledged (relative) */
++		uint32_t host_win;
++		bool dead;
++	} c[MUX_CONNS];
++	uint64_t rx_bytes, tx_bytes, opens, logs;
++} mux;
++
++static void
++mux_rx_arm(void)
++{
++	ud_start_trb(EP_MUXRX, UD_TRB_MUXRX, UD_MUXRX, UD_MUX_MAX, TRBCTL_NORMAL);
++}
++
++/* USB thread: a transfer from the host is in UD_MUXRX: into the ring, re-arm if there is room for another. */
++void mux_rx_done(void);
++void
++mux_rx_done(void)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(ud.dma + UD_TRB_MUXRX);
++	ud_sync(UD_TRB_MUXRX, 16);
++	uint32_t len = UD_MUX_MAX - (t[2] & 0xffffff);
++	ud_sync(UD_MUXRX, UD_MUX_MAX);
++	lck_mtx_lock(mux.lock);
++	if (mux.ring_len + len <= MUX_RING) {
++		for (uint32_t i = 0; i < len; i++) {
++			mux.ring[(mux.ring_head + mux.ring_len + i) % MUX_RING] = ((const uint8_t *)(ud.dma + UD_MUXRX))[i];
++		}
++		mux.ring_len += len;
++		mux.rx_bytes += len;
++	}
++	bool room = mux.ring_len + UD_MUX_MAX <= MUX_RING;
++	mux.rx_armed_pending = !room;
++	lck_mtx_unlock(mux.lock);
++	if (room) {
++		mux_rx_arm();
++	}
++	thread_wakeup(&mux.wake);
++}
++
++void mux_tx_done(void);
++void
++mux_tx_done(void)
++{
++	lck_mtx_lock(mux.lock);
++	mux.tx_busy = false;
++	lck_mtx_unlock(mux.lock);
++	thread_wakeup(&mux.wake);
++}
++
++/* USB unconfigured: drop the connections and the protocol state (from the mux thread). */
++static void
++mux_reset(void)
++{
++	lck_mtx_lock(mux.lock);
++	mux.reset_req = true;
++	mux.tx_busy = false;
++	mux.ring_len = 0;
++	mux.rx_armed_pending = false;
++	lck_mtx_unlock(mux.lock);
++	thread_wakeup(&mux.wake);
++}
++
++static inline void
++be32w(uint8_t *p, uint32_t v)
++{
++	p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
++}
++static inline void
++be16w(uint8_t *p, uint16_t v)
++{
++	p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v;
++}
++static inline uint32_t
++be32r(const uint8_t *p)
++{
++	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
++}
++static inline uint16_t
++be16r(const uint8_t *p)
++{
++	return (uint16_t)((p[0] << 8) | p[1]);
++}
++
++/* One packet to the host: waits for the IN endpoint, then one transfer (never a multiple of 512 bytes). */
++static bool
++mux_send(uint32_t proto, const uint8_t *body, uint32_t blen, const uint8_t *data, uint32_t dlen)
++{
++	uint32_t hl = mux.version2 ? 16u : 8u, total = hl + blen + dlen;
++	if (total > UD_MUX_MAX || (total % 512u) == 0) {
++		return false;   /* callers keep data packets off both */
++	}
++	for (int i = 0; i < 2000; i++) {
++		lck_mtx_lock(mux.lock);
++		if (!ud.configured || mux.reset_req) {
++			lck_mtx_unlock(mux.lock);
++			return false;
++		}
++		if (!mux.tx_busy) {
++			mux.tx_busy = true;
++			lck_mtx_unlock(mux.lock);
++			break;
++		}
++		lck_mtx_unlock(mux.lock);
++		if (i == 1999) {
++			printf("VEUX MUX: IN endpoint busy for 2 s: packet dropped\n");
++			return false;
++		}
++		ud_sleep_ms(1);
++	}
++	uint8_t *o = (uint8_t *)(ud.dma + UD_MUXTX);
++	be32w(o, proto);
++	be32w(o + 4, total);
++	if (mux.version2) {
++		be32w(o + 8, 0xfeedfaceu);
++		be16w(o + 12, mux.tx_seq++);
++		be16w(o + 14, mux.rx_seq);
++	}
++	if (blen) {
++		memcpy(o + hl, body, blen);
++	}
++	if (dlen) {
++		memcpy(o + hl + blen, data, dlen);
++	}
++	mux.tx_bytes += total;
++	ud_start_trb(EP_MUXTX, UD_TRB_MUXTX, UD_MUXTX, total, TRBCTL_NORMAL);
++	return true;
++}
++
++static bool
++mux_tcp(struct mux_conn *c, uint8_t flags, const uint8_t *data, uint32_t dlen)
++{
++	uint8_t th[20];
++	bzero(th, sizeof(th));
++	be16w(th, c->dport);
++	be16w(th + 2, c->sport);
++	be32w(th + 4, c->our_isn + c->our_sent + ((flags & TH_SYN) ? 0 : 1));
++	be32w(th + 8, c->host_next);
++	th[12] = 5 << 4;
++	th[13] = flags;
++	be16w(th + 14, 0x200);           /* 0x200 << 8 = 128 KiB */
++	bool ok = mux_send(6, th, 20, data, dlen);
++	if (ok && dlen) {
++		c->our_sent += dlen;
++	}
++	return ok;
++}
++
++static void
++mux_close(struct mux_conn *c, bool send_rst)
++{
++	if (send_rst) {
++		(void)mux_tcp(c, TH_RST | TH_ACK, NULL, 0);
++	}
++	if (c->so != NULL) {
++		sock_close(c->so);
++	}
++	if (mux.logs++ < 64) {
++		printf("VEUX MUX: connection to port %u closed\n", c->dport);
++	}
++	bzero(c, sizeof(*c));
++}
++
++static void
++mux_upcall(socket_t so __unused, void *cookie __unused, int waitf __unused)
++{
++	thread_wakeup(&mux.wake);
++}
++
++static void
++mux_open(uint16_t sport, uint16_t dport, uint32_t host_seq, uint32_t host_win)
++{
++	struct mux_conn *c = NULL;
++	for (unsigned i = 0; i < MUX_CONNS; i++) {
++		if (!mux.c[i].used) {
++			c = &mux.c[i];
++			break;
++		}
++	}
++	struct mux_conn tmp;
++	if (c == NULL) {
++		c = &tmp;
++	}
++	bzero(c, sizeof(*c));
++	c->sport = sport;
++	c->dport = dport;
++	c->host_next = host_seq + 1;
++	c->host_win = host_win;
++	c->our_isn = 0;
++	struct sockaddr_in sin;
++	bzero(&sin, sizeof(sin));
++	sin.sin_len = sizeof(sin);
++	sin.sin_family = AF_INET;
++	sin.sin_port = htons(dport);
++	sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	errno_t e = c == &tmp ? ENOBUFS : sock_socket(PF_INET, SOCK_STREAM, IPPROTO_TCP, mux_upcall, NULL, &c->so);
++	if (e == 0) {
++		int one = 1;
++		(void)sock_setsockopt(c->so, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++		e = sock_connect(c->so, (struct sockaddr *)&sin, 0);
++	}
++	mux.opens++;
++	printf("VEUX MUX: the computer opens port %u: %s (error %d)\n", dport, e == 0 ? "connected" : "refused", e);
++	if (e != 0) {
++		if (c->so != NULL) {
++			sock_close(c->so);
++			c->so = NULL;
++		}
++		(void)mux_tcp(c, TH_RST | TH_ACK, NULL, 0);
++		bzero(c, sizeof(*c));
++		return;
++	}
++	c->used = true;
++	(void)mux_tcp(c, TH_SYN | TH_ACK, NULL, 0);
++}
++
++/* One complete packet from the host in mux.pkt. */
++static void
++mux_packet(uint32_t len)
++{
++	const uint8_t *p = mux.pkt;
++	uint32_t proto = be32r(p);
++	if (!mux.version2 && proto == 0) {      /* VERSION, 8-byte header */
++		uint32_t major = len >= 12 ? be32r(p + 8) : 0;
++		uint8_t v[12];
++		bzero(v, sizeof(v));
++		be32w(v, 2);
++		(void)mux_send(0, v, 12, NULL, 0);
++		mux.version2 = true;
++		mux.tx_seq = 0;
++		printf("VEUX MUX: the computer asks for version %u: version 2 answered\n", major);
++		return;
++	}
++	uint32_t hl = mux.version2 ? 16u : 8u;
++	if (mux.version2 && len >= 16) {
++		mux.rx_seq = be16r(p + 12);
++	}
++	if (proto != 6 || len < hl + 20) {
++		return;                         /* SETUP (2), CONTROL (1): nothing to do */
++	}
++	const uint8_t *th = p + hl;
++	uint16_t sport = be16r(th), dport = be16r(th + 2);
++	uint32_t seq = be32r(th + 4), ack = be32r(th + 8);
++	uint8_t flags = th[13];
++	uint32_t win = (uint32_t)be16r(th + 14) << 8;
++	uint32_t doff = (uint32_t)(th[12] >> 4) * 4u;
++	if (doff < 20 || hl + doff > len) {
++		return;
++	}
++	const uint8_t *data = th + doff;
++	uint32_t dlen = len - hl - doff;
++	struct mux_conn *c = NULL;
++	for (unsigned i = 0; i < MUX_CONNS; i++) {
++		if (mux.c[i].used && mux.c[i].sport == sport && mux.c[i].dport == dport) {
++			c = &mux.c[i];
++			break;
++		}
++	}
++	if (flags & TH_SYN) {
++		if (c != NULL) {
++			mux_close(c, false);
++		}
++		mux_open(sport, dport, seq, win);
++		return;
++	}
++	if (c == NULL) {
++		return;
++	}
++	if (flags & TH_RST) {
++		mux_close(c, false);
++		return;
++	}
++	c->host_win = win;
++	if (flags & TH_ACK) {
++		c->host_acked = ack - (c->our_isn + 1);
++	}
++	if (dlen) {
++		size_t sent = 0;
++		struct iovec iov = { (void *)(uintptr_t)data, dlen };
++		struct msghdr msg;
++		bzero(&msg, sizeof(msg));
++		msg.msg_iov = &iov;
++		msg.msg_iovlen = 1;
++		errno_t e = sock_send(c->so, &msg, 0, &sent);
++		if (e != 0 || sent != dlen) {
++			mux_close(c, true);
++			return;
++		}
++		c->host_next = seq + dlen;
++		(void)mux_tcp(c, TH_ACK, NULL, 0);
++	}
++}
++
++/* Bytes the sockets have for the host, within its window. */
++static bool
++mux_poll_sockets(void)
++{
++	static uint8_t buf[UD_MUX_MAX];
++	bool any = false;
++	for (unsigned i = 0; i < MUX_CONNS; i++) {
++		struct mux_conn *c = &mux.c[i];
++		if (!c->used) {
++			continue;
++		}
++		uint32_t out = c->our_sent - c->host_acked;
++		if (out >= c->host_win) {
++			continue;
++		}
++		uint32_t room = c->host_win - out, max = UD_MUX_MAX - 16 - 20 - 1;
++		max = room < max ? room : max;
++		size_t got = 0;
++		struct iovec iov = { buf, max };
++		struct msghdr msg;
++		bzero(&msg, sizeof(msg));
++		msg.msg_iov = &iov;
++		msg.msg_iovlen = 1;
++		errno_t e = sock_receive(c->so, &msg, MSG_DONTWAIT, &got);
++		if (e == EWOULDBLOCK) {
++			continue;
++		}
++		if (e != 0 || got == 0) {
++			mux_close(c, true);     /* the service closed it */
++			continue;
++		}
++		if (((16 + 20 + got) % 512u) == 0) {
++			/* never a transfer of a multiple of 512 bytes (it would need a zero-length packet): split */
++			(void)mux_tcp(c, TH_ACK, buf, (uint32_t)got - 1);
++			(void)mux_tcp(c, TH_ACK, buf + got - 1, 1);
++		} else {
++			(void)mux_tcp(c, TH_ACK, buf, (uint32_t)got);
++		}
++		any = true;
++	}
++	return any;
++}
++
++static void
++mux_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	uint32_t want = 0;      /* length of the packet being read, 0: header not read yet */
++	uint32_t ticks = 0;
++	for (;;) {
++		lck_mtx_lock(mux.lock);
++		bool reset = mux.reset_req;
++		mux.reset_req = false;
++		lck_mtx_unlock(mux.lock);
++		if (reset) {
++			for (unsigned i = 0; i < MUX_CONNS; i++) {
++				if (mux.c[i].used) {
++					mux_close(&mux.c[i], false);
++				}
++			}
++			mux.version2 = false;
++			mux.tx_seq = 0;
++			want = 0;
++		}
++		/* parse what the host sent */
++		for (;;) {
++			lck_mtx_lock(mux.lock);
++			uint32_t hl = mux.version2 ? 16u : 8u;
++			if (want == 0 && mux.ring_len >= 8) {
++				uint8_t h[8];
++				for (uint32_t i = 0; i < 8; i++) {
++					h[i] = mux.ring[(mux.ring_head + i) % MUX_RING];
++				}
++				want = be32r(h + 4);
++				if (want < hl || want > sizeof(mux.pkt)) {
++					printf("VEUX MUX: bad packet length %u: stream dropped\n", want);
++					mux.ring_len = 0;
++					want = 0;
++				}
++			}
++			if (want == 0 || mux.ring_len < want) {
++				bool rearm = mux.rx_armed_pending && mux.ring_len + UD_MUX_MAX <= MUX_RING;
++				if (rearm) {
++					mux.rx_armed_pending = false;
++				}
++				lck_mtx_unlock(mux.lock);
++				if (rearm) {
++					mux_rx_arm();
++				}
++				break;
++			}
++			for (uint32_t i = 0; i < want; i++) {
++				mux.pkt[i] = mux.ring[(mux.ring_head + i) % MUX_RING];
++			}
++			mux.ring_head = (mux.ring_head + want) % MUX_RING;
++			mux.ring_len -= want;
++			lck_mtx_unlock(mux.lock);
++			uint32_t len = want;
++			want = 0;
++			mux_packet(len);
++		}
++		bool busy = mux_poll_sockets();
++		bool conns = false;
++		for (unsigned i = 0; i < MUX_CONNS; i++) {
++			conns = conns || mux.c[i].used;
++		}
++		if ((++ticks % 6000) == 0 && conns) {
++			printf("VEUX MUX: in %llu bytes, out %llu bytes, %llu connections opened\n", mux.rx_bytes, mux.tx_bytes,
++			    mux.opens);
++		}
++		if (!busy) {
++			uint64_t deadline;
++			clock_interval_to_deadline(conns ? 10 : 1000, NSEC_PER_MSEC, &deadline);
++			(void)assert_wait_deadline(&mux.wake, THREAD_UNINT, deadline);
++			thread_block(THREAD_CONTINUE_NULL);
++		}
++	}
++}
++
+ static void
+ ud_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+@@ -974,6 +1493,17 @@ veux_usb_gadget_start(vm_offset_t dwc)
+ 	}
+ 	ud.dma_pa = ptoa_64(pn);
+ 	ud_if_create();
++	PE_parse_boot_argn("veuxusbmux", &ud_mux_on, sizeof(ud_mux_on));
++	if (ud_mux_on) {
++		mux.lock = lck_mtx_alloc_init(lck_grp_alloc_init("veux_usbmux", LCK_GRP_ATTR_NULL), LCK_ATTR_NULL);
++		thread_t mt;
++		if (mux.lock == NULL || kernel_thread_start(mux_thread, NULL, &mt) != KERN_SUCCESS) {
++			ud_mux_on = 0;
++		} else {
++			thread_deallocate(mt);
++			printf("VEUX USB: usbmux on (veuxusbmux=1): the phone shows as an iPhone (05ac:12a8) beside the network\n");
++		}
++	}
+ 
+ 	/*
+ 	 * Before the controller runs anything, the Qualcomm wrapper as Linux dwc3-qcom sets it up for veux (sm6375.dtsi:
