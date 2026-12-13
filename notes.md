@@ -4,6 +4,15 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 14/12/2026 night: Wi-Fi research and the next steps prepared (no phone tests)
+
+Nobody could put the phone in fastboot this night, so nothing was tried on it; k101 stayed up, quiet.
+
+- The Pixel 3 port ([andyleenz/pixel3-ios](https://github.com/andyleenz/pixel3-ios), MIT) runs the same iOS 16.7.16 on the same xnu-8796 and has the same Wi-Fi chip family working through the modem (2.4 GHz, WPA2, Safari). Its stages, and the SM6375 values to use with them, are in [docs/research.md](docs/research.md). So are the display without the CPU copy (one VIG pipe with a scaler is enough on SM6375), audio over the ADSP, and sensors over FastRPC.
+- Step 0021: TFTP blocks at most 1024 (the Pixel 3's finding; our modem's standing intents are 128 bytes), and the modem's GLINK intents logged.
+- Step 0022: the WLFW handshake (`veuxwlan=1`), after ath10k and the Pixel 3, with SM6375's MSA region (0x86500000, 2 MiB, permissions fixed: not assigned) and the board data read from modem_a by board id.
+- k103 (0021-0022) built; k102 is 0047 alone. Not booted.
+
 ## 13/12/2026 (k100-k101): the modem past the TFTP check; patches merged again
 
 - **k100 (0045):** with /readwrite writes kept in RAM, the modem passed its TFTP server check (server_check.txt, 5 bytes), wrote mcfg.tmp and read its MCFG files (mbn_hw.dig, mbn_sw.dig, 544_0_d.mbn). A first read of each file is ended by the modem itself (error 9) once it has the size; it then asks again with rsize. A two-block read (544_0_d.mbn, seek 4096, rsize 8192, wsize 10) never ended: the modem acknowledges only a window's last block, and we sent one block per ACK. 65 s later its watchdog stopped it: "dog_hal_common.c:173:DOG detects stalled initialization". The phone stayed on. 0047 sends windows and serves up to 4 reads at once; not yet seen.
