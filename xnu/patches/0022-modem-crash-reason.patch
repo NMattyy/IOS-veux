@@ -1,0 +1,118 @@
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+--- a/bsd/dev/veux_smem.c
++++ b/bsd/dev/veux_smem.c
+@@ -337,12 +337,114 @@ veux_smp2p_adsp(void)
+ 	}
+ }
+ 
++/*
++ * An item of SMEM's global heap (not in a host's partition): the global partition (both hosts 0xfffe, SMEM v12),
++ * else the old table of contents at offset 160 (allocated, offset, size, aux_base). Its data offset, or 0.
++ */
++static uint32_t
++smem_global(uint16_t item, uint32_t *size)
++{
++	uint32_t pt = SMEM_SIZE - 0x1000u;
++	uint32_t n = rd32(pt + 8);
++	for (uint32_t i = 0; i < n && i < 32; i++) {
++		uint32_t e = pt + 32 + i * 48;
++		if (rd16(e + 12) == 0xfffeu && rd16(e + 14) == 0xfffeu) {
++			uint32_t off = rd32(e);
++			return rd32(off) == 0x54525024u ? smem_find(off, item, size) : 0;
++		}
++	}
++	if (item >= 512) {
++		return 0;
++	}
++	uint32_t t = 160u + item * 16u;
++	if (rd32(t) != 1u || rd32(t + 4) == 0 || rd32(t + 4) >= SMEM_SIZE) {
++		return 0;
++	}
++	*size = rd32(t + 8);
++	return rd32(t + 4);
++}
++
++/*
++ * The modem's crash reason: SMEM item 421, a text the modem writes before it stops (Linux's qcom_q6v5_mss
++ * prints it as "fatal error received: ..."). Printable characters only, at most 240.
++ */
++static void
++modem_reason(const char *when)
++{
++	uint32_t size = 0, off = smem_global(421, &size);
++	if (!off || size == 0) {
++		printf("VEUX MODEM: %s: no crash reason in SMEM (item 421 not there)\n", when);
++		return;
++	}
++	char r[241];
++	unsigned k = 0;
++	for (uint32_t i = 0; i < size && k < 240; i++) {
++		uint8_t c = *(volatile uint8_t *)(smem + off + i);
++		if (c == 0) {
++			break;
++		}
++		r[k++] = (c >= 0x20 && c < 0x7f) ? (char)c : '.';
++	}
++	r[k] = 0;
++	printf("VEUX MODEM: %s: crash reason (%u bytes): \"%s\"\n", when, size, r);
++}
++
++extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
++extern void thread_deallocate(thread_t);
++
++/*
++ * After the modem is ready nobody looked at its SMP2P bits any more, so on k76-k83 it stopped with no reason
++ * logged. This watches its "slave-kernel" entry for 30 minutes: every change is logged (bit 0 fatal, 1 ready,
++ * 2 handover, 3 stop-ack), and on the fatal bit the crash reason. Read only.
++ */
++static uint32_t modem_part;
++
++static void
++modem_watch(void *arg __unused, wait_result_t wr __unused)
++{
++	uint32_t last = 0xffffffffu;
++	bool told = false;
++	for (unsigned t = 0; t < 30u * 60u * 4u; t++) {
++		uint32_t isize = 0, in = smem_find(modem_part, 435, &isize), v = 0;
++		for (unsigned e = 0; in && e < rd16(in + 14) && e < 16; e++) {
++			char n[13];
++			for (unsigned c = 0; c < 12; c++) {
++				n[c] = (char)*(volatile uint8_t *)(smem + in + 20 + e * 20 + c);
++			}
++			n[12] = 0;
++			if (strcmp(n, "slave-kernel") == 0) {
++				v = rd32(in + 20 + e * 20 + 16);
++			}
++		}
++		if (v != last) {
++			printf("VEUX MODEM: t=%u s: slave-kernel bits %#x -> %#x%s\n", t / 4u, last, v,
++			    (v & 1u) ? " (FATAL)" : "");
++			if ((v & 1u) && !told) {
++				modem_reason("fatal bit");
++				told = true;
++			}
++			last = v;
++		}
++		if (!told && (t == 4u * 60u || t == 4u * 600u)) {
++			modem_reason(t == 4u * 60u ? "60 s after ready" : "600 s after ready");
++		}
++		IOSleep(250);
++	}
++	printf("VEUX MODEM: watch ends after 30 min\n");
++}
++
+ void
+ veux_smp2p_modem(void)
+ {
+ 	uint32_t part = veux_smp2p("modem", 1, 435, 428, 2, 120);
+ 	if (part) {
+ 		veux_glink_add(1, "modem", part, 2);
++		modem_part = part;
++		modem_reason("at ready");
++		thread_t th;
++		if (kernel_thread_start(modem_watch, NULL, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++		}
+ 	}
+ }
+ 
