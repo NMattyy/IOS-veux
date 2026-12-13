@@ -9,7 +9,7 @@ made (guide step 4). Changing them needs a new boot image only, not a new kernel
 debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress rd=ufsroot0 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 veuxfb_hz=30 veuxrtcoffset=N
 ```
 
-`veuxrtcoffset` is different on every phone: see "Date and time" in the main README. A kernel older than xnu 0021
+`veuxrtcoffset` is different on every phone: see "Date and time" in the [main README](../README.md). A kernel older than xnu 0021
 also needs `ufsrw=1 rootrw=1 veuxfb_noconsole=1 veuxtouchrawx=8640 veuxtouchrawy=19200 veuxcpufreq=1`: since 0021
 they are the defaults.
 
@@ -57,7 +57,7 @@ Values are numbers unless said otherwise; "default" is the value when the boot-a
 | --- | --- | --- |
 | `veuxcpufreq=0` | 1 | 1: run the cores at their top normal speed (A78 2208 MHz, A55 1804 MHz) instead of the bootloader's (A78 691 MHz). From 75 C (any CPU sensor) a middle speed, from 85 C the lowest, back up under 65 C. 0 = only log the speeds |
 | `veuxpsci_off=0` | 1 | power off and reboot by spinning instead of asking the firmware (PSCI) |
-| `veuxrtcoffset=N` | 0 | seconds to add to the clock chip's time: see "Date and time" in the main README |
+| `veuxrtcoffset=N` | 0 | seconds to add to the clock chip's time: see "Date and time" in the [main README](../README.md) |
 | `veuxbattery=N` | 2 | battery service: 2 reads the fuel gauge and the charger; 0 always shows 100 %, on power; 1 an older PMIC estimate (uncalibrated) |
 | `veuxbattery_secs=N` | 1 | how often (seconds) the battery is read |
 
@@ -108,22 +108,5 @@ These are for working on the port; a normal boot does not need them.
 | `veuxiolog=LIST` | with `veuxdebug=1` backboardd,SpringBoard, else off | log the IOKit lookups these processes make (`-` = off) |
 | `veuxnull=LIST` | with `veuxdebug=1` backboardd,SpringBoard, else off | log what these processes write to /dev/null (`-` = off) |
 
-## Shim build options
-
-These are not boot-args: they are set when the shim boot image is built (`./build.sh` in this folder, guide step 4).
-
-| Option | Default | What it does |
-| --- | --- | --- |
-| `SHIM_SCREEN=1 ./build.sh ...` | 0 | the shim's red loader screen and its lines on every boot. By default the shim draws nothing, except on an error |
-
-`tools/mkpayload.py` options, also set when the image is made:
-
-| Option | What it does |
-| --- | --- |
-| `--cmdline '...'` | the boot-args above |
-| `--logo FILE` | Apple's boot logo (`applelogo@3x~iphone.im4p` from the IPSW), shown from the start of the boot |
-| `--gpufw FILE` | your phone's own `a630_sqe.fw` (vendor partition), the GPU starts (`veuxgpu=4`) only with it |
-| `--zapfw FILE` | your phone's own `a615_zap.mdt` (vendor partition, with its `.bNN` files next to it), the zap shader (`veuxzap`) |
-| `--adspfw FILE` | your phone's own `image/adsp.mdt` (modem partition, with its `.bNN` files next to it), the ADSP starts only with it |
-| `--serial TEXT` | the serial number iOS reads (Settings > General > About). Default `VEUX00000000`, made up. The model number (MQA52), region (LL/A) and regulatory model (A1901) are an iPhone X's, like the rest of the identity iOS sees |
-| `--ramdisk FILE` | a root image in memory, booted with `rd=md0` instead of `rd=ufsroot0` |
+Options that are set when the boot image is made (the shim's and `tools/mkpayload.py`'s) are in
+[shim.md](shim.md).

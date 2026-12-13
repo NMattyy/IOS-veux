@@ -40,9 +40,11 @@ Tracker: https://hackios.appaiproxy.com/device/redmi-note-11-pro-5g · Diary: [n
 | `.github/workflows/xnu.yml` | builds the kernel on GitHub's macOS runners (Intel) |
 | `.github/workflows/xnu-intel-cache.yml` | the same build with a compiler cache kept between runs (Intel) |
 | `.github/workflows/xnu-arm.yml` | the same build on an Apple Silicon runner |
-| `xnu/patches/` | the XNU patches for veux (shim console, UFS root, keys, touch, ...) |
-| `shim/` | the boot shim that loads XNU from Android's boot image format; [shim/README.md](shim/README.md) lists every boot-arg |
-| `tools/` | the Apple device tree and payload tools, the root builder (`build-ios-root.sh`), the log reader (`veux-log-pull.sh`); for other phones, a minimal root builder (`minimal-build-ios-root.sh`) with only the generic tweaks (`generic-root-tweaks.py`) |
+| `xnu/patches/` | the XNU patches for veux, one per component ([xnu/patches/README.md](xnu/patches/README.md)) |
+| `shim/` | the boot shim that loads XNU from Android's boot image format ([docs/shim.md](docs/shim.md)) |
+| `tools/` | the PC's tools: device tree and payload, the root builder, the log reader, the USB command client ([docs/tools.md](docs/tools.md)) |
+| `userland/` | programs that run inside iOS: the vibration driver, BlueTool's stand-in, veuxsh, and tests ([docs/userland.md](docs/userland.md)) |
+| `docs/` | what each folder and file does ([docs/README.md](docs/README.md)), and every boot-arg ([docs/boot-args.md](docs/boot-args.md)) |
 | [notes.md](notes.md) | what worked, day by day |
 
 The repository holds sources only. Nothing built goes into git, and nothing from Apple or Xiaomi either:
@@ -145,7 +147,7 @@ python3 tools/unpack_bootv2.py shim/out/shim-boot.img shim/out/check && cmp shim
 What works is on by default: the writable disk and root, full CPU speed, the touch range, USB networking, vibration,
 Bluetooth, and the GPU and ADSP when their firmware is given (`--gpufw`, `--zapfw`, `--adspfw`). A kernel older than
 xnu 0021 also needs `ufsrw=1 rootrw=1 veuxfb_noconsole=1 veuxtouchrawx=8640 veuxtouchrawy=19200 veuxcpufreq=1` in
-the line above. All the boot-args are in [shim/README.md](shim/README.md).
+the line above. All the boot-args are in [docs/boot-args.md](docs/boot-args.md).
 
 ### 5. The iOS root
 
@@ -221,7 +223,7 @@ cd ~/veux/IOS-veux && tools/veux-log-pull.sh logs/boot.txt      # read-only
 ```
 
 By default the phone shows no kernel text on the screen (a panic still does), and the log keeps only one-time lines
-and errors. Every boot-arg is described in [shim/README.md](shim/README.md). To get more, add these boot-args to the `--cmdline` in step 4 and rebuild the boot image (no new kernel
+and errors. Every boot-arg is described in [docs/boot-args.md](docs/boot-args.md). To get more, add these boot-args to the `--cmdline` in step 4 and rebuild the boot image (no new kernel
 build is needed):
 
 | Boot-arg | Effect |
