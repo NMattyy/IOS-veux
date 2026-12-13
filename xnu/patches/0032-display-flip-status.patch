@@ -1,0 +1,105 @@
+diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+--- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
++++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+@@ -68,7 +68,23 @@ extern "C" bool veux_gpu_done(uint32_t seq);
+ static uint32_t veux_fb_gpuwait = 1;
+ static uint64_t veux_fb_gpu_waits, veux_fb_gpu_wait_us, veux_fb_gpu_late;
+ static uint64_t veux_fb_sw_calls, veux_fb_sw_us, veux_fb_sw_late;
+-static uint64_t veux_fb_flips, veux_fb_unflips, veux_fb_latch_us, veux_fb_latch_max;      /* (step 31) over a minute */     /* (xnu 0042) SwapWait over a minute */
++static uint64_t veux_fb_flips, veux_fb_unflips, veux_fb_latch_us, veux_fb_latch_max;      /* (step 31) over a minute */
++/* (step 32) the zero-copy state for the minute line: set up at start, and why the minute's frames were copied */
++static const char *veux_fb_flip_state = "not asked (veuxfbflip=0)";
++static const char *veux_fb_copy_why[4];
++static uint64_t veux_fb_copy_n[4];
++static void
++veux_fb_copy_note(const char *why)
++{
++	for (unsigned i = 0; i < 4; i++) {
++		if (veux_fb_copy_why[i] == NULL || veux_fb_copy_why[i] == why) {
++			veux_fb_copy_why[i] = why;
++			veux_fb_copy_n[i]++;
++			return;
++		}
++	}
++}
++extern void veux_surface_pool_stats(uint32_t *n, uint32_t *used, uint32_t *given, uint32_t *missed);     /* (xnu 0042) SwapWait over a minute */
+ 
+ static bool
+ veux_fb_gpu_idle(unsigned ms)
+@@ -706,6 +722,9 @@ AppleCLCD::start(IOService *provider)
+ 		(void)PE_parse_boot_argn("veuxfbflipbufs", &bufs, sizeof(bufs));
+ 		(void)PE_parse_boot_argn("veuxfbflippa", &pa, sizeof(pa));
+ 		const uint64_t slot = 12ull << 20;
++		if (flip) {
++			veux_fb_flip_state = "off: not the default fit (veuxfb_fit=1) or a bad pool";
++		}
+ 		if (flip && fFit && fScaledW == fWidth && fScaledH == fHeight && fScaledY == 0 && bufs >= 2 && bufs <= 16 &&
+ 		    pa >= 0xd0400000u && (uint64_t)pa + bufs * slot <= 0xf3400000ull) {
+ 			fMdp = (volatile uint8_t *)ml_io_map(0x05e00000, 0x70000);
+@@ -722,9 +741,11 @@ AppleCLCD::start(IOService *provider)
+ 				}
+ 				veux_surface_pool_setup(pa, slot, bufs, fLogicalW, fLogicalH);
+ 				fFlip = true;
++				veux_fb_flip_state = "on";
+ 				IOLog("VEUX FB: zero-copy present on: %u scanout buffers at %#x, columns %u-%u scaled onto %ux%u\n", bufs,
+ 				    pa, fViewX, fViewX + fViewW - 1, fWidth, fHeight);
+ 			} else {
++				veux_fb_flip_state = "off: the display not as the bootloader usually leaves it";
+ 				IOLog("VEUX FB: zero-copy present off: the display is not as expected (vig0 addr %#x size %#x qseed op %#x "
+ 				    "src op %#x ctl0 %#x)\n", MR(0x5014), MR(0x5000), MR(0x5a04), MR(0x5038), MR(0x2000));
+ 			}
+@@ -878,6 +899,19 @@ veux_fb_stat_present(uint64_t ns)
+ 			    veux_fb_stat_max / 1000, veux_fb_swap_count - veux_fb_stat_swaps0, veux_fb_gpu_waits,
+ 			    veux_fb_gpu_waits ? veux_fb_gpu_wait_us / veux_fb_gpu_waits : 0, veux_fb_gpu_late, veux_fb_sw_calls,
+ 			    veux_fb_sw_calls ? veux_fb_sw_us / veux_fb_sw_calls : 0, veux_fb_sw_late);
++			{
++				uint32_t pn = 0, pu = 0, pg = 0, pm = 0;
++				veux_surface_pool_stats(&pn, &pu, &pg, &pm);
++				IOLog("VEUX FB: zero-copy %s; pool %u buffers, %u in use, %u given, %u full; copied: %s %llu, %s %llu, %s %llu\n",
++				    veux_fb_flip_state, pn, __builtin_popcount(pu), pg, pm,
++				    veux_fb_copy_why[0] ? veux_fb_copy_why[0] : "-", veux_fb_copy_n[0],
++				    veux_fb_copy_why[1] ? veux_fb_copy_why[1] : "-", veux_fb_copy_n[1],
++				    veux_fb_copy_why[2] ? veux_fb_copy_why[2] : "-", veux_fb_copy_n[2]);
++				for (unsigned i = 0; i < 4; i++) {
++					veux_fb_copy_why[i] = NULL;
++					veux_fb_copy_n[i] = 0;
++				}
++			}
+ 			if (veux_fb_flips != 0 || veux_fb_unflips != 0) {
+ 				IOLog("VEUX FB: zero-copy: %llu flips, %llu times back to copying; latch avg %llu us max %llu us\n",
+ 				    veux_fb_flips, veux_fb_unflips, veux_fb_latch_us / (veux_fb_flips + veux_fb_unflips),
+@@ -1251,6 +1285,7 @@ AppleCLCD::flipLatch(const char *what)
+ 	}
+ 	if (MR(0x2018) & 1u) {
+ 		IOLog("VEUX FB: zero-copy present: %s: the flush did not take in 50 ms: off for this boot\n", what);
++		veux_fb_flip_state = "off: a flush did not take";
+ 		fFlip = false;
+ 		return false;
+ 	}
+@@ -1503,6 +1538,7 @@ AppleCLCD::present(const uint8_t *rec)
+ 		if (why != NULL) {
+ 			/* copied below into the panel memory: VIG0 back on it once the copy is there */
+ 			fUnflipWhy = why;
++			veux_fb_copy_note(why);
+ 		}
+ 	}
+ 
+diff --git a/iokit/Kernel/arm/VeuxSurface.cpp b/iokit/Kernel/arm/VeuxSurface.cpp
+--- a/iokit/Kernel/arm/VeuxSurface.cpp
++++ b/iokit/Kernel/arm/VeuxSurface.cpp
+@@ -96,6 +96,15 @@ veux_surface_pool_setup(uint64_t phys, uint64_t slot, uint32_t n, uint32_t w, ui
+ 	veux_pool.h = h;
+ }
+ 
++void
++veux_surface_pool_stats(uint32_t *n, uint32_t *used, uint32_t *given, uint32_t *missed)
++{
++	*n = veux_pool.n;
++	*used = veux_pool.used;
++	*given = veux_pool.given;
++	*missed = veux_pool.missed;
++}
++
+ uint64_t
+ veux_surface_pool_pa(VeuxSurface *s)
+ {
