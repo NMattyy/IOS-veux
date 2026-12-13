@@ -11,8 +11,8 @@ turned the plain mkiosroot.sh output into the images that reach the home
 screen (image versions v8-v14 in abujcec/ios-port-veux NOTES.md):
 
   launchd.plist   _PanicOnCrash -> _PanicOnCrasX (a crashing daemon must not
-                  panic the system); CommCenter jobs removed (no baseband: it
-                  crash-loops and Setup blocks on its CoreTelephony XPC)
+                  panic the system); the cellular CommCenter job removed (no
+                  baseband); CommCenter-noncellular kept (auto-lock needs it)
   containers      /private/var/containers/{Bundle,Data/System,Shared/SystemGroup,Temp}
                   (on iOS they live on the data volume)
   migration       LastSystemVersion so DataMigration does not run for an hour
@@ -81,7 +81,10 @@ def launchd(root):
         if '_PanicOnCrash' in job:
             job['_PanicOnCrasX'] = job.pop('_PanicOnCrash')
             renamed += 1
-    removed = [k for k, j in jobs.items() if j.get('Label') == 'com.apple.CommCenter']
+    # Only the cellular job goes: CommCenter-noncellular (loaded when the device tree has no baseband node, as ours)
+    # stays. Without any CommCenter, SpringBoard's failed CoreTelephony lookups reset its idle timer and auto-lock
+    # never fires (the Pixel 3 port's finding; on veux the user saw no auto-lock, 13/12/2026).
+    removed = [k for k, j in jobs.items() if j.get('Label') == 'com.apple.CommCenter' and 'noncellular' not in k]
     for k in removed:
         del jobs[k]
     save(path, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
