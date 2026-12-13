@@ -4,6 +4,32 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 13/12/2026 afternoon (k109-k116): Wi-Fi scans and iOS's wifid runs, auto-lock, why frames are copied
+
+- **Auto-lock (k110):** the screen dims and turns off by itself once CommCenter-noncellular is back in launchd.plist
+  (a live edit on the phone, with a backup; `tools/veux-root-tweaks.py` now keeps that job). CommCenter's SIGSEGVs
+  went with step 0034 (an `AppleIPAppender` stand-in, from the Pixel 3 port); its SIGABRT every ~15 s stays, and can
+  bring the brightness back up now and then (seen by the user).
+- **Zero-copy display (k112):** with `veuxfbflip=1` the display scans out backboardd's own surfaces, scaled by QSEED3
+  (149 flips a minute). The user saw no difference on screen, and none in smoothness either: only a quarter of the
+  frames came from the 6-buffer pool. k116 (step 0040) showed why: backboardd makes a new 1125x2436 surface for every
+  frame (600-840 a minute) and frees each after 1.0-1.6 s, so ~16 are alive at once. Step 0042 makes the pool 22
+  buffers, for backboardd only, cleared on first use.
+- **GPU (k113):** without cleaning Arcturus's buffers (`veuxgpugemclean=0`, step 0037) the GPU stopped within two
+  minutes and backboardd turned the screen off: that cleaning stays.
+- **Wi-Fi radio (k113, step 0036):** with `veuxwlan=2` the kernel takes the radio past mission mode, as the Pixel 3
+  port does: an identity SMMU bank for the WLAN stream (0x80), copy engines, HTC, WMI READY with a locally
+  administered MAC, HTT, then passive 2.4 GHz scans every 10 s: 5-7 networks heard, -58 to -97 dBm. Network names
+  are not logged (step 0039: their length only).
+- **Wi-Fi for iOS (k116, step 0041):** the Pixel 3 port's station (WPA2 in the kernel), en0 and Apple80211, and a
+  `wlan` device-tree node (`mkadt.py`): launchd starts wifid, which queries the driver (power, capabilities,
+  channels, RSSI bounds), and configd added a Wi-Fi service for en0 on its own. Not yet tried: the network list in
+  Settings and joining (the password is typed on the phone only).
+- **Research (docs/research.md):** the speaker path's values from the phone's device tree (audio SMMU stream 0xa1,
+  LPASS LPI pins 10-13, amplifiers), what a native USB would take (lockdownd starts on `IOPortTransportState`;
+  usbmux in the kernel), and the charging hardware (bq25890, four charge pumps behind USB-PD PPS on an RT1711H,
+  bq27z561 gauge).
+
 ## 13/12/2026 (k104-k108): the WLAN firmware runs, the display can scan out any buffer
 
 - **Bluetooth (k104):** two boots without Bluetooth. The controller refused a ROM patch segment halfway at 460800 baud ("segment 231 (offset 55890) refused: status 0x3") and the driver gave up. The third k104 boot loaded it at once. Step 0025: up to 3 attempts, each from the power pulses, the retries at 115200.
