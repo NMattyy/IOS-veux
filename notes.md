@@ -4,6 +4,15 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 13/12/2026 (k104-k108): the WLAN firmware runs, the display can scan out any buffer
+
+- **Bluetooth (k104):** two boots without Bluetooth. The controller refused a ROM patch segment halfway at 460800 baud ("segment 231 (offset 55890) refused: status 0x3") and the driver gave up. The third k104 boot loaded it at once. Step 0025: up to 3 attempts, each from the power pulses, the retries at 115200.
+- **Modem (k103-k104):** the modem asked for nothing after the QRTR hello and its watchdog stopped it at 65 s. The k100 kernel, booted again the same morning, worked, and so did k102. Cause: step 0022 gave WLFW our port 0x4013, which is rmtfs's, and checked it first, so every EFS request was dropped. Step 0026 moves WLFW to 0x4014. k106: EFS, `544_0_d.mbn` (1.7 MB) and the mcfg files over TFTP, 48 services, no watchdog for the 3 minutes watched.
+- **Wi-Fi (k107-k108):** step 0027 listens on the modem's servreg notifier. k107: root_pd UP, wlan_pd UNINIT, and the modem never queried our locator. Step 0030 announces the locator as QRTR instance 0x101 (as Linux's pd-mapper does; we said 0x1). k108: the modem asked, read `wlanmdsp.mbn` (3970288 bytes, 3878 blocks), wlan_pd went UP and WLFW appeared. MSA ready after 4 ms, chip 0x150, firmware `WLAN.HL.3.3.2-00445-QCAHLSWMTPLZ-1`, board data `bdwlan.bin` (26328 bytes, 9 segments), cal report, **FW READY at +2.6 s**, copy-engine config, mission mode. Next: the data path (copy engines, HTC/WMI) and a scan, as the Pixel 3's stage 4.
+- **GPU (k106, k108):** at submit, 25-31 GB a minute of Arcturus's own buffers are cleaned against 9-14 GB of surfaces the CPU wrote. Step 0028 skipped buffers the program never mapped, but there were none (0 MB): Arcturus maps them all. 13-15 fps.
+- **Display (k106, k108):** the bootloader leaves VIG0 alone in use, 1080x2400 from 0x85200000, QSEED3 present (version 0x3000) and off. Step 0029 (`veuxfbscan=1`) pointed VIG0 at a copy of the frame in the free low bank (0xf0000000) for 15 s: the user saw no difference at all. The display fetches from that RAM, so iOS's buffers can be scanned out directly with no CPU copy.
+- The user also reports: no auto-lock, and the screen-off fade runs at about 3 frames a second (it is done by the CPU copy).
+
 ## 13/12/2026 morning (after k101): Wi-Fi research and the next steps prepared (no phone tests)
 
 Nobody could put the phone in fastboot this night, so nothing was tried on it; k101 stayed up, quiet.
