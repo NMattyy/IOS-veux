@@ -1,0 +1,68 @@
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+--- a/bsd/dev/veux_smem.c
++++ b/bsd/dev/veux_smem.c
+@@ -698,6 +698,7 @@ int veux_fat_read(uint32_t cluster, uint32_t size, uint32_t off, void *dst, uint
+ extern void *veux_gpu_alloc(uint32_t size, uint64_t *gpu_addr);
+ extern void flush_dcache(vm_offset_t addr, unsigned count, int phys);
+ extern void *IOMallocData(vm_size_t size);
++extern void IOFreeData(void *address, vm_size_t size);
+ uint64_t veux_scm_assign(uint64_t pa, uint64_t size, const uint32_t *dst, unsigned n);
+ 
+ static struct {
+@@ -1044,6 +1045,43 @@ rm_reply(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, uint16_t err,
+ 	ms_send(1, MS_RMTFS_PORT, node, port, r, off);
+ }
+ 
++/*
++ * modem_fs1 and modem_fs2 from the phone's own modemst1 and modemst2, read once into RAM, as Android's rmt_storage
++ * gives them (the user's permission, 13/12/2026). k89, k91: with both blank the modem read one sector of each, asked
++ * nothing more, and the whole SoC went to crash dump. Read-only: the partitions are never written (the modem's
++ * writes stay in RAM until the phone restarts), and nothing of what is in them is logged, only how much was read.
++ * modem_fsg and modem_fsc stay blank. veuxefs=0: both blank, as before.
++ */
++int veux_ufs_read_part(const char *part, uint64_t off, void *dst, uint32_t len);
++static const char *
++rm_load_efs(uint32_t id)
++{
++	static const char *const parts[2] = { "modemst1", "modemst2" };
++	uint32_t on = 1;
++	PE_parse_boot_argn("veuxefs", &on, sizeof(on));
++	if (!on) {
++		return "blank, in RAM (veuxefs=0)";
++	}
++	uint8_t *f = IOMallocData(RM_FILE_MAX);
++	if (f == NULL) {
++		return "blank, in RAM (no memory for the partition)";
++	}
++	bzero(f, RM_FILE_MAX);
++	uint32_t got = 0;
++	const uint32_t step = 64u << 10;
++	while (got < RM_FILE_MAX && veux_ufs_read_part(parts[id], got, f + got, step) == 0) {
++		got += step;
++	}
++	if (got == 0) {
++		IOFreeData(f, RM_FILE_MAX);
++		printf("VEUX RMTFS: %s: not read, blank\n", parts[id]);
++		return "blank, in RAM (partition not read)";
++	}
++	rm.file[id] = f;
++	printf("VEUX RMTFS: %s: %u KiB read into RAM (read-only: never written back)\n", parts[id], got >> 10);
++	return parts[id][8] == '1' ? "from modemst1, in RAM" : "from modemst2, in RAM";
++}
++
+ static void
+ rm_request(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
+ {
+@@ -1092,7 +1130,11 @@ rm_request(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
+ 			}
+ 		}
+ 		rm.opens++;
+-		printf("VEUX RMTFS: open \"%s\" from %u:%#x: %s\n", path, node, port, id == ~0u ? "unknown, refused" : "blank, in RAM");
++		const char *from = id == ~0u ? "unknown, refused" : "blank, in RAM";
++		if (id < 2 && rm.file[id] == NULL) {
++			from = rm_load_efs(id);
++		}
++		printf("VEUX RMTFS: open \"%s\" from %u:%#x: %s\n", path, node, port, from);
+ 		rm_reply(node, port, txn, msg, id == ~0u ? 0x2e : 0, &id, 0x10, 4);
+ 		break;
+ 	}
