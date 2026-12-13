@@ -1,0 +1,106 @@
+diff --git a/bsd/dev/veux_scm.c b/bsd/dev/veux_scm.c
+--- a/bsd/dev/veux_scm.c
++++ b/bsd/dev/veux_scm.c
+@@ -529,13 +529,17 @@ veux_pas_load_fat(const char *name, uint64_t pas_id, const char *part, uint64_t
+ }
+ 
+ void veux_modem_start(void);
+-void veux_rmtfs_prepare(void);
++bool veux_rmtfs_prepare(void);
+ 
+ static void
+ modem_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+ 	IOSleep(180000);	/* after the ADSP (120 s) */
+-	veux_rmtfs_prepare();
++	if (!veux_rmtfs_prepare()) {
++		/* (xnu 0043) without a shared buffer the modem can reach, it takes the whole SoC down: not started */
++		printf("VEUX PAS: modem NOT started: no rmtfs buffer below 4 GiB\n");
++		return;
++	}
+ 	printf("VEUX PAS: modem: loading from modem_a\n");
+ 	bool ok = veux_pas_load_fat("modem", 4, "modem_a", 0x8b800000ull, 0x10000000u);
+ 	printf("VEUX PAS: modem %s\n", ok ? "started by TrustZone" : "NOT started");
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+--- a/bsd/dev/veux_smem.c
++++ b/bsd/dev/veux_smem.c
+@@ -1169,8 +1169,8 @@ rm_request(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
+ 			 * ("fs_rmts_pm.c:996:[5, 6] rmts_read_iovec failed").
+ 			 */
+ 			uint64_t from = (uint64_t)sec * 512, n = (uint64_t)cnt * 512;
+-			uint64_t rel = (uint64_t)off - (rm.pa & 0xffffffffull);
+-			if ((uint64_t)off < (rm.pa & 0xffffffffull) || from + n > RM_FILE_MAX || rel + n > RM_BUF_SIZE) {
++			uint64_t rel = (uint64_t)off - rm.pa;     /* (xnu 0043) the whole address: the buffer is below 4 GiB */
++			if ((uint64_t)off < rm.pa || from + n > RM_FILE_MAX || rel + n > RM_BUF_SIZE) {
+ 				printf("VEUX RMTFS: piece %u: sector %u, address %#x, %u sectors: outside (buffer at %#llx)\n", i, sec,
+ 				    off, cnt, rm.pa);
+ 				err = 0x30;
+@@ -1241,8 +1241,44 @@ rm_request(uint32_t node, uint32_t port, const uint8_t *p, uint32_t len)
+ 
+ /* The rmtfs buffer, made and given to the modem from the modem's start thread (k75: the poll thread stopped for
+  * good right after offering rmtfs, with no rmtfs line: making it there is suspected). */
+-void veux_rmtfs_prepare(void);
+-void
++bool veux_rmtfs_prepare(void);
++extern void *IOMallocContiguous(vm_size_t size, vm_size_t alignment, uint64_t *physicalAddress);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++
++/*
++ * (xnu 0043) The shared buffer below 4 GiB. The modem gives its pieces' addresses (RW_IOVEC phys_offset) in 32 bits:
++ * k89-k96 had the buffer from veux_gpu_alloc, at 0x1_079x_xxxx, the modem's addresses were its low 32 bits, our check
++ * compared only those, and the modem read and wrote at 0x079x_xxxx -- elsewhere -- right after its first reads: the SoC
++ * in crash dump with the EFS blank (k89, k91) or real (k93, k96) alike. IOMallocContiguous with a physical address
++ * gives memory under 4 GiB; if it has none, a fixed piece of the low bank that the kernel does not use (Linux's
++ * System RAM c5100000-f5bfffff; our kernel's RAM starts at 0xd0400000): veuxrmtfspa=ADDR, default 0xc6000000, 0: none.
++ */
++static uint8_t *
++rm_low_buffer(uint64_t *pa)
++{
++	uint64_t p = 0;
++	uint8_t *v = (uint8_t *)IOMallocContiguous(RM_BUF_SIZE, 0x1000, &p);
++	if (v != NULL && p != 0 && p + RM_BUF_SIZE <= 0x100000000ull) {
++		*pa = p;
++		printf("VEUX RMTFS: buffer from IOMallocContiguous, below 4 GiB\n");
++		return v;
++	}
++	printf("VEUX RMTFS: IOMallocContiguous: %s\n", v == NULL ? "no memory below 4 GiB" : "above 4 GiB");
++	uint64_t fixed = 0xc6000000ull;
++	(void)PE_parse_boot_argn("veuxrmtfspa", &fixed, sizeof(fixed));
++	if (fixed == 0 || (fixed & 0xfffull) || fixed + RM_BUF_SIZE > 0x100000000ull) {
++		return NULL;
++	}
++	v = (uint8_t *)ml_io_map_wcomb((vm_offset_t)fixed, RM_BUF_SIZE);
++	if (v == NULL) {
++		return NULL;
++	}
++	*pa = fixed;
++	printf("VEUX RMTFS: buffer at the fixed %#llx (write-combined)\n", (unsigned long long)fixed);
++	return v;
++}
++
++bool
+ veux_rmtfs_prepare(void)
+ {
+ 	for (uint32_t i = 0; i < 2; i++) {
+@@ -1251,10 +1287,10 @@ veux_rmtfs_prepare(void)
+ 		}
+ 	}
+ 	printf("VEUX RMTFS: allocating the %u-byte shared buffer\n", RM_BUF_SIZE);
+-	rm.buf = veux_gpu_alloc(RM_BUF_SIZE, &rm.pa);
++	rm.buf = rm_low_buffer(&rm.pa);
+ 	if (rm.buf == NULL) {
+-		printf("VEUX RMTFS: no contiguous buffer\n");
+-		return;
++		printf("VEUX RMTFS: no contiguous buffer below 4 GiB\n");
++		return false;
+ 	}
+ 	bzero(rm.buf, RM_BUF_SIZE);
+ 	flush_dcache((vm_offset_t)rm.buf, RM_BUF_SIZE, 0);
+@@ -1262,6 +1298,7 @@ veux_rmtfs_prepare(void)
+ 	static const uint32_t vms[3] = { 3, 15, 43 };
+ 	rm.assigned = veux_scm_assign(rm.pa, RM_BUF_SIZE, vms, 3) == 0;
+ 	printf("VEUX RMTFS: buffer %s\n", rm.assigned ? "shared" : "NOT shared");
++	return true;
+ }
+ 
+ /* DATA from the modem to one of our ports */
