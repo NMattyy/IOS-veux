@@ -1,0 +1,24 @@
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+--- a/bsd/dev/veux_smem.c
++++ b/bsd/dev/veux_smem.c
+@@ -720,6 +720,20 @@ ms_send(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port,
+ 	if (len > MS_BLK_MAX + 32) {
+ 		return false;
+ 	}
++	/*
++	 * veuxmsslow=1 (with ufslogsecs=1, the default with veuxdebug=1): 1.5 s before every packet to the modem, so the
++	 * lines about the request it answers are on disk before the modem goes on. k89: the whole SoC went to crash dump
++	 * within a second of the modem's two EFS reads, and the lines after them never reached the disk.
++	 */
++	static int slow = -1;
++	if (slow < 0) {
++		uint32_t v = 0;
++		PE_parse_boot_argn("veuxmsslow", &v, sizeof(v));
++		slow = v ? 1 : 0;
++	}
++	if (slow) {
++		IOSleep(1500);
++	}
+ 	bzero(buf, 32);
+ 	uint32_t *h = (uint32_t *)buf;
+ 	h[0] = 1; h[1] = type; h[2] = QRTR_NODE_APPS; h[3] = src_port;
