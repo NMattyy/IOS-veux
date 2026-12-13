@@ -204,6 +204,66 @@ index 879680a7..efff24a6 100644
  		[_queue hakiosDefer:^{
  			for (NSArray *w in waits) {
  				[[w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
+diff --git a/graphics/arcturus/src/c_api.cpp b/graphics/arcturus/src/c_api.cpp
+index d4074481..afb4d53d 100644
+--- a/graphics/arcturus/src/c_api.cpp
++++ b/graphics/arcturus/src/c_api.cpp
+@@ -288,7 +288,8 @@ static arcturus_engine_device* deviceOn(std::unique_ptr<Transport> t) {
+ // (the first start: CoreAnimation's warm-up is 200 and more). The kernel draws it only while the boot logo is up.
+ namespace {
+ constexpr uint32_t kBootProgress = 0x7a;
+-Transport* gBootTransport;
++Transport* gBootTransport;     // the device's that opened it; cleared by arcturus_engine_close (under gBootLock)
++std::mutex gBootLock;
+ std::atomic<uint32_t> gBootDone;
+ uint32_t gBootExpected = 200;
+ 
+@@ -306,6 +307,9 @@ uint32_t stagesCached() {
+ }
+ 
+ void bootTick() {
++    // (veux) under gBootLock: the device that set gBootTransport can be closed (its Transport freed) while another
++    // compiles; before, every boot's first backboardd crashed here calling into the freed Transport (k87-k93).
++    std::lock_guard<std::mutex> lock(gBootLock);
+     Transport* t = gBootTransport;
+     const uint32_t done = ++gBootDone;
+     if (t == nullptr) return;
+@@ -320,6 +324,7 @@ void bootTick() {
+ }
+ 
+ void bootProgressFrom(Transport& t) {
++    std::lock_guard<std::mutex> lock(gBootLock);
+     const char* name = getprogname();
+     if (name == nullptr || strcmp(name, "backboardd") != 0 || gBootTransport != nullptr) return;
+     const uint32_t cached = stagesCached();
+@@ -327,6 +332,11 @@ void bootProgressFrom(Transport& t) {
+     gBootTransport = &t;
+     stageLookedUp = bootTick;
+ }
++
++void bootProgressForget(Transport& t) {
++    std::lock_guard<std::mutex> lock(gBootLock);
++    if (gBootTransport == &t) gBootTransport = nullptr;
++}
+ }  // namespace
+ #endif
+ #endif
+@@ -360,7 +370,14 @@ arcturus_engine_device* arcturus_engine_open(void) {
+ 
+ arcturus_engine_device* arcturus_engine_open_fake(void) { return deviceOn(std::make_unique<FakeGpu>(true)); }
+ 
+-void arcturus_engine_close(arcturus_engine_device* d) { delete d; }
++void arcturus_engine_close(arcturus_engine_device* d) {
++#ifdef __APPLE__
++#if TARGET_OS_IPHONE || defined(ARCTURUS_ENGINE_IOKIT)
++    if (d != nullptr && d->gpu != nullptr) bootProgressForget(d->gpu->transport());
++#endif
++#endif
++    delete d;
++}
+ 
+ uint64_t arcturus_engine_gpu_id(arcturus_engine_device* d) { return d->gpu->chipId(); }
+ 
 diff --git a/graphics/arcturus/src/command.cpp b/graphics/arcturus/src/command.cpp
 index 316d8d1f..242205d4 100644
 --- a/graphics/arcturus/src/command.cpp
@@ -232,10 +292,28 @@ index 316d8d1f..242205d4 100644
  
  std::shared_ptr<Buffer> CommandQueue::privateMemory(uint32_t bytes, bool perWave, PrivateMemory* out, std::string* why) {
 diff --git a/graphics/arcturus/src/render.cpp b/graphics/arcturus/src/render.cpp
-index b4d23835..1d1e5329 100644
+index b4d23835..8edaf607 100644
 --- a/graphics/arcturus/src/render.cpp
 +++ b/graphics/arcturus/src/render.cpp
-@@ -728,7 +728,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
+@@ -271,7 +271,16 @@ bool pushedRanges(const Stage& s, const Bindings& b, std::vector<PushedRange>* o
+             continue;
+         }
+         if (r.block >= b.buffers.size() || b.buffers[r.block].buffer == nullptr) {
+-            return refuse(why, name() + ": no buffer bound at index " + n(r.block) + " (its constant buffer)");
++            // (veux) nothing bound where the program may read constants: zeros, not a refused draw. Metal draws it
++            // (reading an unbound buffer is the program's business), and ir3 pushes ranges for reads it cannot prove
++            // dead -- Freeform's brushStrokeVertexShader reads buffer 1 only behind a branch, and every stroke was
++            // refused (k124-k126, 162 times).
++            if (r.sizeDwords == 0 || r.sizeDwords % 4 != 0 || r.offsetVec4 + r.sizeDwords / 4 > k.constlen) {
++                return refuse(why, name() + ": no buffer bound at index " + n(r.block) + " (its constant buffer)");
++            }
++            PushedRange& z = nextSlot(r.offsetVec4, r.sizeDwords / 4, 0);
++            z.words.assign(r.sizeDwords, 0u);
++            continue;
+         }
+         const Binding& x = b.buffers[r.block];
+         if (x.offset % 4 != 0 || x.offset > x.buffer->length()) {
+@@ -728,7 +737,7 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
                  d.dword[0] |= A6XX_TEX_CONST_0_TILE_MODE(TILE6_2);
                  d.dword[2] = A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(gmem->binW * a.texture->info().bytesPerPixel * a.texture->samples());
                  d.dword[3] = 0;
@@ -451,62 +529,3 @@ index c83fb56c..020c3eed 100644
                          }
                          report(ok && completed(*cb) && right == W * H, "ycbcr, '420f' sampled as one texture: " + std::to_string(right) +
                                                                             " of 4096 pixels 20 60 a0 ff (Y, Cb, Cr); pixel 0 reads " + hex8(first) +
-diff --git a/graphics/arcturus/src/c_api.cpp b/graphics/arcturus/src/c_api.cpp
---- a/graphics/arcturus/src/c_api.cpp
-+++ b/graphics/arcturus/src/c_api.cpp
-@@ -288,7 +288,8 @@ static arcturus_engine_device* deviceOn(std::unique_ptr<Transport> t) {
- // (the first start: CoreAnimation's warm-up is 200 and more). The kernel draws it only while the boot logo is up.
- namespace {
- constexpr uint32_t kBootProgress = 0x7a;
--Transport* gBootTransport;
-+Transport* gBootTransport;     // the device's that opened it; cleared by arcturus_engine_close (under gBootLock)
-+std::mutex gBootLock;
- std::atomic<uint32_t> gBootDone;
- uint32_t gBootExpected = 200;
- 
-@@ -306,6 +307,9 @@ uint32_t stagesCached() {
- }
- 
- void bootTick() {
-+    // (veux) under gBootLock: the device that set gBootTransport can be closed (its Transport freed) while another
-+    // compiles; before, every boot's first backboardd crashed here calling into the freed Transport (k87-k93).
-+    std::lock_guard<std::mutex> lock(gBootLock);
-     Transport* t = gBootTransport;
-     const uint32_t done = ++gBootDone;
-     if (t == nullptr) return;
-@@ -320,6 +324,7 @@ void bootTick() {
- }
- 
- void bootProgressFrom(Transport& t) {
-+    std::lock_guard<std::mutex> lock(gBootLock);
-     const char* name = getprogname();
-     if (name == nullptr || strcmp(name, "backboardd") != 0 || gBootTransport != nullptr) return;
-     const uint32_t cached = stagesCached();
-@@ -327,6 +332,11 @@ void bootProgressFrom(Transport& t) {
-     gBootTransport = &t;
-     stageLookedUp = bootTick;
- }
-+
-+void bootProgressForget(Transport& t) {
-+    std::lock_guard<std::mutex> lock(gBootLock);
-+    if (gBootTransport == &t) gBootTransport = nullptr;
-+}
- }  // namespace
- #endif
- #endif
-@@ -360,7 +370,14 @@ arcturus_engine_device* arcturus_engine_open(void) {
- 
- arcturus_engine_device* arcturus_engine_open_fake(void) { return deviceOn(std::make_unique<FakeGpu>(true)); }
- 
--void arcturus_engine_close(arcturus_engine_device* d) { delete d; }
-+void arcturus_engine_close(arcturus_engine_device* d) {
-+#ifdef __APPLE__
-+#if TARGET_OS_IPHONE || defined(ARCTURUS_ENGINE_IOKIT)
-+    if (d != nullptr && d->gpu != nullptr) bootProgressForget(d->gpu->transport());
-+#endif
-+#endif
-+    delete d;
-+}
- 
- uint64_t arcturus_engine_gpu_id(arcturus_engine_device* d) { return d->gpu->chipId(); }
- 
