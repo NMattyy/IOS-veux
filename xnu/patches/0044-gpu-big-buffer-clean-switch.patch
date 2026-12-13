@@ -1,0 +1,60 @@
+diff --git a/iokit/Kernel/arm/VeuxHakiosGPU.cpp b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+--- a/iokit/Kernel/arm/VeuxHakiosGPU.cpp
++++ b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+@@ -256,6 +256,13 @@ static uint64_t hk_stat_skip_bytes, hk_stat_surf_bytes, hk_stat_gem_bytes, hk_st
+  * (one a frame with Metal) was cleaned at its first submit, ~13 MB a frame. veuxgpupoolclean=1: cleaned as before.
+  */
+ static uint64_t hk_stat_pool_bytes;
++/*
++ * (step 44) veuxgpugembig=N (MB, 0 = off, the default): Arcturus's own buffers of N MB or more are not cleaned at
++ * submit or after a wait. k117: its largest is 11 MB (a whole-screen picture's worth), cleaned every submit, while
++ * skipping all of them (step 37) stopped the GPU: its command streams are small. A test, off unless asked.
++ */
++static uint32_t hk_gem_big_mb = 0;
++static uint64_t hk_stat_gembig_bytes;
+ static int hk_pool_clean = 0;
+ /*
+  * (step 28) Arcturus's buffers the program never mapped (render targets and the like: only the GPU touches them) are
+@@ -294,6 +301,7 @@ hk_stat_report(void)
+ 		(void)PE_parse_boot_argn("veuxgpumapskip", &hk_map_skip, sizeof(hk_map_skip));
+ 		(void)PE_parse_boot_argn("veuxgpugemclean", &hk_gem_clean, sizeof(hk_gem_clean));
+ 		(void)PE_parse_boot_argn("veuxgpupoolclean", &hk_pool_clean, sizeof(hk_pool_clean));
++		(void)PE_parse_boot_argn("veuxgpugembig", &hk_gem_big_mb, sizeof(hk_gem_big_mb));
+ 		return;
+ 	}
+ 	if (hk_us(now - hk_stat_t0) < 60000000ull) {
+@@ -306,12 +314,12 @@ hk_stat_report(void)
+ 		    hk_us(hk_stat_submit_abs) / hk_stat_submits, hk_stat_waits, hk_us(hk_stat_wait_abs) / hk_stat_waits,
+ 		    hk_stat_wait_bytes >> 20, hk_us(hk_stat_clean_abs) / hk_stat_waits, hk_stat_skip_bytes >> 20);
+ 		IOLog("VEUX HKGPU: last 60 s at submit: %llu MB of surfaces the CPU wrote, %llu MB of Arcturus's own buffers "
+-		    "(largest %llu KB); %llu MB of GPU-only buffers not cleaned; %llu MB of scanout-pool surfaces not cleaned\n", hk_stat_surf_bytes >> 20, hk_stat_gem_bytes >> 20,
+-		    hk_stat_gem_big >> 10, hk_stat_gpuonly_bytes >> 20, hk_stat_pool_bytes >> 20);
++		    "(largest %llu KB); %llu MB of GPU-only buffers not cleaned; %llu MB of scanout-pool surfaces not cleaned; %llu MB of big buffers not cleaned\n", hk_stat_surf_bytes >> 20, hk_stat_gem_bytes >> 20,
++		    hk_stat_gem_big >> 10, hk_stat_gpuonly_bytes >> 20, hk_stat_pool_bytes >> 20, hk_stat_gembig_bytes >> 20);
+ 	}
+ 	hk_stat_t0 = now;
+ 	hk_stat_submits = hk_stat_waits = hk_stat_submit_bytes = hk_stat_wait_bytes = hk_stat_skip_bytes = 0;
+-	hk_stat_surf_bytes = hk_stat_gem_bytes = hk_stat_gem_big = hk_stat_gpuonly_bytes = hk_stat_pool_bytes = 0;
++	hk_stat_surf_bytes = hk_stat_gem_bytes = hk_stat_gem_big = hk_stat_gpuonly_bytes = hk_stat_pool_bytes = hk_stat_gembig_bytes = 0;
+ 	hk_stat_submit_abs = hk_stat_wait_abs = hk_stat_clean_abs = 0;
+ }
+ 
+@@ -711,6 +719,8 @@ HakiosGPUUserClient::submit(struct msm_gem_submit *r)
+ 				hk_stat_gpuonly_bytes += b->size;
+ 			} else if (!hk_pool_clean && b->surf != NULL && b->surf->poolSlot != 0) {
+ 				hk_stat_pool_bytes += b->size;          /* (step 43) */
++			} else if (hk_gem_big_mb != 0 && b->surf == NULL && b->size >= ((uint64_t)hk_gem_big_mb << 20)) {
++				hk_stat_gembig_bytes += b->size;        /* (step 44) */
+ 			} else if (hk_seed_skip && b->surf != NULL && b->seedValid && seed == b->cleanSeed) {
+ 				hk_stat_skip_bytes += b->size;
+ 			} else {
+@@ -831,7 +841,8 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 				Buffer *b = &fBuf[i];
+ 				if (b->md != NULL && b->kva != 0 && b->fence != 0 && (int32_t)(r->fence - b->fence) >= 0 &&
+ 				    (hk_clean_all || b->cleanFence != b->fence) && !(hk_map_skip && b->surf == NULL && !b->cpuMapped) &&
+-				    !(!hk_gem_clean && b->surf == NULL) && !(!hk_pool_clean && b->surf != NULL && b->surf->poolSlot != 0)) {
++				    !(!hk_gem_clean && b->surf == NULL) && !(!hk_pool_clean && b->surf != NULL && b->surf->poolSlot != 0) &&
++				    !(hk_gem_big_mb != 0 && b->surf == NULL && b->size >= ((uint64_t)hk_gem_big_mb << 20))) {
+ 					uint32_t seed = b->surf != NULL ? veux_surface_seed_now(b->surf) : 0;
+ 					flush_dcache((vm_offset_t)b->kva, (unsigned)b->size, 0);
+ 					if (b->surf != NULL && b->seedValid) {
