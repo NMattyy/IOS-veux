@@ -4,6 +4,22 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 13/12/2026 (k84): CoreAnimation draws through Metal on the GPU
+
+- veuxca (userland/veuxca), run as /private/var/veux/veuxm with `veuxmetal=1 metal_procs=veuxm`: a CARenderer on a
+  256x256 BGRA Metal texture drew a red layer, a green 64x64 square and a blue rounded square (radius 24) in one
+  command buffer ("com.apple.coreanimation.command-buffer"), with CoreAnimation's own shaders from
+  QuartzCore.framework/default.pipelinelib (451 variants, 986 pipelines) compiled by ArcturusEngine. Pixels: red
+  52676, green 4096 (exact), blue 8676, other 88 (edges); the corner of the rounded square stays red: "the picture
+  is right".
+- So the renderer works off screen. backboardd on Metal (k79) committed nothing: the window server never asked
+  for a frame. Next: what its render loop waits for (display link / vsync from IOMobileFramebuffer, or the swap).
+- k84: Bluetooth's download 4.5 s as on k83; the controller still came after SpringBoard, so SpringBoard was
+  restarted once (0063's fallback). The live log starts after the early lines, so the supplies' timing is in the
+  disk log only.
+- The modem as on k76-k83: rmtfs open of modem_fs1/fs2, ALLOC_BUFF, request 0x7 answered, then silence. 0022
+  (pushed) watches its SMP2P bits after ready and logs SMEM 421's crash reason.
+
 ## 13/12/2026: the patches regrouped, one per component (0001-0020)
 
 The 63 patches are now 20, one per component; every changed file belongs to one patch, which holds all its changes.
