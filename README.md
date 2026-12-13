@@ -154,7 +154,7 @@ xnu 0021 also needs `ufsrw=1 rootrw=1 veuxfb_noconsole=1 veuxtouchrawx=8640 veux
 the line above. All the boot-args are in [docs/boot-args.md](docs/boot-args.md).
 
 The GPU firmware (`--gpufw`, `--zapfw`: `a630_sqe.fw`, and `a615_zap.mdt` with its `.bNN` files) is your phone's own,
-from its vendor partition ([docs/shim.md](docs/shim.md)), never from this repository. The boot-args you are most likely to change:
+from its vendor partition ([docs/shim.md](docs/shim.md)), never from this repository. The ADSP firmware (`--adspfw`: `image/adsp.mdt` with its `.bNN` files, which the modem and so Wi-Fi need) is your phone's own too, from its modem partition (`modem_a`, a FAT image: copy its `image` folder), never from this repository. The boot-args you are most likely to change:
 
 | Boot-arg | What it does |
 | --- | --- |
