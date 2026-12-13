@@ -4,6 +4,22 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 13/12/2026 (k88-k91): modem past the SIM tag; Metal's edge gestures
+
+- Modem. k88 (0025): the single-SIM tag (2) accepted; the modem then stopped on its first EFS read, which we refused:
+  the iovec's phys_offset is a physical address (0026). k89: both EFS reads (modem_fs1, fs2, blank, in RAM) answered;
+  within a second the whole SoC went to Qualcomm's crash dump mode (USB 05c6:900e), and every boot with the modem
+  did the same (a boot loop until fastboot). The disk log (slot A recovery) stops after the two reads: the lines
+  after never reached the disk. 0029 (`veuxmsslow=1`) slows our replies so the next try shows the last request.
+- Display UUIDs (0027, 0028): with an IOMFBUUID on the display (and displayUUID on the touch service) iOS got no
+  touch at all, on Metal and in software (k89, k90). Off by default since 0030. `userland/veuxdisp`: CoreAnimation and
+  backboardd see the same display in both modes (1125x2436, scale 3, "primary", no UUID).
+- Edge gestures on Metal. k91's log: the first backboardd crashed early ("Data/Stack execution not permitted", as
+  backboardd[57] did on k87) and launchd started a new one, but SpringBoard stayed. Later that backboardd aborted on a
+  render pipeline Arcturus refused (no variant for CoreAnimation's Tc4bA2S1Xhfc_Idst), SpringBoard went with it, and
+  after that the gestures worked (the user). SpringBoard's system-gesture touch streams belong to the backboardd it
+  met at start: 0031 restarts SpringBoard whenever backboardd ends on a signal. Both backboardd crashes are still open.
+
 ## 13/12/2026 (k87): iOS's interface drawn by the GPU
 
 - k87 (0024: 'b3a8' surfaces made BGRA) with `veuxmetal=1 metal_ws=1`: backboardd draws through Metal on the Adreno
