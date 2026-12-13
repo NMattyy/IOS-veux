@@ -1,0 +1,68 @@
+diff --git a/bsd/dev/topaz_sta.c b/bsd/dev/topaz_sta.c
+--- a/bsd/dev/topaz_sta.c
++++ b/bsd/dev/topaz_sta.c
+@@ -133,6 +133,20 @@ sta_state(struct redwood_sta_state *state)
+ 	bzero(state, sizeof(*state));
+ 	state->phase = topaz_wlan_joined() ? REDWOOD_STA_JOINED : REDWOOD_STA_IDLE;
+ 	if (state->phase == REDWOOD_STA_JOINED) {
++		/*
++		 * (veux, step 46) The signal as last heard: the radio's list is refreshed by every beacon and probe response
++		 * of the network (wifid's scans while joined, and beacons if the firmware passes them up). It was the value
++		 * at the join, so wifid's bars never moved and it could not tell the signal fading.
++		 */
++		struct topaz_wlan_bss t;       /* (on the stack: wifid and configd ask at once) */
++		for (unsigned i = 0; topaz_wlan_heard(i, &t); i++) {
++			if (memcmp(t.bssid, sta_joined_bss.bssid, 6) == 0) {
++				if (t.rssi < 0 && t.rssi > -110) {
++					sta_joined_bss.rssi = t.rssi;
++				}
++				break;
++			}
++		}
+ 		state->bss = sta_joined_bss;
+ 	}
+ 	state->last_error = sta_last_error;
+diff --git a/bsd/dev/veux_wlan.c b/bsd/dev/veux_wlan.c
+--- a/bsd/dev/veux_wlan.c
++++ b/bsd/dev/veux_wlan.c
+@@ -922,7 +922,18 @@ scan_send_start(void)
+ 	c = put32(c, 0);
+ 	c = put32(c, 20000);                        /* max scan time */
+ 	c = put32(c, 5);                            /* probe delay */
+-	c = put32(c, (0x01 | 0x10) ^ 0x20);         /* passive, chan stat; probe-req filter inverted on TLV */
++	/*
++	 * (step 46) Active by default: probe requests for any network (one SSID of length 0, as ath10k's wildcard), so
++	 * access points answer between their beacons. k117 (passive only): the user's phone listed only the network in
++	 * the next room. veuxwlanactive=0: passive, as before. Channels the firmware marks passive stay passive.
++	 */
++	static int active = -1;
++	if (active < 0) {
++		int v = 1;
++		(void)PE_parse_boot_argn("veuxwlanactive", &v, sizeof(v));
++		active = v ? 1 : 0;
++	}
++	c = put32(c, ((active ? 0 : 0x01) | 0x10) ^ 0x20);  /* passive or not, chan stat; probe-req filter inverted on TLV */
+ 	c = put32(c, 0);
+ 	uint32_t nscan = NFREQ, lim = 0;	/* boot-arg veuxwlan_nscan: scan only the first N of the listed channels */
+ 	(void)PE_parse_boot_argn("veuxwlan_nscan", &lim, sizeof(lim));
+@@ -934,7 +945,7 @@ scan_send_start(void)
+ 	}
+ 	c = put32(c, nscan);
+ 	c = put32(c, 1);                            /* bssids */
+-	c = put32(c, 0);                            /* ssids */
++	c = put32(c, active ? 1 : 0);               /* ssids (step 46: one, the wildcard) */
+ 	c = put32(c, 0);                            /* ie_len */
+ 	c = put32(c, 3);                            /* num_probes */
+ 	p = c + 16;                                 /* mac addr + mask: zero */
+@@ -942,7 +953,10 @@ scan_send_start(void)
+ 	for (uint32_t i = 0; i < nscan; i++) {
+ 		c = put32(c, scan_freqs[i]);
+ 	}
+-	p = wmi_put_tlv(c, TAG_ARRAY_FIXED_STRUCT, 0);
++	p = wmi_put_tlv(c, TAG_ARRAY_FIXED_STRUCT, active ? 36 : 0);   /* ssids: struct wmi_ssid { len; ssid[32] } */
++	if (active) {
++		p += 36;                                /* the wildcard: length 0 (m was zeroed) */
++	}
+ 	c = wmi_put_tlv(p, TAG_ARRAY_FIXED_STRUCT, 8);  /* bssid: broadcast */
+ 	memset(c, 0xFF, 6);
+ 	p = wmi_put_tlv(c + 8, TAG_ARRAY_BYTE, 0);
