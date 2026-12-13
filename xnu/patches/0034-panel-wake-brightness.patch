@@ -1,0 +1,21 @@
+diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+--- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
++++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+@@ -412,6 +412,17 @@ AppleCLCD::blLoop(void *arg)
+ 			} else {
+ 				ok = fb->dsiDcs(on1, 1);
+ 				IOSleep(120);
++				/*
++				 * (step 34) brightness control on again (WRCTRLD 0x53 = 0x20, BCTRL), as the panel's on-command does
++				 * before 0x51 and 0x29: after sleep out the panel ignored 0x51 (k126, the user's video: the slider low,
++				 * the screen bright)
++				 */
++				static const uint8_t bctrl[2] = { 0x53, 0x20 };
++				ok = fb->dsiDcs(bctrl, 2) && ok;
++				if (fb->fBlWant != 0) {
++					uint8_t lv[3] = { 0x51, (uint8_t)(fb->fBlWant >> 8), (uint8_t)fb->fBlWant };
++					ok = fb->dsiDcs(lv, 3) && ok;
++				}
+ 				ok = fb->dsiDcs(on2, 1) && ok;
+ 				IOSleep(20);
+ 				fb->fBlHave = 0;        /* the level again after the wake */
