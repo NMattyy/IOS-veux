@@ -1,0 +1,65 @@
+diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+--- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
++++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
+@@ -68,6 +68,7 @@ extern "C" bool veux_gpu_done(uint32_t seq);
+ static uint32_t veux_fb_gpuwait = 1;
+ static uint64_t veux_fb_gpu_waits, veux_fb_gpu_wait_us, veux_fb_gpu_late;
+ static uint64_t veux_fb_sw_calls, veux_fb_sw_us, veux_fb_sw_late;
++static uint64_t veux_fb_poll[2];       /* (step 48) SwapWait polls answered free / busy */
+ static uint64_t veux_fb_flips, veux_fb_unflips, veux_fb_latch_us, veux_fb_latch_max;      /* (step 31) over a minute */
+ /* (step 32) the zero-copy state for the minute line: set up at start, and why the minute's frames were copied */
+ static const char *veux_fb_flip_state = "not asked (veuxfbflip=0)";
+@@ -904,12 +905,12 @@ veux_fb_stat_present(uint64_t ns)
+ 			veux_fb_stat_lines++;
+ 			IOLog("VEUX FB: last %llu s: %llu frames shown (%llu.%llu/s), copy avg %llu us max %llu us, %llu swaps; "
+ 			    "waited for the GPU %llu times, avg %llu us, still busy after 100 ms %llu; SwapWait %llu calls, avg %llu us, "
+-			    "%llu ended at 100 ms\n",
++			    "%llu ended at 100 ms; polls %llu free, %llu busy\n",
+ 			    el / 1000000000ULL, veux_fb_stat_n, veux_fb_stat_n * 10 / (el / 1000000000ULL) / 10,
+ 			    veux_fb_stat_n * 10 / (el / 1000000000ULL) % 10, veux_fb_stat_sum / veux_fb_stat_n / 1000,
+ 			    veux_fb_stat_max / 1000, veux_fb_swap_count - veux_fb_stat_swaps0, veux_fb_gpu_waits,
+ 			    veux_fb_gpu_waits ? veux_fb_gpu_wait_us / veux_fb_gpu_waits : 0, veux_fb_gpu_late, veux_fb_sw_calls,
+-			    veux_fb_sw_calls ? veux_fb_sw_us / veux_fb_sw_calls : 0, veux_fb_sw_late);
++			    veux_fb_sw_calls ? veux_fb_sw_us / veux_fb_sw_calls : 0, veux_fb_sw_late, veux_fb_poll[0], veux_fb_poll[1]);
+ 			{
+ 				uint32_t pn = 0, pu = 0, pg = 0, pm = 0;
+ 				veux_surface_pool_stats(&pn, &pu, &pg, &pm);
+@@ -952,6 +953,7 @@ veux_fb_stat_present(uint64_t ns)
+ 		veux_fb_flips = veux_fb_unflips = veux_fb_latch_us = veux_fb_latch_max = 0;
+ 		veux_fb_gpu_waits = veux_fb_gpu_wait_us = veux_fb_gpu_late = 0;
+ 		veux_fb_sw_calls = veux_fb_sw_us = veux_fb_sw_late = 0;
++		veux_fb_poll[0] = veux_fb_poll[1] = 0;
+ 		veux_fb_stat_t0 = 0;
+ 		veux_fb_stat_n = veux_fb_stat_sum = veux_fb_stat_max = 0;
+ 	}
+@@ -1873,6 +1875,30 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
+ 		if (!wait || id == 0) {
+ 			break;
+ 		}
++		/*
++		 * (step 48) A poll (flags bit 31), as IOMFB answers it: at once, 0 when the swap's buffers are free (a later
++		 * swap is on the screen), else 0xe00002d5 and CoreAnimation draws into another buffer. k119: backboardd
++		 * polls twice a frame and each poll slept until the swap was shown (1935 calls a minute, 4 ms each: about
++		 * 8 ms of every frame, at 16 frames a second). The Pixel 3 port's 0159, which took it to 57-62 fps.
++		 * veuxfbpoll=0: polls wait, as before.
++		 */
++		static int poll = -1;
++		if (poll < 0) {
++			uint32_t v = 1;
++			PE_parse_boot_argn("veuxfbpoll", &v, sizeof(v));
++			poll = v ? 1 : 0;
++		}
++		uint32_t flags = args->scalarInputCount >= 2 ? (uint32_t)args->scalarInput[1] : 0;
++		if (poll && (flags & 0x80000000u)) {
++			IOLockLock(fFB->fLock);
++			bool free = fFB->fShownSwap > id || id > fFB->fSwapID || fFB->fPowerOff;
++			IOLockUnlock(fFB->fLock);
++			veux_fb_poll[free ? 0 : 1]++;
++			if (!free) {
++				ret = (IOReturn)0xe00002d5;
++			}
++			break;
++		}
+ 		uint64_t deadline, t0 = mach_absolute_time(), ns;
+ 		clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+ 		IOLockLock(fFB->fLock);
