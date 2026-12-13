@@ -24,9 +24,11 @@ on:
       - "xnu/patches/**"
       - ".github/workflows/xnu-intel-cache.yml"
 
+# A new push never stops this run: it fills the compiler cache, so it must finish. The new run waits its turn
+# (GitHub keeps one waiting; a newer push replaces the waiting one).
 concurrency:
   group: xnu-intel-cache-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   DXB_REPO: https://github.com/blacktop/darwin-xnu-build
