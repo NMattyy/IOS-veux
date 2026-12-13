@@ -1,7 +1,15 @@
 diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebuffer.cpp
 --- a/iokit/Kernel/arm/VeuxFramebuffer.cpp
 +++ b/iokit/Kernel/arm/VeuxFramebuffer.cpp
-@@ -591,6 +591,10 @@ AppleARMBacklight::setProperties(OSObject *properties)
+@@ -54,6 +54,7 @@ extern "C" int veux_console_muted;     /* osfmk/console/serial_console.c */
+ 
+ extern "C" uint32_t veux_gpu_submitted(void);
+ extern "C" void flush_dcache(vm_offset_t addr, unsigned count, int phys);
++extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);	/* (step 29) not in the headers iokit sees */
+ static uint32_t veux_fb_inval = 1;      /* (xnu 0042) veuxfbinval=0: read the surface without making its lines good */
+ extern "C" bool veux_gpu_done(uint32_t seq);
+ 
+@@ -591,6 +592,10 @@ AppleARMBacklight::setProperties(OSObject *properties)
  }
  
  static void veux_fb_dpu_dump(void);
@@ -12,7 +20,7 @@ diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebu
  
  bool
  AppleCLCD::start(IOService *provider)
-@@ -674,6 +678,9 @@ AppleCLCD::start(IOService *provider)
+@@ -674,6 +679,9 @@ AppleCLCD::start(IOService *provider)
  	fClients = OSArray::withCapacity(4);
  	fSurface = veux_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, VEUX_FB_FORMAT_BGRA);
  	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
@@ -22,7 +30,7 @@ diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebu
  	fWorkLoop = IOWorkLoop::workLoop();
  	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
  		IOLog("VEUX FB: setup failed\n");
-@@ -806,6 +813,7 @@ veux_fb_stat_present(uint64_t ns)
+@@ -806,6 +814,7 @@ veux_fb_stat_present(uint64_t ns)
  		if (veux_fb_stat_lines < 30) {
  			if (veux_fb_stat_lines == 0) {
  				veux_fb_dpu_dump();     /* (step 24) again: at boot it comes before the USB live log */
@@ -30,7 +38,7 @@ diff --git a/iokit/Kernel/arm/VeuxFramebuffer.cpp b/iokit/Kernel/arm/VeuxFramebu
  			}
  			veux_fb_stat_lines++;
  			IOLog("VEUX FB: last %llu s: %llu frames shown (%llu.%llu/s), copy avg %llu us max %llu us, %llu swaps; "
-@@ -868,6 +876,71 @@ veux_fb_dpu_dump(void)
+@@ -868,6 +877,71 @@ veux_fb_dpu_dump(void)
  #undef R
  }
  
