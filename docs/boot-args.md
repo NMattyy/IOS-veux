@@ -55,7 +55,7 @@ Values are numbers unless said otherwise; "default" is the value when the boot-a
 
 | Boot-arg | Default | What it does |
 | --- | --- | --- |
-| `veuxcpufreq=0` | 1 | 1: run the cores at their top normal speed (A78 2208 MHz, A55 1804 MHz) instead of the bootloader's (A78 691 MHz). From 75 C (any CPU sensor) a middle speed, from 85 C the lowest, back up under 65 C. 0 = only log the speeds |
+| `veuxcpufreq=N` | 2 | 2 (step 0028): the clock follows the load (every 20 ms; a touch holds the top for 1 s; display off: big cores at most the middle row). 1: always the top row (the old default). 0: the bootloader's speeds. The 75/85 C limits apply to 1 and 2 |
 | `veuxpsci_off=0` | 1 | power off and reboot by spinning instead of asking the firmware (PSCI) |
 | `veuxrtcoffset=N` | 0 | seconds to add to the clock chip's time: see "Date and time" in the [main README](../README.md) |
 | `veuxbattery=N` | 2 | battery service: 2 reads the fuel gauge and the charger; 0 always shows 100 %, on power; 1 an older PMIC estimate (uncalibrated) |
@@ -95,6 +95,16 @@ The GPU is the Adreno 619; Metal on it is HakiOS's Arcturus engine (`userland/ve
 | `veuxfbwait=0` | 1 | the display's SwapWait answers at once instead of waiting until the frame is on the panel (xnu 0032; without the wait, Metal showed black frames and bands) |
 | `veuxbbpair=0` | 1 | do not restart SpringBoard when backboardd crashes (xnu 0031; without it, edge gestures stop working after a backboardd restart) |
 | `veuxgpumhz=N` | 532 | the GPU's clock in MHz (266-650; the GX rail stays at the bootloader's 800 mV) |
+| `veuxgpugov=0` | 1 | 1 (step 0032): the GPU clock follows its load (266-900 MHz as the chip's speed bin allows, the GX rail voted to the RPM). 0: fixed at `veuxgpumhz` |
+| `veuxgpuboost=0` | 1 | never above 650 MHz (the rail not raised) |
+| `veuxpanelsleep=0` | 1 | step 0029: the panel stays on (black) with the display off |
+| `veuxtapwake=0` | 1 | step 0030: no tap to wake |
+| `veuxaudio=1` | 0 | step 0026: open the audio DSP's APR channel and ask its core service (first step of the speaker) |
+| `veuxlockdown=0` | 1 | step 0027: never publish AppleUSBCableType=USBHost (lockdownd's USB launch event) |
+| `veuxusbmux=1` | 0 | step 0031: show as an iPhone (05ac:12a8) with usbmux beside the USB network; `tools/usbmux-test.py` on the computer |
+| `veuxbb=0` | 1 | step 0024: no stand-in AppleBaseband for CommCenter |
+| `veuxdefaults=0` | 1 | step 0022: do not append the default boot-args (`veuxmetal=0` leaves out only the Metal ones) |
+| `veuxcharge=N` | 2 | step 0025: 2 = standard charging, 2 A from an adapter (500 mA from a computer); 3 = also Quick Charge 9 V |
 | `veuxgpucleanall=1` | 0 | clean every buffer the GPU used after every wait (the slow way before 0042) |
 | `veuxgpuseedskip=0` | 1 | clean surfaces at every submit even when the CPU has not written them |
 | `veuxfbthread=0` | 1 | copy frames to the panel from the vsync timer instead of their own thread |

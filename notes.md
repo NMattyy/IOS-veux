@@ -4,6 +4,36 @@ Each entry says what worked on the phone (Redmi Note 11 Pro 5G, veux) and how we
 the top. Logs, photos and images from these boots stay out of git, because they come from Apple's files and from the
 phone. Earlier work by abujcec is in [abujcec/ios-port-veux](https://github.com/abujcec/ios-port-veux).
 
+## 13/12/2026 late (k122-k129): defaults, CommCenter, Metal everywhere, governors, panel sleep, tap to wake
+
+- **Default boot-args (k123, step 0022):** what works is on without boot-args: `veuxmetal=1 metal_ws=1
+  metal_procs=com.apple.WebKit.GPU veuxfbflip=1 veuxmodem=1 veuxwlan=2` are appended when absent (kern.bootargs on
+  k123 showed them); `veuxdefaults=0` adds none.
+- **Frames (step 0023):** the display waits only for the GPU work of the surface it shows. k123: 21.4 frames a second;
+  the user: the lock animation looks almost 60.
+- **CommCenter (k124, step 0024):** it crashed every ~15 s looking for AppleBaseband. A stand-in AppleBaseband (every
+  call answered "unsupported") keeps it up: no crash in the whole k124 log.
+- **Metal in every app (k124, `metal_all=1`):** 26.1 frames a second over a minute. Apps ended only by iOS (signal 9).
+  Freeform's brush strokes are refused (its vertex shader reads buffer 1, never bound: cause not found yet).
+- **CPU clock follows the load (k126, step 0028):** it was fixed at the top (2208 MHz on the big cores) even with the
+  screen off; the user found the phone empty after a night locked. k126: the small cores 38 % of the time at 288 MHz,
+  the big ones 70 % at 691 MHz. The user: smoother in general.
+- **Screen off for real (k126, step 0029):** with the display off the AMOLED showed black all night; now DCS display
+  off + sleep in, and back. Brightness was then ignored after a wake (the user's video): the panel needs its
+  brightness control (0x53 0x20) again, step 0034 (k129).
+- **Tap to wake (k126, step 0030):** a tap with the display off presses the power button. The user: it works.
+- **YouTube in Safari (k126):** the spinner. The GPU's 1 GiB of addresses was full again with Metal in every app
+  (WebKit's textures refused), and mediaserverd aborted (an uncaught exception in a dispatch queue: `std::terminate`
+  from `_dispatch_client_callout`; its message not logged). Step 0036 gives the GPU 1.75 GiB (from 256 MiB to 2 GiB,
+  still under the A619's 4 GiB limit); k129 logs mediaserverd's own messages.
+- **Wallpapers:** PosterBoard asks for a 0x0 `RGhA` IOSurface and gets none (k124-k126); step 0035 logs the keys.
+- **Not yet seen:** standard 2 A charging by default (0025), the audio DSP's APR channel (0026, `veuxaudio=1`),
+  lockdownd's USB launch event (0027), usbmux as an iPhone on the computer (0031, `veuxusbmux=1`, the user chose
+  Apple's vendor ID), the GPU clock following the load up to the chip's speed bin (0032), the USB log keeping the boot's
+  first lines (0033).
+- **Sensors:** later (the user). The ADSP answers every sensor lookup with 0 sensors; it needs its registry over FastRPC
+  (`sscrpcd` on Android); the proximity sensor (SX933x) is behind the same.
+
 ## 13/12/2026 evening (k117-k121): Wi-Fi joins, Safari on Metal, 20 fps, patches merged
 
 - **Wi-Fi joins (k117):** with `veuxwlan=2` the user joined their WPA2 network from Settings (the password typed on
