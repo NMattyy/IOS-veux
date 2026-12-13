@@ -1,0 +1,143 @@
+diff --git a/iokit/Kernel/arm/VeuxHakiosGPU.cpp b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+--- a/iokit/Kernel/arm/VeuxHakiosGPU.cpp
++++ b/iokit/Kernel/arm/VeuxHakiosGPU.cpp
+@@ -253,6 +253,7 @@ class HakiosGPUUserClient : public IOUserClient {
+ 		uint32_t flags, fence;
+ 		uintptr_t kva;          /* the kernel's view, for cache maintenance (0: none) */
+ 		VeuxSurface *surf;      /* held while the buffer lives (a surface's buffer) */
++		bool stale;             /* let go by reclaim(): the handle stays taken until the client closes it */
+ 	};
+ 	Buffer *fBuf;
+ 	uint32_t fLastFence, fNextQueue, fCount;
+@@ -260,6 +261,7 @@ class HakiosGPUUserClient : public IOUserClient {
+ 
+ 	Buffer *find(uint32_t handle);
+ 	void drop(Buffer *b);
++	uint32_t reclaim(void);
+ 	IOReturn gemNew(struct msm_gem_new *r);
+ 	IOReturn surfaceBuffer(struct hakios_surface *r);
+ 	bool mapPages(IOMemoryDescriptor *md, uint64_t size, bool ro, uint32_t *slot, uint64_t *va);
+@@ -315,6 +317,28 @@ HakiosGPUUserClient::drop(Buffer *b)
+ 	fCount--;
+ }
+ 
++/*
++ * With gHkLock held: let go of the buffers of IOSurfaces no one has any more. A surface's buffer holds the surface
++ * while it lives, and Arcturus keeps the handle for as long as it caches the texture, which outlives the surface:
++ * CoreAnimation makes and frees full-screen surfaces (11 MiB each) all the time, the 1 GiB of GPU addresses filled,
++ * and request 0x7e answered kIOReturnNoResources; Arcturus then refused the texture and backboardd aborted
++ * (k91, three times in an hour). Called when an address range cannot be found; the handles stay taken (stale) until
++ * the client closes them, so a later close never reaches another buffer.
++ */
++uint32_t
++HakiosGPUUserClient::reclaim(void)
++{
++	uint32_t n = 0;
++	for (uint32_t i = 0; i < HK_BUFFERS; i++) {
++		if (fBuf[i].md != NULL && fBuf[i].surf != NULL && !veux_surface_alive(fBuf[i].surf)) {
++			drop(&fBuf[i]);
++			fBuf[i].stale = true;
++			n++;
++		}
++	}
++	return n;
++}
++
+ IOReturn
+ HakiosGPUUserClient::clientClose(void)
+ {
+@@ -389,7 +413,11 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new *r)
+ 	IOLockLock(gHkLock);
+ 	uint32_t slot;
+ 	uint64_t va;
+-	if (!mapPages(md, size, (r->flags & MSM_BO_GPU_READONLY) != 0, &slot, &va)) {
++	bool mapped = mapPages(md, size, (r->flags & MSM_BO_GPU_READONLY) != 0, &slot, &va);
++	if (!mapped && slot < HK_BUFFERS && reclaim() > 0) {
++		mapped = mapPages(md, size, (r->flags & MSM_BO_GPU_READONLY) != 0, &slot, &va);
++	}
++	if (!mapped) {
+ 		IOLockUnlock(gHkLock);
+ 		md->release();
+ 		return slot < HK_BUFFERS ? kIOReturnNoResources : kIOReturnNoSpace;
+@@ -413,7 +441,7 @@ HakiosGPUUserClient::mapPages(IOMemoryDescriptor *md, uint64_t size, bool ro, ui
+ {
+ 	uint32_t slot = HK_BUFFERS;
+ 	for (uint32_t i = 0; i < HK_BUFFERS && !fClosed; i++) {
+-		if (fBuf[i].md == NULL) {
++		if (fBuf[i].md == NULL && !fBuf[i].stale) {
+ 			slot = i;
+ 			break;
+ 		}
+@@ -493,7 +521,16 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface *r)
+ 	}
+ 	uint32_t slot;
+ 	uint64_t va;
+-	if (!mapPages(surf->memory, size, false, &slot, &va)) {
++	bool mapped = mapPages(surf->memory, size, false, &slot, &va);
++	if (!mapped && slot < HK_BUFFERS) {
++		uint32_t n = reclaim();
++		if (n > 0) {
++			mapped = mapPages(surf->memory, size, false, &slot, &va);
++		}
++		IOLog("VEUX HKGPU: GPU addresses full: %u buffer(s) of freed surfaces let go, %s\n", n,
++		    mapped ? "mapped" : "still no room");
++	}
++	if (!mapped) {
+ 		IOLockUnlock(gHkLock);
+ 		surf->release();
+ 		return slot < HK_BUFFERS ? kIOReturnNoResources : kIOReturnNoSpace;
+@@ -701,12 +738,16 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		break;
+ 	case kDrmGemClose: {
+ 		IOLockLock(gHkLock);
+-		Buffer *b = find(((struct drm_gem_close *)req)->handle);
++		uint32_t h = ((struct drm_gem_close *)req)->handle;
++		Buffer *b = find(h);
++		bool stale = b == NULL && h != 0 && h <= HK_BUFFERS && fBuf[h - 1].stale;
+ 		if (b) {
+ 			drop(b);
++		} else if (stale) {
++			fBuf[h - 1].stale = false;      /* (reclaim() let it go already) */
+ 		}
+ 		IOLockUnlock(gHkLock);
+-		ret = b ? kIOReturnSuccess : kIOReturnNotFound;
++		ret = b || stale ? kIOReturnSuccess : kIOReturnNotFound;
+ 		break;
+ 	}
+ 	default:
+diff --git a/iokit/Kernel/arm/VeuxSurface.cpp b/iokit/Kernel/arm/VeuxSurface.cpp
+--- a/iokit/Kernel/arm/VeuxSurface.cpp
++++ b/iokit/Kernel/arm/VeuxSurface.cpp
+@@ -184,6 +184,19 @@ veux_surface_copy(uint32_t id)
+ 	return s;
+ }
+ 
++bool
++veux_surface_alive(VeuxSurface *s)
++{
++	bool alive = false;
++	if (s == NULL || s->id == 0 || s->id >= VEUX_SURFACE_MAX_ID || veux_surface_lock == NULL) {
++		return false;
++	}
++	IOLockLock(veux_surface_lock);
++	alive = veux_surface_table[s->id] == s;
++	IOLockUnlock(veux_surface_lock);
++	return alive;
++}
++
+ /* The table lock; the framebuffer may publish a surface before the root starts. */
+ static void
+ veux_surface_init_lock(void)
+diff --git a/iokit/Kernel/arm/VeuxSurface.h b/iokit/Kernel/arm/VeuxSurface.h
+--- a/iokit/Kernel/arm/VeuxSurface.h
++++ b/iokit/Kernel/arm/VeuxSurface.h
+@@ -50,6 +50,9 @@ public:
+ /* Retained surface for an id, or NULL. */
+ VeuxSurface *veux_surface_copy(uint32_t id);
+ 
++/* Whether the surface is still in the id table (someone still has it), not only held by a reference. */
++bool veux_surface_alive(VeuxSurface *s);
++
+ /*
+  * Publish physical memory (the panel framebuffer) as a surface. Returns a
+  * retained surface that stays in the id table until released by the caller
