@@ -1,0 +1,466 @@
+diff --git a/bsd/dev/veux_smem.c b/bsd/dev/veux_smem.c
+--- a/bsd/dev/veux_smem.c
++++ b/bsd/dev/veux_smem.c
+@@ -972,10 +972,26 @@ ms_tftp_block(struct ms_xfer *x, uint32_t blk)
+ 	d[0] = 0; d[1] = 3; d[2] = (uint8_t)(blk >> 8); d[3] = (uint8_t)blk;
+ 	if (n && x->ram >= 0) {
+ 		memcpy(d + 4, ms_rw[x->ram].data + from, n);
+-	} else if (n && veux_fat_read(x->cl, x->size, from, d + 4, n)) {
+-		ms_tftp_error(x->node, x->port, 0, "read error");
+-		x->on = false;
+-		return false;
++	} else if (n) {
++		/*
++		 * (step 21) Read ahead 32 KiB: the WLAN image (3.9 MB) is about 3,900 blocks of 1 KiB, each a disk read in
++		 * the GLINK thread without this.
++		 */
++		static uint8_t ra[32768];
++		static uint32_t ra_cl, ra_off, ra_len;
++		if (ra_cl != x->cl || from < ra_off || from + n > ra_off + ra_len) {
++			uint32_t want = x->size - from < sizeof(ra) ? x->size - from : (uint32_t)sizeof(ra);
++			ra_cl = 0;
++			if (want < n || veux_fat_read(x->cl, x->size, from, ra, want)) {
++				ms_tftp_error(x->node, x->port, 0, "read error");
++				x->on = false;
++				return false;
++			}
++			ra_cl = x->cl;
++			ra_off = from;
++			ra_len = want;
++		}
++		memcpy(d + 4, ra + (from - ra_off), n);
+ 	}
+ 	x->last = blk;
+ 	x->final = n < x->blk;
+@@ -1527,9 +1543,421 @@ veux_rmtfs_prepare(void)
+ }
+ 
+ /* DATA from the modem to one of our ports */
++/*
++ * (step 22) WLFW, the WLAN firmware's QMI control service (0x45), which the modem's WLAN domain publishes once it has
++ * loaded wlanmdsp.mbn over TFTP. Driven as Linux ath10k qmi.c does for WCN3990 (and the Pixel 3 port,
++ * andyleenz/pixel3-ios 0168, on the same iOS 16.7.16): indications, host caps, MSA info and the MSA region given to the
++ * modem and the WLAN VMs, MSA ready, capabilities, the board data, cal report; on FW READY the copy-engine config
++ * (ath10k snoc.c, WCN3990) and mission mode. Then the radio (copy engines, HTC, WMI) is next: not here.
++ * SM6375 (vendor DT qcom,icnss@C800000, mainline wifi@c800000): the MSA region is 0x86500000, 2 MiB, no-map (outside
++ * XNU's RAM), with fixed permissions (qcom,msa-fixed-perm); host caps are 32-bit (no 8-bit quirk); its
++ * rails are already on (veux_rpmglink.c votes them with Bluetooth's). The board data is read from modem_a, as the
++ * phone's icnss names it: bdwlan.bin (board 0xff), bdwlan.bXX (below 0xff), bdwlan.XXX; never copied elsewhere.
++ * Only with veuxwlan=1 (default off): without it WLFW's arrival is only logged.
++ */
++#define MS_WLFW_PORT	0x4013u
++#define WL_MSA_PA	0x86500000ull
++#define WL_MSA_SIZE	0x200000u
++#define WL_BDF_SEG	3072u		/* fits one ms_send packet (MS_BLK_MAX) with the QMI header */
++enum {
++	WL_IND_REGISTER = 0x20, WL_FW_READY_IND = 0x21, WL_WLAN_MODE = 0x22, WL_WLAN_CFG = 0x23, WL_CAP = 0x24,
++	WL_BDF_DOWNLOAD = 0x25, WL_CAL_REPORT = 0x26, WL_MSA_READY_IND = 0x2b, WL_PIN_RESULT_IND = 0x2c,
++	WL_MSA_INFO = 0x2d, WL_MSA_READY = 0x2e, WL_HOST_CAP = 0x34, WL_FW_INIT_DONE_IND = 0x38,
++};
++static struct {
++	uint32_t node, port, on, board, bdf_cl, bdf_size, bdf_off, seg;
++	int stage;			/* the request whose answer we wait for (0: none; -1: stopped) */
++	bool seen, fw_ready, msa_ready, cfg_sent, host8;
++	uint16_t txn;
++	uint32_t t0;
++	char bdf[20];
++} wl;
++
++/* ath10k snoc.c target_ce_config_wlan: pipe, dir, nentries, nbytes_max, flags */
++static const uint32_t wl_ce[12][5] = {
++	{ 0, 2, 32, 2048, 0 }, { 1, 1, 32, 2048, 0 }, { 2, 1, 64, 2048, 0 }, { 3, 2, 32, 2048, 0 },
++	{ 4, 2, 256, 256, 8 }, { 5, 2, 1024, 64, 8 }, { 6, 3, 32, 16384, 0 }, { 7, 4, 0, 0, 8 },
++	{ 8, 1, 32, 2048, 0 }, { 9, 1, 32, 2048, 0 }, { 10, 1, 32, 2048, 0 }, { 11, 1, 32, 2048, 0 },
++};
++/* target_service_to_ce_map_wlan: service, dir, pipe (with the zero entry, as ath10k sends it) */
++static const uint32_t wl_svc[21][3] = {
++	{ 0x104, 2, 3 }, { 0x104, 1, 2 }, { 0x102, 2, 3 }, { 0x102, 1, 2 }, { 0x101, 2, 3 }, { 0x101, 1, 2 },
++	{ 0x103, 2, 3 }, { 0x103, 1, 2 }, { 0x100, 2, 3 }, { 0x100, 1, 2 }, { 0x001, 2, 0 }, { 0x001, 1, 2 },
++	{ 0xfe00, 2, 0 }, { 0xfe00, 1, 2 }, { 0x300, 2, 4 }, { 0x300, 1, 1 }, { 0xfe00, 2, 5 }, { 0x301, 1, 9 },
++	{ 0x302, 1, 10 }, { 0x600, 1, 11 }, { 0, 0, 0 },
++};
++/* target_shadow_reg_cfg_map: ce, register offset */
++static const uint16_t wl_shadow[12][2] = {
++	{ 0, 0x3c }, { 3, 0x3c }, { 4, 0x3c }, { 5, 0x3c }, { 7, 0x3c }, { 1, 0x40 },
++	{ 2, 0x40 }, { 7, 0x40 }, { 8, 0x40 }, { 9, 0x40 }, { 10, 0x40 }, { 11, 0x40 },
++};
++
++static uint8_t wl_q[3200 + 64];
++static uint32_t wl_n;
++
++static void
++wl_begin(uint16_t id)
++{
++	wl_q[0] = 0;			/* request */
++	memcpy(wl_q + 3, &id, 2);
++	wl_n = 7;
++}
++
++static void
++wl_tlv(uint8_t t, const void *v, uint16_t len)
++{
++	if (wl_n + 3u + len > sizeof(wl_q)) {
++		wl_n = sizeof(wl_q) + 1;
++		return;
++	}
++	qmi_tlv(wl_q, &wl_n, t, v, len);
++}
++
++static void
++wl_u8(uint8_t t, uint8_t v)
++{
++	wl_tlv(t, &v, 1);
++}
++
++static void
++wl_u32(uint8_t t, uint32_t v)
++{
++	wl_tlv(t, &v, 4);
++}
++
++static void
++wl_send(void)
++{
++	uint16_t id, len = (uint16_t)(wl_n - 7);
++	memcpy(&id, wl_q + 3, 2);
++	if (wl_n > sizeof(wl_q)) {
++		printf("VEUX WLFW: request %#x too big: stopping\n", id);
++		wl.stage = -1;
++		return;
++	}
++	wl.txn++;
++	memcpy(wl_q + 1, &wl.txn, 2);
++	memcpy(wl_q + 5, &len, 2);
++	wl.stage = id;
++	ms_send(1, MS_WLFW_PORT, wl.node, wl.port, wl_q, wl_n);
++}
++
++/* a TLV of a QMI message (after its 7-byte header), or NULL */
++static const uint8_t *
++wl_get(const uint8_t *p, uint32_t len, uint8_t type, uint16_t *l)
++{
++	for (uint32_t o = 7; o + 3 <= len;) {
++		uint16_t tl = (uint16_t)(p[o + 1] | p[o + 2] << 8);
++		if (o + 3 + tl > len) {
++			break;
++		}
++		if (p[o] == type) {
++			*l = tl;
++			return p + o + 3;
++		}
++		o += 3u + tl;
++	}
++	return NULL;
++}
++
++static void wl_bdf_segment(void);
++
++/* the board data file icnss would load for this board id, from modem_a */
++static bool
++wl_bdf_find(void)
++{
++	char name[40];
++	if (!ms.fat_tried) {
++		ms.fat_tried = true;
++		ms.fat_ok = veux_fat_open("modem_a") == 0;
++	}
++	if (wl.board == 0xff) {
++		snprintf(wl.bdf, sizeof(wl.bdf), "bdwlan.bin");
++	} else if (wl.board < 0xff) {
++		snprintf(wl.bdf, sizeof(wl.bdf), "bdwlan.b%02x", wl.board);
++	} else {
++		snprintf(wl.bdf, sizeof(wl.bdf), "bdwlan.%03x", wl.board & 0xfff);
++	}
++	for (int k = 0; k < 2; k++) {
++		snprintf(name, sizeof(name), "image/%s", wl.bdf);
++		if (ms.fat_ok && veux_fat_lookup(name, &wl.bdf_cl, &wl.bdf_size) == 0 && wl.bdf_size > 0) {
++			printf("VEUX WLFW: board %#x: board data %s, %u bytes (modem_a)\n", wl.board, name, wl.bdf_size);
++			return true;
++		}
++		printf("VEUX WLFW: board %#x: no %s in modem_a%s\n", wl.board, name, k == 0 ? ", trying bdwlan.bin" : "");
++		snprintf(wl.bdf, sizeof(wl.bdf), "bdwlan.bin");
++	}
++	return false;
++}
++
++static void
++wl_bdf_segment(void)
++{
++	static uint8_t data[2 + WL_BDF_SEG];
++	uint32_t left = wl.bdf_size - wl.bdf_off;
++	uint16_t chunk = (uint16_t)(left < WL_BDF_SEG ? left : WL_BDF_SEG);
++	bool end = wl.bdf_off + chunk >= wl.bdf_size;
++	if (veux_fat_read(wl.bdf_cl, wl.bdf_size, wl.bdf_off, data + 2, chunk)) {
++		printf("VEUX WLFW: board data read error at %u: stopping\n", wl.bdf_off);
++		wl.stage = -1;
++		return;
++	}
++	memcpy(data, &chunk, 2);
++	wl_begin(WL_BDF_DOWNLOAD);
++	wl_u8(0x01, 1);				/* valid */
++	wl_u32(0x10, 0);			/* file_id */
++	wl_u32(0x11, wl.bdf_size);		/* total_size */
++	wl_u32(0x12, wl.seg);			/* seg_id */
++	wl_tlv(0x13, data, (uint16_t)(2 + chunk));
++	wl_u8(0x14, end);			/* end */
++	wl.bdf_off += chunk;
++	wl.seg++;
++	wl_send();
++}
++
++static void
++wl_config(void)
++{
++	uint8_t b[1 + 20 * 21];
++	wl_begin(WL_WLAN_CFG);			/* (no host version, as ath10k) */
++	b[0] = 12;
++	for (int i = 0; i < 12; i++) {
++		memcpy(b + 1 + 20 * i, wl_ce[i], 20);
++	}
++	wl_tlv(0x11, b, 1 + 20 * 12);
++	b[0] = 21;
++	for (int i = 0; i < 21; i++) {
++		memcpy(b + 1 + 12 * i, wl_svc[i], 12);
++	}
++	wl_tlv(0x12, b, 1 + 12 * 21);
++	b[0] = 12;
++	for (int i = 0; i < 12; i++) {
++		memcpy(b + 1 + 4 * i, wl_shadow[i], 4);
++	}
++	wl_tlv(0x13, b, 1 + 4 * 12);
++	wl.cfg_sent = true;
++	wl_send();
++}
++
++static void
++wl_host_cap(void)
++{
++	wl_begin(WL_HOST_CAP);
++	if (wl.host8) {
++		wl_u8(0x10, 0);			/* daemon_support, one byte (ath10k's snoc-host-cap-8bit-quirk) */
++	} else {
++		wl_u32(0x10, 0);		/* daemon_support, ath10k's wlfw_host_cap_req_msg_v01 */
++	}
++	wl_send();
++}
++
++static void
++wl_found(uint32_t node, uint32_t port)
++{
++	if (wl.seen) {
++		return;
++	}
++	wl.seen = true;
++	wl.node = node;
++	wl.port = port;
++	(void)PE_parse_boot_argn("veuxwlan", &wl.on, sizeof(wl.on));
++	printf("VEUX WLFW: t=%u ms: the WLAN firmware's service is up at %u:%#x%s\n", gl.ms, node, port,
++	    wl.on ? ": starting" : " (veuxwlan=1 drives it)");
++	if (!wl.on) {
++		return;
++	}
++	wl.t0 = gl.ms;
++	wl_begin(WL_IND_REGISTER);
++	wl_u8(0x10, 1);				/* fw_ready_enable */
++	wl_u8(0x13, 1);				/* msa_ready_enable */
++	wl_u8(0x14, 1);				/* pin_connect_result_enable */
++	wl_u32(0x15, 0x4b4e454c);		/* client_id, ath10k's */
++	wl_send();
++}
++
++static void
++wl_rx(const uint8_t *p, uint32_t len)
++{
++	if (len < 7 || !wl.on || wl.stage < 0) {
++		return;
++	}
++	uint16_t txn = (uint16_t)(p[1] | p[2] << 8), id = (uint16_t)(p[3] | p[4] << 8), l = 0;
++	const uint8_t *v;
++	if (p[0] == 4) {			/* indication */
++		if (id == WL_FW_READY_IND) {
++			printf("VEUX WLFW: +%u ms: < FW READY\n", gl.ms - wl.t0);
++			wl.fw_ready = true;
++			if (wl.stage == 0 && !wl.cfg_sent) {
++				wl_config();
++			}
++		} else if (id == WL_MSA_READY_IND) {
++			printf("VEUX WLFW: +%u ms: < MSA READY\n", gl.ms - wl.t0);
++			wl.msa_ready = true;
++		} else if (id == WL_FW_INIT_DONE_IND) {
++			printf("VEUX WLFW: +%u ms: < FW INIT DONE\n", gl.ms - wl.t0);
++		} else if (id == WL_PIN_RESULT_IND) {
++			printf("VEUX WLFW: < pin connect result (%u bytes)\n", len);
++		} else {
++			printf("VEUX WLFW: < indication %#x (%u bytes)\n", id, len);
++		}
++		return;
++	}
++	if (p[0] != 2 || txn != wl.txn || id != wl.stage) {
++		return;
++	}
++	uint16_t res[2] = { 0, 0 };
++	if ((v = wl_get(p, len, 0x02, &l)) != NULL && l >= 4) {
++		memcpy(res, v, 4);
++	}
++	if (res[0] && !(id == WL_HOST_CAP && (res[1] == 0x5e || !wl.host8)) && !(id == WL_CAL_REPORT) &&
++	    !(id == WL_BDF_DOWNLOAD && wl.bdf_off >= wl.bdf_size)) {
++		printf("VEUX WLFW: +%u ms: request %#x -> result %u error %#x: stopping\n", gl.ms - wl.t0, id, res[0], res[1]);
++		wl.stage = -1;
++		return;
++	}
++	wl.stage = 0;
++	switch (id) {
++	case WL_IND_REGISTER: {
++		uint64_t st = 0;
++		if ((v = wl_get(p, len, 0x10, &l)) != NULL && l >= 8) {
++			memcpy(&st, v, 8);
++		}
++		printf("VEUX WLFW: +%u ms: registered for indications, fw status %#llx\n", gl.ms - wl.t0, st);
++		wl.fw_ready = (st & 2) != 0;
++		if (wl.fw_ready) {
++			wl_begin(WL_CAP);
++			wl_send();
++		} else {
++			wl_host_cap();
++		}
++		break;
++	}
++	case WL_HOST_CAP:
++		if (res[0] && !wl.host8 && res[1] != 0x5e) {
++			printf("VEUX WLFW: host cap (32-bit) -> error %#x: again with one byte\n", res[1]);
++			wl.host8 = true;
++			wl_host_cap();
++			break;
++		}
++		printf("VEUX WLFW: +%u ms: host cap %s\n", gl.ms - wl.t0, res[0] ? "not supported" : "taken");
++		wl_begin(WL_MSA_INFO);
++		{
++			uint64_t pa = WL_MSA_PA;
++			wl_tlv(0x01, &pa, 8);
++		}
++		wl_u32(0x02, WL_MSA_SIZE);
++		wl_send();
++		break;
++	case WL_MSA_INFO: {
++		v = wl_get(p, len, 0x03, &l);
++		unsigned nreg = v && l ? v[0] : 0;
++		for (unsigned i = 0; i < nreg && 1 + 13 * (i + 1) <= l; i++) {
++			uint64_t a;
++			uint32_t sz;
++			memcpy(&a, v + 1 + 13 * i, 8);
++			memcpy(&sz, v + 1 + 13 * i + 8, 4);
++			bool secure = v[1 + 13 * i + 12] != 0;
++			printf("VEUX WLFW: MSA region %u: %#llx+%#x%s\n", i, a, sz, secure ? " secure" : "");
++			if (a < WL_MSA_PA || a + sz > WL_MSA_PA + WL_MSA_SIZE) {
++				printf("VEUX WLFW: MSA region outside %#llx+%#x: stopping\n", WL_MSA_PA, WL_MSA_SIZE);
++				wl.stage = -1;
++				return;
++			}
++			/*
++			 * Mainline's sm6375.dtsi marks the Wi-Fi node qcom,msa-fixed-perm: TrustZone holds the MSA region's
++			 * permissions, and ath10k does not assign it. veuxwlanmsa=1 assigns it anyway (HLOS -> MSS_MSA 15,
++			 * WLAN 0x18, WLAN_CE 0x19 unless secure), as on SDM845.
++			 */
++			uint32_t assign = 0;
++			(void)PE_parse_boot_argn("veuxwlanmsa", &assign, sizeof(assign));
++			if (assign) {
++				static const uint32_t vms[3] = { 15, 0x18, 0x19 };
++				IOSleep(20);	/* ath10k: an XPU update right after the reply can crash some SoCs */
++				if (veux_scm_assign(a, sz, vms, secure ? 2 : 3) != 0) {
++					printf("VEUX WLFW: MSA region %u not assigned: going on\n", i);
++				}
++			}
++		}
++		wl_begin(WL_MSA_READY);
++		wl_send();
++		break;
++	}
++	case WL_MSA_READY:
++		printf("VEUX WLFW: +%u ms: MSA ready taken\n", gl.ms - wl.t0);
++		wl_begin(WL_CAP);
++		wl_send();
++		break;
++	case WL_CAP: {
++		uint32_t chip[2] = { 0, 0 }, soc = 0, fwv = 0;
++		char build[132] = "";
++		if ((v = wl_get(p, len, 0x10, &l)) != NULL && l >= 8) {
++			memcpy(chip, v, 8);
++		}
++		if ((v = wl_get(p, len, 0x11, &l)) != NULL && l >= 4) {
++			memcpy(&wl.board, v, 4);
++		} else {
++			wl.board = 0xff;
++		}
++		if ((v = wl_get(p, len, 0x12, &l)) != NULL && l >= 4) {
++			memcpy(&soc, v, 4);
++		}
++		if ((v = wl_get(p, len, 0x13, &l)) != NULL && l >= 4) {
++			memcpy(&fwv, v, 4);
++		}
++		if ((v = wl_get(p, len, 0x14, &l)) != NULL && l) {
++			memcpy(build, v, l < sizeof(build) - 1 ? l : sizeof(build) - 1);
++		}
++		printf("VEUX WLFW: +%u ms: chip %#x family %#x board %#x soc %#x fw %#x \"%s\"\n", gl.ms - wl.t0, chip[0],
++		    chip[1], wl.board, soc, fwv, build);
++		if (wl.fw_ready) {
++			wl_config();
++		} else if (!wl_bdf_find()) {
++			wl.stage = -1;
++		} else {
++			wl.bdf_off = 0;
++			wl.seg = 0;
++			wl_bdf_segment();
++		}
++		break;
++	}
++	case WL_BDF_DOWNLOAD:
++		if (wl.bdf_off < wl.bdf_size) {
++			wl_bdf_segment();
++			break;
++		}
++		printf("VEUX WLFW: +%u ms: board data sent, %u bytes in %u segments%s\n", gl.ms - wl.t0, wl.bdf_size, wl.seg,
++		    res[0] ? " (the last answered an error, as ath10k allows)" : "");
++		wl_begin(WL_CAL_REPORT);
++		wl_u8(0x01, 0);			/* meta_data[]: none */
++		wl_send();
++		break;
++	case WL_CAL_REPORT:
++		printf("VEUX WLFW: +%u ms: cal report %s; waiting for FW READY\n", gl.ms - wl.t0, res[0] ? "refused" : "taken");
++		if (wl.fw_ready && !wl.cfg_sent) {
++			wl_config();
++		}
++		break;
++	case WL_WLAN_CFG:
++		wl_begin(WL_WLAN_MODE);
++		wl_u32(0x01, 0);		/* mission */
++		wl_u8(0x10, 0);			/* hw_debug */
++		wl_send();
++		break;
++	case WL_WLAN_MODE:
++		printf("VEUX WLFW: +%u ms: copy-engine config taken, mission mode on: the radio is next\n", gl.ms - wl.t0);
++		break;
++	}
++}
++
+ static bool
+ ms_rx(uint32_t node, uint32_t src_port, uint32_t dst_port, const uint8_t *p, uint32_t len)
+ {
++	if (dst_port == MS_WLFW_PORT) {
++		(void)node;
++		(void)src_port;
++		wl_rx(p, len);
++		return true;
++	}
+ 	if (dst_port == MS_LOC_PORT) {
+ 		ms_locator(node, src_port, p, len);
+ 	} else if (dst_port == MS_TFTP_PORT) {
+@@ -1605,6 +2033,9 @@ qrtr_rx(const uint8_t *p, uint32_t len)
+ 			gl.services++;
+ 			printf("VEUX QRTR: %s: t=%u ms: service %#x instance %#x at node %u port %#x%s\n", gl.label, gl.ms, c[1], c[2], c[3],
+ 			    c[4], c[1] == 0x190 ? " (sensors)" : c[1] == 0x45 ? " (WLFW: Wi-Fi)" : c[1] == 0xe ? " (rmtfs)" : "");
++			if (c[1] == 0x45 && glc == &gl_edges[1]) {
++				wl_found(c[3], c[4]);		/* (step 22) */
++			}
+ 			if (c[1] == 0x190 && !sns_port && glc == &gl_edges[0]) {
+ 				sns_node = c[3];
+ 				sns_port = c[4];
