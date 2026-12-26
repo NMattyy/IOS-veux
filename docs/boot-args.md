@@ -9,8 +9,6 @@ made (guide step 4). Changing them needs a new boot image only, not a new kernel
 debug=0xc serial=3 cpus=8 keepsyms=1 -enable_kprintf_spam -noprogress
 ```
 
-Everything else is a kernel default; a boot-arg on the line wins.
-
 | Boot-arg | Default | What it does |
 | --- | --- | --- |
 | `veuxdefaults=0` | 1 | do not append the default boot-args: veuxmetal=1 metal_ws=1 metal_procs=com.apple.WebKit.GPU veuxfbflip=1 veuxmodem=1 veuxwlan=2 rd=ufsroot0 ufsrw=1 rootrw=1 veuxfb_noconsole=1 veuxtouchrawx=8640 veuxtouchrawy=19200 veuxrtcoffset=1642597748 veuxgpu=4 veuxzap=1 ufslogsecs=1 veuxcharge=2 metal_all=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1
@@ -36,7 +34,7 @@ What Apple's own boot-args do, as far as this port uses them (their full meaning
 
 ## Our boot-args (veux)
 
-Values are numbers unless said otherwise; "default" is the value when the boot-arg is absent.
+Values are numbers unless said otherwise; "default" is the value when the boot-arg is absent (As most of them are). A boot-arg on the line wins.
 
 ### Log
 
@@ -160,7 +158,7 @@ These are for working on the port; a normal boot does not need them.
 | `veuxspk=1` | 0 | 15 s after boot: scan the speaker amplifiers' I2C bus (gpio25/26) and read their chip ids; writes nothing |
 | `veuxmodem=1` | 1 (default) | start the modem from the phone's own `modem_a` partition (read only), as soon as the ADSP is up (about a minute after boot; `veuxdspwait=1`: 180 s) |
 | `veuxefs=0` | 1 | with the modem: its EFS (`modem_fs1`, `modem_fs2`) blank in RAM instead of read from the phone's own `modemst1`/`modemst2` (xnu 0034; read-only, in RAM, never written back). With blank copies the modem takes the whole phone to Qualcomm's crash dump mode |
-| `veuxsimtag=N` | 2 | the modem's single-SIM tag (Xiaomi's rmtfs request 0x7): 2 dual SIM, 1 single SIM (xnu 0025) |
+| `veuxsimtag=N` | 2 | the modem's single-SIM tag (Xiaomi's rmtfs request 0x7): 2 dual SIM, 1 single SIM |
 | `veuxmsslow=1` | 0 | 1.5 s before every packet to the modem, so each step reaches the disk log before the modem goes on (to find where it stops) |
 | `veuxrmtfspa=ADDR` | 0xc6000000 | with the modem: where the rmtfs shared buffer goes when no contiguous memory below 4 GiB is free (the modem uses 32-bit addresses) |
 | `veuxtftpblk=N` | 1024 | the largest TFTP block given to the modem (8-4096) |

@@ -13,17 +13,19 @@ holds the parts of it that boot this phone, plus our fixes.
 The repository holds sources only. Nothing built goes into git, and nothing from Apple or Xiaomi either:
 no IPSWs, DMGs, device trees, boot images, or logs from the phone.
 
+I do not take any responsibility for any damage caused to the phone.
+
 ## What works
 | What | State |
 | --- | --- |
 | Boot to the lock screen and the Home Screen | Works; the first boot of a new root takes ~15-25 min.<br> Then it boots in about a minute |
-| CPU | Works; all 8 cores enabled with a governor and termal limits |
+| CPU | Works; all 8 cores enabled with a governor and termal limits (Standby doesn't work) |
 | GPU (Adreno 619), Metal | In progress: Metal on by default in every app (`veuxmetal=0` disables it).<br> It uses HakiOS's Arcturus engine rendering about 26 fps. The GPU clock governor is enabled but not yet tested |
 | Wi-Fi, Modem | In progress: on by default (`veuxmodem=0` disables it).<br> The modem boots from the phone's own partition and Wi-Fi joins 2.4 GHz WPA2 networks;<br> 5 GHz Wifi and Cellular not yet seen |
 | Bluetooth (Qualcomm WCN39xx) | Works: on by default (`veuxbt=0` turns it off)<br> Not stable when using Wi-Fi |
 | Display | Works; auto-brightness does not work |
 | Touch (Goodix GT9896) | Works |
-| Buttons (Power, Volume up, Volume down) | Work |
+| Buttons (Power, Volume up, Volume down) | Work (You can't turn off the device with volume up + power buttons) |
 | Battery level, Charging | Battery level and charger state work; standard charging should work, not yet seen; fast charging doesn't work |
 | Camera | Not working |
 | Sound, Mic | In progress: Bluetooth audio play; the speaker's DSP channel is opened, but not yet seen; mic isn't implemented |
