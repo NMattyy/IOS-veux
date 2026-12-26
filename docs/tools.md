@@ -22,7 +22,7 @@ phone. None of them changes the phone by itself unless its description says so; 
 | `mkiosroot.sh` | Joins the IPSW's three disk images (the OS and its two cryptexes, SystemOS and AppOS) into one case-sensitive HFS+ image. Needs a recent `apfs-fuse` (guide step 1). |
 | `veux-root-tweaks.py` | The changes that make the plain root boot on veux: daemons that must not panic the system, CommCenter removed (no modem yet), containers, data migration and Setup skipped, activation, and the optional pieces: the vibration driver (`--audio`), BlueTool's stand-in (`--bluetool`), veuxsh (`--veuxsh`), the system apps (`--system-apps`). Each change is explained at the top of the file. |
 | `veux-root-update.sh` | Applies the tweaks again to a root `build-ios-root.sh` already made (minutes instead of twenty), then fsck and the sparse image. Same options. |
-| `minimal-build-ios-root.sh`, `generic-root-tweaks.py` | A generic version of the two above for other phones: only the changes every port needs, a phone's own pieces passed in as options. Not used for veux. |
+| `minimal-build-ios-root.sh`, `generic-root-tweaks.py` | A generic version of the two above for other phones: only the changes every port needs, a phone's own pieces passed in as options. Not used for veux. (Not tested) |
 
 ## On the phone
 
