@@ -235,6 +235,7 @@ until the clock chip loses power (a fully drained battery).
 | iOS shows only 20 GB of storage | rebuild the root with `SIZE=43000M` (step 5) |
 | Phone slow | use `cpus=8` (step 4); |
 | `fastboot flash userdata` with the raw `.img` ends in `std::bad_alloc` | flash the `.simg` |
+| `shim-boot.img` returned to fastboot immediately. | fastboot erase `dtbo_b`, then flash `boot_b` and `set_active b`. |
 
 ### Back to Android
 
