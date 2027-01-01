@@ -208,7 +208,7 @@ cd ~/veux/IOS-veux && tools/veux-log-pull.sh logs/boot.txt      # read-only
 ```
 
 By default the phone shows no kernel text on the screen (a panic still does), and the log keeps only one-time lines
-and errors.
+and errors, but if you can't read the logs using the tool, you can add `veuxconsole=1` and `veuxdebug=1` as boot-args.
 
 ### Date and time
 
