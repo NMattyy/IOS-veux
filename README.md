@@ -19,19 +19,20 @@ I do not take any responsibility for any damage caused to the phone.
 | What | State |
 | --- | --- |
 | Boot to the lock screen and the Home Screen | Works; the first boot of a new root takes ~15-25 min.<br> Then it boots in about a minute |
-| CPU | Works; all 8 cores enabled with a governor and termal limits (Standby doesn't work) |
+| CPU | Works; all 8 cores enabled with a governor and termal limits (Standby doesn't seem to work) |
 | GPU (Adreno 619), Metal | In progress: GPU composition works (`veuxmetal=0` disables it).<br> It uses HakiOS's Arcturus engine rendering about 26 fps. The GPU clock governor is enabled but not yet tested |
 | Wi-Fi, Modem | In progress: Wi-Fi works, modem not yet seen (`veuxmodem=0` disables it).<br> The modem boots from the phone's own partition and Wi-Fi joins 2.4 GHz WPA2 networks;<br> 5 GHz Wifi and Cellular not yet seen |
 | Bluetooth (Qualcomm WCN39xx) | Works (`veuxbt=0` turns it off)<br> Not stable when using Wi-Fi |
 | Display | Works; auto-brightness does not work; The resolution isn't adequate for iOS (no fix yet) |
 | Touch (Goodix GT9896) | Works |
 | Buttons (Power, Volume up, Volume down) | Work (You can't turn off the device with volume up + power buttons) |
-| Battery level, Charging | Battery level and charger state work; standard charging should work, not yet seen; fast charging doesn't work |
+| Battery level, Charging | Battery level and charger state work; standard charging should work, not yet seen; fast charging doesn't work (Not implemented) |
 | Camera | Not working (Not implemented) |
-| Sound, Mic | In progress: Bluetooth audio play; the speaker's DSP channel is opened, but not yet seen; mic isn't implemented |
+| Sound, Mic | In progress: Bluetooth audio plays; the speaker's DSP channel is open, but not yet seen; mic isn't implemented |
 | Vibration (AW8624) | Works (root built with `AUDIO=0` disables it) |
 | Sensors | Not working: the ADSP answers with no sensors (its registry over FastRPC isn't implemented) |
 | USB | In progress: Right now, USB is only used to read the log directly from iOS using veuxsh (`veuxsh=0` and root built with `VEUXSH=0` disables it) |
+| iServices, App Store, AirDrop | Not working (Not implemented) |
 
 ## The guide
 
@@ -110,7 +111,7 @@ same `veux-kernel` artifact. Starting a new run of a workflow cancels its run in
 
 | Workflow | Compiling | Notes |
 | --- | --- | --- |
-| `xnu.yml` | ~15 min | Intel; always gets a machine |
+| `xnu.yml` | ~15 min | Intel; |
 | `xnu-intel-cache.yml` | ~8.5 min once its cache is filled | Intel; the first run fills the cache (~15 min) |
 | `xnu-arm.yml` | ~5–7 min | Apple Silicon; GitHub sometimes has no arm64 machine free, and the run is cancelled after 15 minutes of waiting |
 
@@ -208,7 +209,7 @@ cd ~/veux/IOS-veux && tools/veux-log-pull.sh logs/boot.txt      # read-only
 ```
 
 By default the phone shows no kernel text on the screen (a panic still does), and the log keeps only one-time lines
-and errors, but if you can't read the logs using the tool, you can add `veuxconsole=1` and `veuxdebug=1` as boot-args.
+and errors, but if you can't read the logs using the tool, you can add `veuxconsole=1` and `veuxdebug=1` as boot-args or you can use `veuxsh`.
 
 ### Date and time
 
